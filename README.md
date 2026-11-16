@@ -29,6 +29,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 | [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
 | `sudo-session` | Share a time-limited, audited sudo credential with fresh agent shells | macOS/Linux, python3, tmux, sudo |
 | `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux, tmux, op, jq |
+| [`cdp-session`](tools/cdp-session/README.md) | Share one approved browser DevTools (CDP) connection with fresh agent shells | macOS/Linux, python3, a Chromium browser |
 | `cli-launchers` | Shared mise launchers for agent CLIs and development tools | mise |
 | `hf-op` | Hugging Face token routing through op-session or an existing hf login | bash |
 | [`agent-usage`](tools/agent-usage/README.md) | Counts-only daily agent tokens, API-rate estimates and weekly tokens per merged PR | Python 3.11+, gh for PR counts |
