@@ -863,6 +863,46 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.ask(1, agent="quick", expect=60)["state"], "granted")
         self.assertEqual(self.ask(1, agent="disk", expect=1, disk={"/": GIB})["state"], "waiting")
 
+    def test_priority_waits_behind_an_exclusive_request_past_its_pass_window(self):
+        self.ask(4, agent="holder", expect=600)
+        late = self.ask(1, agent="late", exclusive=True)
+        self.age(late, ac.EXCLUSIVE_PASS_WINDOW + 1)
+        young = self.ask(1, agent="young", exclusive=True)
+        ship = self.ask(2, agent="ship", priority="ship")
+        # Nothing passes an exclusive request past its window, a ship included;
+        # one still in its window is passed like any small job would pass it.
+        self.assertEqual([x["id"] for x in self.c.state["queue"]], [late["id"], ship["id"], young["id"]])
+        self.assertEqual(ship["state"], "waiting")
+        self.assertIn("exclusive", self.c.handle({"op": "poll", "id": ship["id"]})["reason"])
+
+    def test_backfill_spares_the_first_ship_not_only_the_waiting_group(self):
+        self.ask(4, agent="h1", expect=600)
+        self.ask(3, agent="h2", expect=1200)
+        self.ask(5, agent="ship-a", priority="ship")  # starts when h1 ends
+        self.ask(3, agent="ship-b", priority="ship")  # together with a, when both end
+        # Ends before the pair could start, but would hold a's cores when h1 ends.
+        held = self.ask(1, agent="tiny", expect=900)
+        self.assertEqual(held["state"], "waiting")
+        self.assertIn("ship priority", held["reason"])
+
+    def test_a_tiny_short_job_passes_a_ship_without_a_projected_start(self):
+        self.ask(7, agent="holder", expect=600)
+        with patch.object(self.c, "_projection", return_value=(None, [])):  # e.g. load outside leases
+            ship = self.ask(8, agent="ship", priority="ship")
+            self.assertEqual(self.ask(1, agent="long", expect=3600)["state"], "waiting")
+            quick = self.ask(1, agent="quick", expect=60)
+        self.assertEqual(quick["state"], "granted")
+        lease = next(x for x in self.c.state["leases"] if x["id"] == quick["id"])
+        self.assertEqual(lease["backfill_head"], ship["id"])  # overrun tracking applies
+
+    def test_a_backfill_past_a_ship_head_records_it_for_overrun_tracking(self):
+        self.ask(7, agent="holder", expect=600)
+        ship = self.ask(8, agent="ship", priority="ship")
+        quick = self.ask(1, agent="quick", expect=60)
+        lease = next(x for x in self.c.state["leases"] if x["id"] == quick["id"])
+        self.assertEqual(lease["backfill_head"], ship["id"])
+        self.assertIn("projected_start", self.c.state["queue"][0])
+
     def test_check_with_priority_ignores_plain_requests_in_line(self):
         self.ask(6, agent="holder", expect=600)
         self.ask(7, agent="worker")

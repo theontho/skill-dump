@@ -85,6 +85,9 @@ SMALL_CORES, SMALL_MEM = 2.0, 6 * 1024**3
 # leases are never pre-empted, and requests behind it may pass it only by the
 # backfill rules, checked against all the priority requests waiting ahead.
 PRIORITIES = ("ship",)
+# A tiny job expected to end within this still passes a priority request whose
+# start cannot be projected (see _spares_priority).
+PRIORITY_TINY_EXPECT = 10 * 60
 EXCLUSIVE_PASS_WINDOW = 30 * 60
 # A request short of memory is stuck once it has waited this long and would not
 # fit even if every lease ended: what it needs is held outside the line, so
@@ -185,7 +188,8 @@ QUOTA
                 or 30m without history. Safe backfill may pass a blocked head.
   --max-wait D  Give up (exit 75) if not started within D (30m, 2h).
   --priority ship  Join the line ahead of every request without a priority
-                (behind earlier ship requests). Running leases are never
+                (behind earlier ship requests and exclusive requests past
+                their pass window). Running leases are never
                 pre-empted; jobs behind it backfill only when they do not
                 delay it (or the other priority requests waiting). On run and
                 check.
@@ -1785,36 +1789,58 @@ class Coordinator:
         return allowed
 
     def _priority_index(self) -> int:
-        """Where a new priority request joins the line: after the priority
-        requests already waiting, ahead of everything else."""
-        queue = self.state["queue"]
-        return next((i for i, x in enumerate(queue) if not x.get("priority")), len(queue))
+        """Where a new priority request joins the line: behind the priority
+        requests already waiting and behind any --exclusive request past its
+        pass window (nothing may overtake that one any more, so its wait stays
+        bounded), ahead of everything else."""
+        now = time.time()
+        behind = [i for i, x in enumerate(self.state["queue"])
+                  if x.get("priority") or (x["exclusive"] and now - x["asked"] >= EXCLUSIVE_PASS_WINDOW)]
+        return behind[-1] + 1 if behind else 0
 
     def _spares_priority(self, req: dict, ahead: list[dict]) -> tuple[bool, str]:
         """Whether a non-priority req may start ahead of the priority requests
-        waiting in ahead: by the EASY rule (_easy), against all of them together
-        when they fit the machine together, else against each. --exclusive ones
-        keep their own pass rules. Tiny jobs get no pass here: any delay to a
-        ship counts."""
+        waiting in ahead, by the EASY rule (_easy) against each prefix of them
+        in line (the first, the first two together, ...), so it delays neither
+        the first nor the later ones; a prefix too big for the machine at once
+        is checked as its last request alone. --exclusive ones keep their own
+        pass rules. A tiny job (BACKFILL_CORES, BACKFILL_MEM, expected within
+        PRIORITY_TINY_EXPECT) still passes a request with no projected start,
+        so a stuck projection never holds them all. When it passes, the first
+        priority request is its backfill head (overrun tracking)."""
         waiting = [x for x in ahead if x.get("priority") and not x["exclusive"]]
         if not waiting:
             return True, ""
         if req.get("disk"):
             return False, "disk reservations do not overtake priority requests"
-        group = {"id": "+".join(x["id"] for x in waiting), "label": "priority requests",
-                 "agent": waiting[0]["agent"], "exclusive": False,
-                 "cores": sum(self._cpu_claim(x) for x in waiting),
-                 "mem": sum(x["mem"] for x in waiting),
-                 "headroom": max(x.get("headroom", 0) for x in waiting),
-                 "locks": [n for x in waiting for n in x.get("locks", ())]}  # fmt: skip
-        targets = [group] if len(waiting) > 1 and not self._too_big(group) else waiting
+        tiny = (self._cpu_claim(req) <= BACKFILL_CORES and req["mem"] <= BACKFILL_MEM
+                and req.get("expect", DEFAULT_EXPECT) <= PRIORITY_TINY_EXPECT)
+        queue = self.state["queue"]
         reason = ""
-        for target in targets:
-            # A copy: projections pin themselves on the dict, and only the head's is kept.
-            probe = {k: v for k, v in target.items() if k not in ("projected_start", "projected_ending")}
-            allowed, reason = self._easy(req, probe)
-            if not allowed:
-                return False, reason
+        for k in range(1, len(waiting) + 1):
+            prefix = waiting[:k]
+            if k == 1 and queue and prefix[0] is queue[0]:
+                probe = prefix[0]  # the line's head: its projection is pinned, as _admit_pass does
+            else:
+                group = {"id": "+".join(x["id"] for x in prefix), "label": "priority requests",
+                         "agent": prefix[0]["agent"], "exclusive": False,
+                         "cores": sum(self._cpu_claim(x) for x in prefix),
+                         "mem": sum(x["mem"] for x in prefix),
+                         "headroom": max(x.get("headroom", 0) for x in prefix),
+                         "locks": [n for x in prefix for n in x.get("locks", ())]}  # fmt: skip
+                if self._too_big(group):
+                    group = prefix[-1]
+                # A copy: projections pin themselves on the dict, and only the head's is kept.
+                probe = {key: v for key, v in group.items() if key not in ("projected_start", "projected_ending")}
+            allowed, why = self._easy(req, probe)
+            if allowed:
+                reason = why
+            elif tiny and probe.get("projected_start") is None:
+                reason = "backfilled: tiny job beside a priority request without a projected start"
+            else:
+                return False, why
+        req["backfill_reason"] = reason
+        req["backfill_head"] = waiting[0]["id"]
         return True, reason
 
     def _sample_lease_cpu(self, now: float, samples: dict[str, float]) -> None:
