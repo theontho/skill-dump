@@ -819,6 +819,79 @@ class CoordinatorTest(unittest.TestCase):
                 ac.main(["--as", "a", *argv])
             call.assert_not_called()
 
+    def test_priority_joins_ahead_of_plain_requests_and_never_preempts(self):
+        holder = self.ask(6, agent="holder", expect=600)
+        plain = self.ask(5, agent="worker")
+        first = self.ask(4, agent="ship", priority="ship")
+        second = self.ask(4, agent="ship2", priority="ship")
+        self.assertEqual([first["state"], second["state"]], ["waiting", "waiting"])
+        self.assertEqual(self.poll(holder), "granted")  # running leases are never pre-empted
+        self.assertEqual([x["id"] for x in self.c.state["queue"]],
+                         [first["id"], second["id"], plain["id"]])
+        self.assertNotIn("head_since", self.c.state["queue"][2])  # displaced head starts over
+        self.assertIn("2 request(s) ahead", self.c.handle({"op": "poll", "id": plain["id"]})["reason"])
+        status = self.c.handle({"op": "status"})
+        self.assertEqual([x.get("priority") for x in status["queue"]], ["ship", "ship", None])
+        requested = [e for e in self.history() if e["event"] == "requested"]
+        self.assertEqual([e.get("priority") for e in requested], [None, None, "ship", "ship"])
+        self.release(holder)
+        self.assertEqual([self.poll(first), self.poll(second), self.poll(plain)],
+                         ["granted", "granted", "waiting"])
+
+    def test_tiny_jobs_pass_a_priority_head_only_without_delaying_it(self):
+        self.ask(7, agent="holder", expect=600)
+        self.ask(8, agent="ship", priority="ship")
+        # A plain 8-core head lets a tiny job pass regardless; a ship does not.
+        held = self.ask(1, agent="tiny", expect=3600)
+        self.assertEqual(held["state"], "waiting")
+        self.assertIn("ship priority", held["reason"])
+        self.assertEqual(self.ask(1, agent="quick", expect=60)["state"], "granted")
+
+    def test_tiny_job_passes_a_plain_head_unchanged(self):
+        self.ask(7, agent="holder", expect=600)
+        self.ask(8, agent="big")
+        self.assertEqual(self.ask(1, agent="tiny", expect=3600)["state"], "granted")
+
+    def test_backfill_spares_every_waiting_priority_request(self):
+        self.ask(7, agent="holder", expect=600)
+        self.ask(4, agent="ship", priority="ship")
+        self.ask(4, agent="ship", priority="ship")
+        # 1 core fits beside either ship request, but not beside both once the holder ends.
+        held = self.ask(1, agent="tiny", expect=3600)
+        self.assertEqual(held["state"], "waiting")
+        self.assertIn("ship priority", held["reason"])
+        self.assertEqual(self.ask(1, agent="quick", expect=60)["state"], "granted")
+        self.assertEqual(self.ask(1, agent="disk", expect=1, disk={"/": GIB})["state"], "waiting")
+
+    def test_check_with_priority_ignores_plain_requests_in_line(self):
+        self.ask(6, agent="holder", expect=600)
+        self.ask(7, agent="worker")
+        probe = {"op": "check", "cores": 2, "mem": GIB}
+        self.assertFalse(self.c.handle(probe)["ok"])
+        self.assertTrue(self.c.handle({**probe, "priority": "ship"})["ok"])
+        self.ask(7, agent="ship", priority="ship")
+        self.assertFalse(self.c.handle({**probe, "priority": "ship"})["ok"])
+
+    def test_unknown_priority_is_refused(self):
+        self.assertIn("unknown priority", self.ask(1, priority="urgent")["error"])
+        self.assertIn("unknown priority", self.c.handle({"op": "check", "cores": 1, "mem": GIB,
+                                                         "priority": "urgent"})["error"])
+        self.assertEqual(self.c.state["queue"], [])
+        for argv in (["run", "--priority=urgent", "--cores=1", "--mem=1G", "--label=x", "--", "true"],
+                     ["hold", "--priority=ship", "--cores=1", "--mem=1G", "--label=x", "--pid=1"]):
+            with patch.object(ac, "call") as call, patch("sys.stderr"), \
+                    self.assertRaises(SystemExit):
+                ac.main(["--as", "a", *argv])
+            call.assert_not_called()
+
+    def test_detached_run_keeps_its_priority(self):
+        with patch.object(ac.sys, "platform", "linux"), \
+                patch.object(ac.subprocess, "check_output", return_value="--expand-environment"), \
+                patch.object(ac.subprocess, "run") as run, patch("sys.stdout"):
+            ac.main(["--as", "a", "run", "--priority=ship", "--cores=1", "--mem=1G", "--label=x",
+                     "--detach", "--unit=bench", "--", "true"])
+        self.assertIn("--priority=ship", run.call_args.args[0])
+
     def measure_leases(self, usage, busy=None, trees=None):
         """Tick until the smoothed measurements settle, with each lease pid
         using usage[pid] cores and the host busy (default: their sum). No

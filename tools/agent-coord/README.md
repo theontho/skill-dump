@@ -302,6 +302,16 @@ on idle backfill.
   ceiling (`history --peaks` skips them). Small jobs never borrow its idle
   exclusive locks, and it gets no idle or overrun warnings. It needs
   `--expect` and cannot be `--io`. `status` shows it as `RESERVED`.
+- `--priority ship` (on `run` and `check`) puts a request in the ship
+  priority class: it joins the line ahead of every request without a
+  priority, behind ship requests already waiting, so a project's release and
+  the parallel steps it starts go first. Running leases are never pre-empted.
+  A request without a priority may start ahead of waiting ship requests only
+  by the backfill rules (end before their projected start, or leave their
+  capacity free), checked against all of them together when they fit the
+  machine together; the 1-core tiny pass and disk reservations do not apply
+  past them. `check --priority ship` answers as if the probe joined there.
+  `status` shows `PRIORITY ship` and `history` `priority ship`.
 - A lease ends when its process exits, subject to the restart grace for
   tracked holds and detached runs.
 

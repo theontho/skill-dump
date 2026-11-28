@@ -80,6 +80,11 @@ BACKFILL_CORES, BACKFILL_MEM = 1.0, 1024**3
 # after that nothing new starts past it, so it waits at most the window plus
 # the longest lease already running.
 SMALL_CORES, SMALL_MEM = 2.0, 6 * 1024**3
+# Priority classes (--priority): a request in one joins the line ahead of every
+# request without one (after those of its class already waiting). Running
+# leases are never pre-empted, and requests behind it may pass it only by the
+# backfill rules, checked against all the priority requests waiting ahead.
+PRIORITIES = ("ship",)
 EXCLUSIVE_PASS_WINDOW = 30 * 60
 # A request short of memory is stuck once it has waited this long and would not
 # fit even if every lease ended: what it needs is held outside the line, so
@@ -141,7 +146,8 @@ QUOTA
   agent-coord check [--io] [--cores N] [--mem SIZE] [--exclusive | --exclusive-lock NAME]
       Exit 0 if a lease that size would start now, else 1 with the reason.
   agent-coord run [--io] [--cores N] [--mem SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
-                  [--headroom N] [--expect D] [--max-wait D] [--detach --unit NAME] -- CMD ...
+                  [--headroom N] [--expect D] [--max-wait D] [--priority ship]
+                  [--detach --unit NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On Windows CMD runs in a job object
@@ -178,6 +184,11 @@ QUOTA
                 90th percentile of the last 20 successful runs for this agent/label,
                 or 30m without history. Safe backfill may pass a blocked head.
   --max-wait D  Give up (exit 75) if not started within D (30m, 2h).
+  --priority ship  Join the line ahead of every request without a priority
+                (behind earlier ship requests). Running leases are never
+                pre-empted; jobs behind it backfill only when they do not
+                delay it (or the other priority requests waiting). On run and
+                check.
   --disk PATH:SIZE  Reserve SIZE of free space on PATH's disk for the job's
                 peak (temp + outputs); repeatable. Waits until it's free
                 beyond other reservations and a 20G margin.
@@ -900,7 +911,7 @@ class Coordinator:
         if x.get("exclusive_locks"):
             entry["exclusive_locks"] = x["exclusive_locks"]
         for key in ("headroom", "disk", "expect", "expect_source", "backfill_reason", "backfill_head",
-                    "reserve"):
+                    "reserve", "priority"):
             if x.get(key):
                 entry[key] = x[key]
         entry.update(extra)
@@ -1715,7 +1726,12 @@ class Coordinator:
           ending would let it start, so the line behind it moves on, in order.
           It takes its turn again as soon as it would fit."""
         queue = self.state["queue"]
-        ahead = queue[: queue.index(req)] if req in queue else queue
+        if req in queue:
+            ahead = queue[: queue.index(req)]
+        elif req.get("priority"):  # a check: it would join the line there
+            ahead = queue[: self._priority_index()]
+        else:
+            ahead = queue
         if not ahead:
             return True
 
@@ -1741,6 +1757,10 @@ class Coordinator:
         ahead = [x for x in ahead if not self._stuck(x)]
         if not ahead:
             return True
+        if not req.get("priority"):
+            allowed, reason = self._spares_priority(req, ahead)
+            if not allowed:
+                return hold(f"{reason.removeprefix('backfill held: ')} (ship priority)")
         head = ahead[0]
         if head["exclusive"]:
             return True
@@ -1763,6 +1783,39 @@ class Coordinator:
         if allowed:
             req["backfill_head"] = head.get("id")
         return allowed
+
+    def _priority_index(self) -> int:
+        """Where a new priority request joins the line: after the priority
+        requests already waiting, ahead of everything else."""
+        queue = self.state["queue"]
+        return next((i for i, x in enumerate(queue) if not x.get("priority")), len(queue))
+
+    def _spares_priority(self, req: dict, ahead: list[dict]) -> tuple[bool, str]:
+        """Whether a non-priority req may start ahead of the priority requests
+        waiting in ahead: by the EASY rule (_easy), against all of them together
+        when they fit the machine together, else against each. --exclusive ones
+        keep their own pass rules. Tiny jobs get no pass here: any delay to a
+        ship counts."""
+        waiting = [x for x in ahead if x.get("priority") and not x["exclusive"]]
+        if not waiting:
+            return True, ""
+        if req.get("disk"):
+            return False, "disk reservations do not overtake priority requests"
+        group = {"id": "+".join(x["id"] for x in waiting), "label": "priority requests",
+                 "agent": waiting[0]["agent"], "exclusive": False,
+                 "cores": sum(self._cpu_claim(x) for x in waiting),
+                 "mem": sum(x["mem"] for x in waiting),
+                 "headroom": max(x.get("headroom", 0) for x in waiting),
+                 "locks": [n for x in waiting for n in x.get("locks", ())]}  # fmt: skip
+        targets = [group] if len(waiting) > 1 and not self._too_big(group) else waiting
+        reason = ""
+        for target in targets:
+            # A copy: projections pin themselves on the dict, and only the head's is kept.
+            probe = {k: v for k, v in target.items() if k not in ("projected_start", "projected_ending")}
+            allowed, reason = self._easy(req, probe)
+            if not allowed:
+                return False, reason
+        return True, reason
 
     def _sample_lease_cpu(self, now: float, samples: dict[str, float]) -> None:
         previous = self._cpu_sample
@@ -1950,6 +2003,8 @@ class Coordinator:
         if headroom < 0:
             return {"error": "headroom must not be negative"}
         expect = req.get("expect")
+        if req.get("priority") and req["priority"] not in PRIORITIES:
+            return {"error": f"unknown priority {req['priority']!r} (known: {', '.join(PRIORITIES)})"}
         if req.get("reserve") and req.get("io"):
             return {"error": "--reserve counts cores in full; drop --io"}
         if req.get("reserve") and expect is None:
@@ -1974,6 +2029,8 @@ class Coordinator:
             lease["io"] = True
         if req.get("reserve"):
             lease["reserve"] = True
+        if req.get("priority") and not req.get("running"):
+            lease["priority"] = str(req["priority"])
         if headroom:
             lease["headroom"] = headroom
         for key in ("pidfile", "unit", "run_unit"):
@@ -2017,7 +2074,14 @@ class Coordinator:
             self.state["leases"].append(lease)
             self._log("started", lease, wait=0.0, held=True)
         else:
-            self.state["queue"].append(lease)
+            queue = self.state["queue"]
+            at = self._priority_index() if lease.get("priority") else len(queue)
+            if at == 0 and queue:
+                # The displaced head is no longer next: its head window and
+                # pinned projection no longer hold.
+                for key in ("head_since", "projected_start", "projected_ending"):
+                    queue[0].pop(key, None)
+            queue.insert(at, lease)
             self._log("requested", lease, reason=self._blocked(lease))
         self._admit()
         return {"id": lease["id"], **self._ticket(lease["id"])}
@@ -2130,6 +2194,10 @@ class Coordinator:
                  "locks": list(dict.fromkeys([*req.get("locks", []), *scoped])),
                  "exclusive_locks": scoped, "headroom": float(req.get("headroom") or 0),
                  "disk": req.get("disk", {}), "expect": expect}  # fmt: skip
+        if req.get("priority"):
+            if req["priority"] not in PRIORITIES:
+                return {"error": f"unknown priority {req['priority']!r} (known: {', '.join(PRIORITIES)})"}
+            probe["priority"] = str(req["priority"])
         reason = self._blocked(probe)
         if not reason and self.state["queue"] and not self._may_pass(probe):
             reason = probe.get("backfill_reason") or f"{len(self.state['queue'])} request(s) already waiting"
@@ -2718,7 +2786,8 @@ def _lease_request(args: argparse.Namespace, pid: int) -> dict:
             "cores": args.cores, "mem": args.mem, "label": args.label, "io": args.io,
             "exclusive": args.exclusive, "locks": args.lock or [],
             "exclusive_locks": args.exclusive_lock or [], "headroom": args.headroom,
-            "expect": args.expect, "disk": dict(args.disk or []), "reserve": args.reserve}  # fmt: skip
+            "expect": args.expect, "disk": dict(args.disk or []), "reserve": args.reserve,
+            "priority": getattr(args, "priority", None)}  # fmt: skip
 
 
 def detached_run(args: argparse.Namespace, command: list[str]) -> int:
@@ -2732,6 +2801,8 @@ def detached_run(args: argparse.Namespace, command: list[str]) -> int:
     for name in ("expect", "max_wait"):
         if (value := getattr(args, name)) is not None:
             worker.append(f"--{name.replace('_', '-')}={value:f}s")
+    if args.priority:
+        worker.append(f"--priority={args.priority}")
     for name in ("lock", "exclusive_lock", "disk"):
         for value in getattr(args, name) or ():
             if name == "disk":
@@ -2894,7 +2965,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                   "exclusive": args.exclusive, "locks": args.lock or [],
                   "exclusive_locks": args.exclusive_lock or [], "headroom": args.headroom,
                   "agent": args.agent or default_agent(), "label": args.label,
-                  "expect": args.expect, "disk": {mount_of(p): n for p, n in args.disk or []}})  # fmt: skip
+                  "expect": args.expect, "disk": {mount_of(p): n for p, n in args.disk or []},
+                  "priority": args.priority})  # fmt: skip
     print("ok" if reply["ok"] else f"no: {reply['reason']}")
     return 0 if reply["ok"] else 1
 
@@ -2927,6 +2999,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             flag += f" headroom {x['headroom']:g} cores"
         if x.get("reserve"):
             flag += " RESERVED"
+        if x.get("priority"):
+            flag += f" PRIORITY {x['priority']}"
         if x.get("locks"):
             flag += f" locks {','.join(x['locks'])}"
         if x.get("disk"):
@@ -3059,6 +3133,8 @@ def cmd_history(args: argparse.Namespace) -> int:
             flag += " io"
         if e.get("reserve"):
             flag += " reserved"
+        if e.get("priority"):
+            flag += f" priority {e['priority']}"
         times = []
         for key in ("wait", "waited", "run"):
             if key in e:
@@ -3149,6 +3225,9 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--disk", type=parse_disk, action="append")
         sub.add_argument("--lock", action="append")
         sub.add_argument("--expect", type=parse_expect, help="expected run time, e.g. 10m (default: learned per agent/label, else 30m)")
+        if name != "hold":
+            sub.add_argument("--priority", choices=PRIORITIES,
+                             help="join the line ahead of requests without a priority; never pre-empts")
         if name == "check":
             sub.add_argument("--label", default="", help="label to match learned run estimates")
             continue
