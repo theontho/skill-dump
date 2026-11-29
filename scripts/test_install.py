@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +56,27 @@ class InstallTests(unittest.TestCase):
             self.assertIn("op-session start", run(str(home / ".local/bin/op-session"), "--help"))
             self.assertIn("sudo-session start", run(str(home / ".local/bin/sudo-session"), "--help"))
             self.assertIn("--owner-pid", run(str(home / ".local/bin/agent-wait"), "--help"))
+            cleanup = home / ".local/bin/cleanup-worktrees"
+            system_python = Path("/usr/bin/python3")
+            if (
+                sys.platform == "linux"
+                and system_python.is_file()
+                and subprocess.run(
+                    [
+                        str(system_python),
+                        "-I",
+                        "-B",
+                        "-c",
+                        "import sys; sys.exit(sys.version_info < (3, 11))",
+                    ],
+                    check=False,
+                ).returncode
+                == 0
+            ):
+                self.assertTrue(cleanup.is_symlink())
+                self.assertIn("--inspector", run(str(cleanup), "--help"))
+            else:
+                self.assertFalse(cleanup.exists())
 
             for version, method in (("pull", "pull"), ("update", "update")):
                 marker = source / f"skills/installer-{version}/SKILL.md"

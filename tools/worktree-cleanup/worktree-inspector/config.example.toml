@@ -1,0 +1,5 @@
+# Install as root at /etc/worktree-activity-inspector/config.toml.
+# Match the user config's repository and worktree_directory.
+repository = "/home/maintainer/src/example"
+uid = 1000
+worktree_directory = "scratch"

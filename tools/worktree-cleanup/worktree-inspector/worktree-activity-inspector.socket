@@ -1,0 +1,10 @@
+[Unit]
+Description=Worktree activity inspector socket
+
+[Socket]
+ListenStream=/run/worktree-activity-inspector.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

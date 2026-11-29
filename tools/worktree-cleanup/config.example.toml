@@ -1,0 +1,8 @@
+# Copy outside the checkout to ~/.config/worktree-cleanup/config.toml.
+repository = "/home/maintainer/src/example"
+github_repository = "example/project"
+github_owner = "maintainer"
+worktree_directory = "scratch"
+
+# Optional former GitHub slugs accepted for the local origin URL only.
+# origin_aliases = ["previous-owner/project"]

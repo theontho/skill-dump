@@ -23,6 +23,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 | [`agent-coord`](tools/agent-coord/README.md) | CPU/RAM/disk leases, named locks and messages between agents | Python 3.10+ on Linux (systemd), macOS (`psutil`) or Windows |
 | [`agent-wait`](tools/agent-wait/README.md) | One-shot waits with hard expiry and optional inbox notification | Python 3 on Linux, macOS or Windows; agent-coord on Linux |
 | [`pr-coord`](tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
+| [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
 | `sudo-session` | Share a time-limited, audited sudo credential with fresh agent shells | macOS/Linux, python3, tmux, sudo |
 | `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux, tmux, op, jq |
 | `cli-launchers` | Shared mise launchers for agent CLIs and development tools | mise |

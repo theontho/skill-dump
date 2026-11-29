@@ -1,0 +1,27 @@
+[Unit]
+Description=Read-only worktree activity inspector
+Requires=worktree-activity-inspector.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/worktree-activity-inspector/inspector.py --config /etc/worktree-activity-inspector/config.toml
+User=root
+Group=root
+WorkingDirectory=/
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=default
+ProcSubset=all
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=~@debug @mount @reboot @swap
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+MemoryMax=128M
+TasksMax=1
