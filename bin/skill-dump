@@ -322,6 +322,9 @@ missing_requirement() { # prints the first unmet requirement of the loaded tool
         [[ $OS_NAME == Windows && -n $WINDOWS_SERVICE ]] && continue
         have_systemd_user || { echo "needs a systemd user session"; return; } ;;
       python3) find_python || { echo "needs Python 3.10+"; return; } ;;
+      system-python3.11)
+        /usr/bin/python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null ||
+          { echo "needs Python 3.11+ at /usr/bin/python3"; return; } ;;
       *) command -v "$req" >/dev/null 2>&1 || { echo "needs $req"; return; } ;;
     esac
   done
