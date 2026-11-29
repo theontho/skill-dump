@@ -268,9 +268,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   `drafts.reviewer_pattern` to change who gets requested or recognized.
   `finish-draft PR` additionally checks review threads and ownership, runs
   `landing.ci_capacity` (plus optional
-  `drafts.capacity_args`), retries exit 3, marks the PR ready and submits it to
-  the train. If `drafts.ready_workflow` is set, the next adoption waits for the
-  previous admission's run with `drafts.ready_run_suffix` (default `/ ready`).
+  `drafts.capacity_args`) once, and marks the PR ready on exit 0. If capacity
+  is full (exit 3), it hands the draft to the train in `waiting-capacity` and
+  exits successfully. The agent can stop: the train retries admission and
+  rechecks review and certification evidence for the registered head before
+  marking it ready. The dashboard lists these drafts separately. Configure the
+  gate as a one-shot command; a legacy `--wait` flag is ignored for admission.
+  If `drafts.ready_workflow` is set, admissions also wait for the previous
+  ready run with `drafts.ready_run_suffix` (default `/ ready`). Drafted,
+  closed, merged, or changed-head PRs no longer hold that slot.
   If interrupted after readiness, rerun `finish-draft PR` to recover train
   registration, or use `handoff PR` for an already-ready PR. After fixing the
   cause of a blocked entry, rerun any of those commands or use `train add PR`

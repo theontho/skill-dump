@@ -77,6 +77,7 @@ STAGE_COLORS = {
     "conflict": "#b71c1c",
     "blocked": "#616161",
     "waiting": "#455a64",
+    "waiting-capacity": "#455a64",
     "todo": "#9e9e9e",
 }
 
@@ -372,6 +373,16 @@ def page():
     except (OSError, ValueError):
         pass
     repo = P.web
+    prs = {pr["number"]: pr for pr in s.get("prs", [])}
+    for row in load(HERE / "train.json", []):
+        if row.get("stage") != "waiting-capacity":
+            continue
+        n = row["pr"]
+        pr = prs.get(n, {"number": n, "title": triage.get(n, {}).get("title", "")})
+        if pr.get("stage") not in {"merged", "closed"}:
+            prs[n] = dict(
+                pr, stage=row["stage"], note=row.get("note"), machine="landing train"
+            )
 
     def pr_row(i, pr):
         t = triage.get(pr.get("number"), {})
@@ -416,6 +427,8 @@ def page():
             return "done"
         if t.get("queue"):
             return "queue"
+        if pr.get("stage") == "waiting-capacity":
+            return "waiting-capacity"
         if not t:
             return "unknown"
         if t.get("draft"):
@@ -428,23 +441,24 @@ def page():
         ("queue", "In merge queue"),
         ("ready", "Ready (open, not draft)"),
         ("conflict", "Ready but conflicting with main"),
+        ("waiting-capacity", "Waiting for readiness admission"),
         ("draft", "Draft"),
         ("unknown", "Other"),
     ]
     by = {}
-    for pr in s.get("prs", []):
+    for pr in prs.values():
         by.setdefault(bucket(pr), []).append(pr)
     head = "<tr><th></th><th>PR</th><th>Issue</th><th>Title</th><th>Stage</th><th>GitHub</th><th>Machine</th><th>Note</th></tr>"
     rows = []
     i = 0
     for key, label in groups:
-        prs = by.get(key, [])
-        if not prs:
+        group = by.get(key, [])
+        if not group:
             continue
         rows.append(
-            f"<tr><th colspan=8 style='padding-top:14px;color:#8ab4f8'>{label} ({len(prs)})</th></tr>"
+            f"<tr><th colspan=8 style='padding-top:14px;color:#8ab4f8'>{label} ({len(group)})</th></tr>"
         )
-        for pr in prs:
+        for pr in group:
             i += 1
             rows.append(pr_row(i, pr))
     done = sorted(by.get("done", []), key=lambda p: -p["number"])
@@ -582,7 +596,7 @@ def page():
         for t, m in reversed(s.get("log", [])[-40:])
     )
     counts = {}
-    for pr in s.get("prs", []):
+    for pr in prs.values():
         if pr.get("stage") in ("merged", "closed"):
             continue
         counts[pr.get("stage")] = counts.get(pr.get("stage"), 0) + 1

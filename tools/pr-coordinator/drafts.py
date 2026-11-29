@@ -54,10 +54,10 @@ def handoff(pr, head=None):
     return submit(pr, wt, head)
 
 
-def submit(pr, wt, head, *, readd=False):
+def submit(pr, wt, head, *, readd=False, wait_reason=None, expected=None):
     from train import register
 
-    register(pr, wt, head, readd=readd)
+    register(pr, wt, head, readd=readd, wait_reason=wait_reason, expected=expected)
     return 0
 
 
@@ -334,11 +334,20 @@ def watch(pr):
 
 
 def wait_registered():
+    """Check the previous admission once, with the admission lock held."""
     marker = P.data / "ready-admission.json"
     previous = load(marker, None)
     if not previous:
-        return
-    deadline = time.monotonic() + P.get("drafts", "ready_run_timeout", 300)
+        return True
+    row = review(previous["pr"])
+    if (
+        not row
+        or row["state"] != "OPEN"
+        or row["isDraft"]
+        or row["headRefOid"] != previous["head"]
+    ):
+        marker.unlink()
+        return True
     query = urlencode(
         {
             "head_sha": previous["head"],
@@ -347,130 +356,113 @@ def wait_registered():
         }
     )
     workflow = quote(previous["workflow"], safe="")
-    while True:
-        runs = json_gh(
-            "api", f"repos/{P.repo}/actions/workflows/{workflow}/runs?{query}"
-        )
+    runs = json_gh(
+        "api", f"repos/{P.repo}/actions/workflows/{workflow}/runs?{query}"
+    )
 
-        def matches(row):
-            pulls = row.get("pull_requests") or []
-            repo = (row.get("head_repository") or {}).get("full_name", "")
-            return (
-                row.get("head_sha") == previous["head"]
-                and row.get("display_title", "").endswith(previous["suffix"])
-                and (
-                    any(p["number"] == previous["pr"] for p in pulls)
-                    or (
-                        not pulls
-                        and row.get("head_branch") == previous["branch"]
-                        and repo.casefold() == P.repo.casefold()
-                    )
+    def matches(row):
+        pulls = row.get("pull_requests") or []
+        repo = (row.get("head_repository") or {}).get("full_name", "")
+        return (
+            row.get("head_sha") == previous["head"]
+            and row.get("display_title", "").endswith(previous["suffix"])
+            and (
+                any(p["number"] == previous["pr"] for p in pulls)
+                or (
+                    not pulls
+                    and row.get("head_branch") == previous["branch"]
+                    and repo.casefold() == P.repo.casefold()
                 )
             )
+        )
 
-        if any(matches(row) for row in runs["workflow_runs"]):
-            marker.unlink()
-            return
-        if time.monotonic() >= deadline:
-            raise ValueError(
-                f"ready workflow for #{previous['pr']} has not appeared; admission held"
+    if any(matches(row) for row in runs["workflow_runs"]):
+        marker.unlink()
+        return True
+    return False
+
+
+def try_admit(pr, head, branch, *, active=lambda: True):
+    """Mark a settled draft ready, or return the reason admission is deferred."""
+    capacity = P.command("landing", "ci_capacity", pr=pr)
+    if not capacity:
+        raise ValueError("landing.ci_capacity must be configured")
+    capacity += P.command("drafts", "capacity_args", pr=pr)
+    # Older project configs let the capacity command poll. Only the train may wait now.
+    capacity = [arg for arg in capacity if arg != "--wait"]
+    try:
+        with locked("draft-admission.lock", wait=False):
+            if paused():
+                return "PR readiness admission is paused"
+            if not wait_registered():
+                return "Waiting for the previous admission's ready workflow"
+            code = subprocess.run(
+                capacity, cwd=P.checkout, check=False, timeout=180
+            ).returncode
+            if code == 3:
+                return "Waiting for spare readiness capacity"
+            if code:
+                raise ValueError(f"capacity gate exited {code}")
+            base = base_head(pr, head) if routed() else None
+            planned = (
+                plan_outcome(pr, head, base) == "complete" if base is not None else None
             )
-        time.sleep(10)
+            row = owner_pr(pr, draft=True)
+            state = review_state(pr, head, row)
+            if row["headRefOid"] != head or not complete(
+                evidence(pr, head, state=state), planned=planned
+            ):
+                raise ValueError("exact-head review or certification changed")
+            if state is ReviewState.START_TIMEOUT:
+                gh(
+                    "pr",
+                    "comment",
+                    str(pr),
+                    "--body",
+                    f"(AI): Copilot review couldn't start before the timeout on `{head}`. "
+                    "Clean independent review was recorded for this head.",
+                    check=True,
+                    timeout=90,
+                )
+            row = owner_pr(pr, draft=True)
+            if (
+                row["headRefOid"] != head
+                or not review_state(pr, head, row).settled
+                or (base is not None and base_head(pr, head) != base)
+            ):
+                raise ValueError("draft head, review or certification base changed")
+            if paused() or not active():
+                return "PR readiness admission is paused or withdrawn"
+            since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            gh("pr", "ready", str(pr), check=True, timeout=90)
+            if workflow := P.get("drafts", "ready_workflow"):
+                save(
+                    P.data / "ready-admission.json",
+                    {
+                        "pr": pr,
+                        "head": head,
+                        "branch": branch,
+                        "workflow": workflow,
+                        "since": since,
+                        "suffix": P.get("drafts", "ready_run_suffix", "/ ready"),
+                    },
+                )
+    except BlockingIOError:
+        return "Another readiness admission is in progress"
+    if owner_pr(pr, draft=False)["headRefOid"] != head:
+        raise ValueError("head changed at readiness; not submitted to train")
+    return None
 
 
 def finish(pr):
     with locked(f"finish-draft-{pr}.lock", wait=False):
         if not review(pr)["isDraft"]:
-            with locked("draft-admission.lock"):
-                marker = load(P.data / "ready-admission.json", {})
-                same_pr = marker.get("pr") == pr
-                result = handoff(pr, marker["head"] if same_pr else None)
-                if same_pr:
-                    wait_registered()
-            return result
+            marker = load(P.data / "ready-admission.json", {})
+            return handoff(pr, marker["head"] if marker.get("pr") == pr else None)
         head = watch(pr)
-        with locked("draft-admission.lock"):
-            wait_registered()
-            capacity = P.command("landing", "ci_capacity", pr=pr)
-            if not capacity:
-                raise ValueError("landing.ci_capacity must be configured")
-            capacity += P.command("drafts", "capacity_args", pr=pr)
-            deadline = time.monotonic() + P.get("drafts", "admission_timeout", 3600)
-            while True:
-                if time.monotonic() >= deadline:
-                    raise ValueError("timed out waiting for spare readiness capacity")
-                row = owner_pr(pr, draft=True)
-                if not review_state(pr, head, row).settled:
-                    raise ValueError(
-                        "draft head changed or review still needs attention"
-                    )
-                if paused():
-                    time.sleep(P.get("drafts", "poll_seconds", 120))
-                    continue
-                code = subprocess.run(
-                    capacity, cwd=P.checkout, check=False, timeout=180
-                ).returncode
-                if code == 3:
-                    time.sleep(P.get("drafts", "capacity_retry_seconds", 300))
-                    continue
-                if code:
-                    raise ValueError(f"capacity gate exited {code}")
-                base = base_head(pr, head) if routed() else None
-                planned = (
-                    plan_outcome(pr, head, base) == "complete"
-                    if base is not None
-                    else None
-                )
-                state = review_state(pr, head, owner_pr(pr, draft=True))
-                if not complete(evidence(pr, head, state=state), planned=planned):
-                    raise ValueError("exact-head review or certification changed")
-                wt, branch = handoff_worktree(pr, head)
-                row = owner_pr(pr, draft=True)
-                state = review_state(pr, head, row)
-                if not state.settled or (
-                    base is not None and base_head(pr, head) != base
-                ):
-                    raise ValueError(
-                        "draft head changed or review still needs attention"
-                    )
-                if paused():
-                    continue
-                if state is ReviewState.START_TIMEOUT:
-                    gh(
-                        "pr",
-                        "comment",
-                        str(pr),
-                        "--body",
-                        f"(AI): Copilot review couldn't start before the timeout on `{head}`. "
-                        "Clean independent review was recorded for this head.",
-                        check=True,
-                        timeout=90,
-                    )
-                    if not review_state(pr, head, owner_pr(pr, draft=True)).settled:
-                        raise ValueError(
-                            "draft head changed or review still needs attention"
-                        )
-                since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                gh("pr", "ready", str(pr), check=True, timeout=90)
-                if workflow := P.get("drafts", "ready_workflow"):
-                    save(
-                        P.data / "ready-admission.json",
-                        {
-                            "pr": pr,
-                            "head": head,
-                            "branch": branch,
-                            "workflow": workflow,
-                            "since": since,
-                            "suffix": P.get("drafts", "ready_run_suffix", "/ ready"),
-                        },
-                    )
-                if owner_pr(pr, draft=False)["headRefOid"] != head:
-                    raise ValueError(
-                        "head changed at readiness; not submitted to train"
-                    )
-                result = submit(pr, wt, head, readd=True)
-                wait_registered()
-                return result
+        wt, branch = handoff_worktree(pr, head)
+        reason = try_admit(pr, head, branch)
+        return submit(pr, wt, head, readd=True, wait_reason=reason)
 
 
 def main(command):

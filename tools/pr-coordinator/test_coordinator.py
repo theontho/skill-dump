@@ -1193,7 +1193,7 @@ ssh = "spare"
 
     def fake_draft(
         self, head, *, statuses, review_head=None, pending=False, unresolved=False,
-        base="base", review_after=None,
+        base="base", review_after=None, previous=None,
     ):
         state = self.root / "ready"
         requests = self.root / "review-requests"
@@ -1202,6 +1202,7 @@ ssh = "spare"
         review = {
             "state": "OPEN",
             "baseRefName": "trunk",
+            "headRefName": "feature",
             "headRefOid": head,
             "isCrossRepository": False,
             "author": {"login": "owner"},
@@ -1229,6 +1230,8 @@ if args[:2] == ["api", "user"]:
 elif args[:2] == ["api", "graphql"]:
     row = {review!r}
     row["isDraft"] = not state.exists()
+    if "pullRequest(number:8)" in args[3]:
+        row.update({previous or {}!r})
     print(json.dumps({{"data": {{"repository": {{"pullRequest": row}}}}}}))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({{"number": 7, "headRefName": "feature", "headRefOid": {head!r},
@@ -1262,32 +1265,35 @@ else:
         self.env["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
         return state
 
-    def draft_config(self, *, review_start_seconds=0.25, poll_seconds=0):
+    def draft_config(self, *, review_start_seconds=0.25, poll_seconds=0, spare=True):
         gate = self.root / "gate.py"
+        capacity = self.root / "spare-capacity"
+        if spare:
+            capacity.touch()
         gate.write_text(
             "from pathlib import Path\n"
-            "import sys\n"
+            "import sys, time\n"
             "assert sys.argv[1] == '7'\n"
-            "count = Path(sys.argv[0]).with_suffix('.count')\n"
-            "seen = count.exists()\n"
-            "count.touch()\n"
-            "raise SystemExit(0 if seen else 3)\n"
+            "if '--wait' in sys.argv:\n"
+            "    time.sleep(8)\n"
+            "raise SystemExit(0 if Path(__file__).with_name('spare-capacity').exists() else 3)\n"
         )
         with self.config.open("a") as f:
             f.write(
-                f'\nci_capacity = [{json.dumps(sys.executable)}, {json.dumps(str(gate))}, "{{pr}}"]\n'
+                f'\nci_capacity = [{json.dumps(sys.executable)}, {json.dumps(str(gate))}, "{{pr}}", "--wait"]\n'
                 '[drafts]\nrequired_statuses = ["local-ci/generic", "local-ci/macos"]\n'
-                f"idle_seconds = 0\npoll_seconds = {poll_seconds}\ncapacity_retry_seconds = 0\n"
+                f"idle_seconds = 0\npoll_seconds = {poll_seconds}\n"
                 f"review_start_seconds = {review_start_seconds}\n"
-                'ready_workflow = "pull_request.yml"\nready_run_timeout = 0\n'
+                'ready_workflow = "pull_request.yml"\n'
             )
+        return capacity
 
-    def test_finish_draft_retries_capacity_and_reuses_certification_worktree(self):
+    def test_47_finish_draft_hands_capacity_wait_to_train_and_later_admits(self):
         _, head = self.create_git()
         self.git("switch", "trunk")
         cert = self.root / "wt-cert7"
         self.git("worktree", "add", str(cert), "feature")
-        self.draft_config()
+        capacity = self.draft_config(spare=False)
         state = self.fake_draft(
             head,
             statuses=[
@@ -1296,13 +1302,84 @@ else:
                 {"context": "local-ci/generic", "state": "failure"},  # superseded
             ],
         )
-        result = self.command("finish-draft", "7")
-        self.assertIn("handed to the landing train", result.stdout)
-        self.assertTrue(state.exists())
-        self.assertFalse((self.data / "ready-admission.json").exists())
-        self.assertEqual(
-            json.loads((self.data / "train.json").read_text())[0]["worktree"], str(cert)
+        result = self.command("finish-draft", "7", timeout=5)
+        self.assertIn("You can stop now", result.stdout)
+        self.assertFalse(state.exists())
+        marker = self.data / "ready-admission.json"
+        self.assertFalse(marker.exists())
+        train = self.data / "train.json"
+        [waiting] = json.loads(train.read_text())
+        self.assertEqual((waiting["stage"], waiting["head"]), ("waiting-capacity", head))
+        self.assertEqual(waiting["worktree"], str(cert))
+
+        import dashboard
+
+        with (
+            mock.patch.object(dashboard, "HERE", self.data),
+            mock.patch.object(dashboard, "STATE", self.data / "state.json"),
+        ):
+            page = dashboard.page()
+        self.assertIn("Waiting for readiness admission (1)", page)
+        self.assertIn("Waiting for spare readiness capacity", page)
+
+        capacity.touch()
+        worker = self.background("train", "run")
+        self.wait_until(
+            lambda: json.loads(train.read_text())[0]["stage"] != "waiting-capacity"
         )
+        self.assertIsNone(worker.poll())
+        self.assertTrue(state.exists())
+        self.assertEqual(json.loads(marker.read_text())["head"], head)
+
+    def test_48_stale_ready_marker_does_not_hold_admission(self):
+        _, head = self.create_git()
+        self.git("switch", "trunk")
+        self.draft_config()
+        self.data.mkdir()
+        marker = self.data / "ready-admission.json"
+        old = "a" * 40
+        previous = {
+            "pr": 8, "head": old, "branch": "old-feature",
+            "workflow": "pull_request.yml", "since": "2026-01-01T00:00:00Z",
+            "suffix": "/ ready",
+        }
+        for details, stale in (
+            ({}, False),
+            ({"isDraft": True}, True),
+            ({"state": "CLOSED"}, True),
+            ({"state": "MERGED"}, True),
+            ({"headRefOid": "b" * 40}, True),
+        ):
+            with self.subTest(details=details):
+                marker.write_text(json.dumps(previous))
+                state = self.fake_draft(
+                    head,
+                    previous={"headRefOid": old, "isDraft": False, **details},
+                    statuses=[
+                        {"context": "local-ci/generic", "state": "success"},
+                        {"context": "local-ci/macos", "state": "success"},
+                    ],
+                )
+                state.unlink(missing_ok=True)
+                self.command("finish-draft", "7", timeout=5)
+                self.assertEqual(state.exists(), stale)
+                self.assertEqual(json.loads(marker.read_text())["pr"], 7 if stale else 8)
+
+    def test_48_capacity_wait_leaves_admission_lock_available(self):
+        _, head = self.create_git()
+        self.git("switch", "trunk")
+        self.draft_config(spare=False)
+        state = self.fake_draft(
+            head,
+            statuses=[
+                {"context": "local-ci/generic", "state": "success"},
+                {"context": "local-ci/macos", "state": "success"},
+            ],
+        )
+        self.command("finish-draft", "7", timeout=5)
+        self.assertFalse(state.exists())
+        with (self.data / "locks" / "draft-admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_finish_draft_rejects_stale_review_and_missing_certification(self):
         self.draft_config()

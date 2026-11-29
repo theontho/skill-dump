@@ -32,6 +32,7 @@ TRAIN = HERE / "train.json"
 GEN = P.generated
 QUICK_TESTS = P.get("landing", "quick_tests", [])
 LOCK = threading.Lock()
+WAITING_CAPACITY = "waiting-capacity"
 
 
 def sh(cmd, cwd=None, timeout=None):
@@ -85,26 +86,34 @@ def registered(pr, head):
     return any(
         row["pr"] == pr
         and row.get("head", head) == head
-        and row.get("stage") not in {"blocked", "closed", "merged"}
+        and row.get("stage") not in {WAITING_CAPACITY, "blocked", "closed", "merged"}
         for row in load(TRAIN, [])
     )
 
 
-def register(pr, wt, head, *, readd=False, blocked_only=False):
+def register(
+    pr, wt, head, *, readd=False, blocked_only=False, wait_reason=None, expected=None
+):
     wt = str(Path(wt).resolve())
     added = False
+    stage = WAITING_CAPACITY if wait_reason else "new"
 
     def update(rows):
         nonlocal added
+        if expected and not any(
+            row["pr"] == pr and row.get("token") == expected for row in rows
+        ):
+            return rows
         if blocked_only and not any(
             row["pr"] == pr and row.get("stage") == "blocked" for row in rows
         ):
             raise ValueError(f"#{pr} has no blocked landing train entry")
         for row in rows:
             if row["pr"] == pr and row.get("head", head) == head:
-                stage = row.get("stage")
-                if stage not in {"blocked", "closed", "merged"} and not (
-                    readd and row["worktree"] != wt
+                current = row.get("stage")
+                if current not in {"blocked", "closed", "merged"} and not (
+                    (current == WAITING_CAPACITY) != bool(wait_reason)
+                    or (readd and row["worktree"] != wt)
                 ):
                     row.setdefault("head", head)
                     return rows
@@ -114,14 +123,26 @@ def register(pr, wt, head, *, readd=False, blocked_only=False):
                 "pr": pr,
                 "head": head,
                 "worktree": wt,
-                "stage": "new",
+                "stage": stage,
                 "added": time.strftime("%Y-%m-%d %H:%M"),
                 "token": uuid4().hex,
+                **(
+                    {"note": wait_reason, "at": time.strftime("%Y-%m-%d %H:%M")}
+                    if wait_reason
+                    else {}
+                ),
             }
         ]
 
     locked_json(TRAIN, update, [])
-    if added:
+    if wait_reason:
+        if added:
+            sh([*cli(), "log", f"train #{pr}: {stage}: {wait_reason}"])
+        print(
+            f"#{pr} handed to the landing train ({stage}); "
+            "the train will mark it ready when admitted. You can stop now."
+        )
+    elif added:
         sh(
             [
                 *cli(),
@@ -130,7 +151,7 @@ def register(pr, wt, head, *, readd=False, blocked_only=False):
             ]
         )
         print(f"#{pr} handed to the landing train ({wt}); you can stop now.")
-    else:
+    elif not expected:
         print(f"#{pr} already registered with the landing train at {head[:9]}.")
 
 
@@ -607,6 +628,32 @@ def assigned(entry):
     )
 
 
+def admit_waiting(entry):
+    from drafts import owner_pr, try_admit
+
+    n, head = entry["pr"], entry["head"]
+    with locked(f"finish-draft-{n}.lock", wait=False):
+        if not assigned(entry):
+            return
+        row = review(n)
+        if row["state"] != "OPEN":
+            status(n, row["state"].lower(), "no longer open")
+            return
+        if row["headRefOid"] != head:
+            need_agent(
+                n, f"#{n}: draft head changed while waiting for capacity; rerun finish-draft."
+            )
+            return
+        if row["isDraft"]:
+            if try_admit(n, head, row["headRefName"], active=lambda: assigned(entry)):
+                return
+        else:
+            # Recover if interrupted after marking ready but before updating train.json.
+            if owner_pr(n, draft=False)["headRefOid"] != head:
+                raise ValueError("head changed before train registration")
+        register(n, entry["worktree"], head, expected=entry["token"])
+
+
 def land_safely(entry, attempts=3, pause=120):
     """Land a PR; retry transient failures (GitHub API, network) before asking for help.
 
@@ -620,6 +667,10 @@ def land_safely(entry, attempts=3, pause=120):
                 if entry.get("added") and not assigned(entry):
                     return
                 try:
+                    if entry.get("stage") == WAITING_CAPACITY:
+                        train_retry(n, entry["head"], "admit", base=None).check()
+                        admit_waiting(entry)
+                        return
                     info = pr_info(n)
                     if not info:
                         raise RuntimeError("could not read PR state")
@@ -638,7 +689,10 @@ def land_safely(entry, attempts=3, pause=120):
                     ):
                         return
                     action = train_retry(
-                        n, entry.get("head"), "land", base=entry.get("base")
+                        n,
+                        entry.get("head"),
+                        "admit" if entry.get("stage") == WAITING_CAPACITY else "land",
+                        base=entry.get("base"),
                     )
                     log = action.failed(error_class(exc), exc)
                     try:
@@ -859,6 +913,8 @@ def main():
 def run():
     running = {}
     while True:
+        for n in [n for n, t in running.items() if not t.is_alive()]:
+            del running[n]
         for e in locked_json(TRAIN, None, []) or []:
             if e["pr"] not in running and e.get("stage") not in (
                 "merged",
@@ -868,8 +924,6 @@ def run():
                 t = threading.Thread(target=land_safely, args=(e,), daemon=True)
                 t.start()
                 running[e["pr"]] = t
-        for n in [n for n, t in running.items() if not t.is_alive()]:
-            del running[n]
         time.sleep(60)
 
 

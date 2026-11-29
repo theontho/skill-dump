@@ -52,7 +52,8 @@ yield_grace_minutes = 3
 # The readiness gate receives gh's JSON over stdin and should check run metadata,
 # ready transitions, and the current head; zero means ready.
 # pr_checks_ready = ["python3", "scripts/pr_checks_ready.py", "--pr", "{pr}"]
-# ci_capacity = ["python3", "scripts/ci_capacity.py", "--wait"]
+# One check per attempt: exit 0 admits, exit 3 asks the train to try later.
+# ci_capacity = ["python3", "scripts/ci_capacity.py"]
 enqueue_retry_seconds = 15
 quick_tests = ["tests/test_interface.py"]
 quick_gate = ["python3", "-m", "pytest", "-q"]
