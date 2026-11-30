@@ -166,3 +166,9 @@ npm run skills:check
 ```
 
 `skills:new` creates `skills/<name>/SKILL.md` and immediately regenerates `.agentskills.json`, `agentskills.json`, `.claude-plugin/`, `.codex-plugin/`, and `.agents/plugins/marketplace.json`.
+
+## License
+
+The repository is [MIT licensed](LICENSE) except for
+[`tools/worktree-cleanup/`](tools/worktree-cleanup/), which retains its original
+[GPL-3.0-or-later license](tools/worktree-cleanup/LICENSE).

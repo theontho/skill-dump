@@ -177,3 +177,11 @@ check the prerequisites and use `sheprd-automate enable SCRIPT`.
 With pytest installed, run `npm run tools:test:worktree-cleanup` on Linux.
 Tests create disposable Git worktrees and fake GitHub responses. Some process
 tests require unprivileged user and mount namespaces and skip if unavailable.
+
+## License and origin
+
+This tool was moved from
+[WGSExtract/wgsextract-cli](https://github.com/WGSExtract/wgsextract-cli/tree/510799dbe)
+to make the worktree directory and maintainer settings local to the agent.
+The cleanup code, inspector, units, schedule and tests retain their
+[GPL-3.0-or-later license](LICENSE).
