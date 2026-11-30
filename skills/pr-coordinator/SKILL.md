@@ -18,7 +18,7 @@ issues or PRs as part of a landing assignment.
 Landing the PR backlog is only the first phase. When the backlog is merged or
 handed to the landing train, switch to **issue-queue mode** without waiting to
 be told: work the repository's issue queue in its own priority order (for
-example, efficiency items, then bugs, then the roadmap's "Up next"), keeping
+example, efficiency items, then bugs, then milestones), keeping
 every machine staffed with implementer or long-run work suited to its hardware.
 
 - A machine with no agent, no lease and no long run is a defect, not a resting
