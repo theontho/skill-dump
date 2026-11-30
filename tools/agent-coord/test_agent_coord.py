@@ -1017,6 +1017,42 @@ class CoordinatorTest(unittest.TestCase):
         self.assertAlmostEqual(self.free_cores(), 2.0, places=1)
         self.assertAdmissible(2.0)
 
+    def test_exclusive_lock_lease_working_outside_its_tree_counts_once(self):
+        # Issue 49: the lease's work runs in a Docker container (under
+        # containerd-shim, not in its process tree), so its own measured use
+        # is 0 and its 6 busy cores were counted again as other load:
+        # 6 reserved + 6.9 busy = 12.9 of 12. Busy cores up to its size are
+        # its own; only the 0.9 of other work counts beside it.
+        self.timed(size=6, headroom=0)
+        self.measure_leases({os.getpid(): 0.0}, busy=6.9)
+        self.assertAlmostEqual(self.free_cores(), 5.1, places=1)
+        self.assertAdmissible(5.1)
+
+    def test_idle_exclusive_lock_lease_keeps_its_cores_reserved(self):
+        self.timed(size=6, headroom=0)
+        self.measure_leases({os.getpid(): 0.0}, busy=0.0)
+        self.assertAlmostEqual(self.free_cores(), 6.0, places=1)
+        self.assertAdmissible(6.0)
+
+    def test_ordinary_lease_working_in_a_container_counts_once(self):
+        self.configure(cores=12, mem=58)
+        job = self.ask(4, agent="docker", pid=os.getppid())
+        self.age(job, ac.WARMUP + 1, "granted")
+        self.measure_leases({os.getppid(): 0.0}, busy=5.0)  # 4 in the container, 1 other
+        self.assertAlmostEqual(self.free_cores(), 7.0, places=1)
+        self.assertAlmostEqual(self.c.handle({"op": "status"})["unleased_cores"], 1.0, places=1)
+        self.assertAdmissible(7.0)
+
+    def test_idle_exclusive_lease_beside_an_ordinary_lease_in_a_container(self):
+        # The container's busy cores are the ordinary lease's, not the idle
+        # timing lease's: its 6 cores stay reserved beside them.
+        self.timed(size=6, headroom=0)
+        job = self.ask(4, agent="docker", pid=os.getppid())
+        self.age(job, ac.WARMUP + 1, "granted")
+        self.measure_leases({os.getpid(): 0.0, os.getppid(): 0.0}, busy=4.0)
+        self.assertAlmostEqual(self.free_cores(), 2.0, places=1)
+        self.assertAdmissible(2.0)
+
     def test_ordinary_lease_inside_an_exclusive_lock_leases_tree(self):
         # agent-coord run inside a timing run: the inner job is in its own
         # scope (outside the outer quota) but in the outer process tree, so
