@@ -1243,14 +1243,33 @@ class Coordinator:
         measured use. Only use up to its size comes off: use above it (a job
         in its process tree but in a scope of its own, an uncapped hold,
         noise) stays counted as load. Lease use is smoothed like the busy
-        figure, and counted once per process tree."""
+        figure, and counted once per process tree.
+
+        Busy cores outside every lease's process tree (a Docker container
+        under containerd-shim, say) are that lease's too, as in _unleased():
+        what is left of them after the other CPU leases' unmeasured claims
+        comes off as well, up to each exclusive-lock lease's unmeasured
+        size. An idle one therefore keeps its full size reserved."""
         once = self._counted_once() - (released or set())
         covered = self._covered()
         net = self.busy
+        attributed, slack, open_once = 0.0, 0.0, []
         for x in self.state["leases"]:
             own = self._own_cores.get(x["id"])
-            if own is not None and x["id"] in once and x["id"] not in covered:
-                net -= min(own, x["cores"])
+            if x["id"] in covered:
+                continue
+            attributed += own or 0.0
+            if x.get("io"):
+                continue
+            used = min(own or 0.0, x["cores"])
+            if x["id"] in once:
+                net -= used
+                open_once.append(x["cores"] - used)
+            else:
+                slack += x["cores"] - used
+        if open_once:
+            outside = self.busy - sum(g["cores"] for g in self._vms()) - attributed
+            net -= min(sum(open_once), max(0.0, outside - slack))
         return max(0.0, net)
 
     def _warming(self) -> list[dict]:
