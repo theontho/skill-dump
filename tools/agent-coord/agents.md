@@ -1,13 +1,16 @@
 # Shared CPU, RAM and agent messages (agent-coord)
 
-Several agents share this computer. Coordinate heavy work through the `agent-coord` user service (`agent-coord --help`):
+Ordinary tests, lint, builds, browser runs and dev servers need **no lease**.
+On Linux, skill-dump's agent launchers apply automatic RAM ceilings to the
+agent slice and each tool command; check `agent-coord inbox` if a command is
+stopped. These ceilings are not available on macOS or Windows.
 
-- **Before anything heavy** (more than 2 cores or 2 GB for more than a few minutes: alignment, variant calling, full test suites, big builds), run it through `agent-coord run --cores N --mem SIZE --label "what" -- COMMAND`.
+- **Lease only heavy jobs** (more than 2 cores or 2 GB for more than a few minutes), timing/exclusive work, GPU/VM use and disk reservations. Use `agent-coord run --cores N --mem SIZE --label "what" -- COMMAND`.
   - It waits its turn, then caps the command at N cores and SIZE of RAM on Linux and Windows. On macOS these are scheduling reservations, not hard caps.
   - Give the command's tools N threads.
   - Add `--expect 10m` when you know the run time; otherwise it learns from completed runs for your agent/label (30m initially). Jobs may pass a capacity-blocked head only if they finish before its projected start or leave its capacity free. Overruns that delay the head pause new backfill and notify their agent; estimates do not kill jobs.
 - `agent-coord check --cores N --mem SIZE` says whether a job that size may start now. `agent-coord status` shows who holds what.
-- Use `--io` for downloads, uploads and disk-streaming jobs; it defaults to 1 core and 512M.
+- For large transfers and disk-streaming leases, `--io` defaults to 1 core and 512M.
 - **Timed or performance runs:** for a GPU timing run use `--exclusive-lock gpu` (exclusive on the GPU, its cores guaranteed, CPU-only work keeps running beside it), plus `--headroom N` to keep N more cores unclaimed and bound timing noise. Use whole-machine `--exclusive` only when nothing else may run; small jobs (≤2 cores, ≤6G) still start during its first 30 min of waiting. A job started without a lease can be registered with `agent-coord hold … --pid PID`.
 - **Runs with multiple phases:** in the leased driver acquire `agent-coord phase --exclusive-lock gpu` only for the timing phase, then `agent-coord phase --release gpu` even on failure. Idle or overdue exclusive leases warn in `status` and the owner's inbox; a warning does not stop the job.
 - **Unattended runs:** use `agent-coord run --detach --unit NAME … -- COMMAND`, or register an existing driver using `hold --pidfile PATH` or `hold --unit NAME`. Watch the lease with `poll ID --json` rather than a captured PID. A tracked lease may report `restarting` without being gone.

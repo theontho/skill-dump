@@ -31,6 +31,30 @@ On macOS and Windows, CPU accounting uses the live process tree. Time from
 children that exit between samples may not be attributed to the lease. Linux
 also counts CPU time from reaped children.
 
+## Automatic RAM ceilings (Linux)
+
+Ordinary tests, lint, builds, browser runs and dev servers need no lease.
+Start agents through the [skill-dump launchers](../cli-launchers/README.md).
+Their scopes share `agents.slice`: reclaim starts at 75% of physical RAM,
+with a hard cap at 80%, up to 2 GiB of swap, and 4,096 tasks (including
+threads). Lease scopes remain separate and keep their own caps.
+
+The service also samples each CLI child's process tree and each orphaned
+process group in the scope about every five seconds. If their summed RSS
+exceeds 20% of host RAM, it sends TERM, then KILL to survivors on the next
+sample. The CLI itself is not a target. Check `agent-coord inbox` for the
+command, working directory, sampled peak and ceiling; the journal and
+`history` record the event without the command arguments. Set
+`AGENT_COORD_COMMAND_MEM_FRACTION` in the service to override the fraction
+(`0` disables command sampling, not the slice cap).
+This is a sampled guard; a fast burst may reach the kernel's slice cap first.
+The automatic ceilings do not apply on macOS, Windows, or where the Linux user
+manager cannot place the process in a cgroup v2 scope.
+
+Use leases for sustained heavy jobs (more than 2 cores or 2 GB for more
+than a few minutes), exclusive or timing work, GPU/VM use, and disk
+reservations.
+
 ## Use
 
 ```sh
@@ -75,7 +99,7 @@ agent-coord send --to worktree-ultima "done with the VM at 15:00"
 agent-coord send --to all "NAS scrub starting; IO will be slow"
 agent-coord inbox [--wait 10m]           # unread messages, then marked read
 agent-coord agents                       # who has been seen
-agent-coord history --since 6h           # lease events with wait/run times (--json)
+agent-coord history --since 6h           # leases and RAM-ceiling events (--json)
 ```
 
 Agents are named after their git worktree's folder (`worktree-ultima`), or

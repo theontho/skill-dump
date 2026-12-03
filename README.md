@@ -20,7 +20,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 
 | Tool | What it does | Needs |
 | --- | --- | --- |
-| [`agent-coord`](tools/agent-coord/README.md) | CPU/RAM/disk leases, named locks and messages between agents | Python 3.10+ on Linux (systemd), macOS (`psutil`) or Windows |
+| [`agent-coord`](tools/agent-coord/README.md) | Linux agent RAM ceilings, CPU/RAM/disk leases, locks and messages | Python 3.10+ on Linux (systemd), macOS (`psutil`) or Windows |
 | [`agent-wait`](tools/agent-wait/README.md) | One-shot waits with hard expiry and optional inbox notification | Python 3 on Linux, macOS or Windows; agent-coord on Linux |
 | [`pr-coord`](tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
 | [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
@@ -79,7 +79,7 @@ Create `tools/<name>/` with the program, a `README.md`, and a `tool.conf`:
 ```sh
 DESCRIPTION="One line for skill-dump list/status"
 BINS="command-name=file-in-this-dir"   # space-separated; linked into ~/.local/bin
-UNITS="name.service"                   # optional systemd user units, enabled and started
+UNITS="name.service name.slice"        # services enabled and started; slices load on demand
 RESTART_ON_CHANGE="name.service"       # optional; restarted when this tool's files change
 REQUIRES="python3 tmux systemctl"      # commands needed (systemctl = a systemd user session)
 OS="Linux"                             # optional; uname -s values, or Windows (must be listed to install there)
