@@ -3,7 +3,7 @@ set -euo pipefail
 
 program=${0##*/}
 case "$program" in
-  claude|codex|crush|cursor-agent|gemini|gh|opencode|pi) tool=$program ;;
+  claude|codex|copilot|crush|cursor-agent|gemini|gh|opencode|pi) tool=$program ;;
   ghui) tool=npm:@kitlangton/ghui ;;
   grok) tool=npm:@xai-official/grok ;;
   hunk) tool=aqua:modem-dev/hunk ;;
@@ -15,4 +15,37 @@ esac
 
 export MISE_MINIMUM_RELEASE_AGE=0
 mise use -g --quiet "$tool"
-exec mise x "$tool" -- "$program" "$@"
+case "$program" in
+  gh|ghui|hunk|playwright) exec mise x "$tool" -- "$program" "$@" ;;
+esac
+
+real=$(mise which --tool "$tool" "$program")
+if [[ ! -x $real || $real -ef $0 ]]; then
+  printf 'No mise executable for %s (got %s)\n' "$program" "$real" >&2
+  exit 127
+fi
+group=
+if [[ $(uname -s) == Linux && -r /proc/self/cgroup && -r /sys/fs/cgroup/cgroup.controllers ]]; then
+  group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+fi
+if [[ -n $group && $group/ != */agents.slice/* ]] &&
+   command -v systemd-run >/dev/null && command -v systemctl >/dev/null &&
+   systemctl --user show-environment >/dev/null 2>&1; then
+  # Older or restricted managers may reach the bus but refuse to move a
+  # process from a login session. Test the move without running the CLI twice.
+  if [[ $group/ != */user@"$UID".service/* ]] &&
+     ! systemd-run --user --scope --quiet --collect --slice=agents.slice \
+       --unit="skill-dump-agent-probe-$$" -- /bin/true </dev/null >/dev/null 2>&1; then
+    exec mise x "$tool" -- "$real" "$@"
+  fi
+  run_help=$(systemd-run --help 2>/dev/null) || run_help=
+  literal=()
+  # Older systemd versions do not expand arguments in scopes.
+  if [[ $run_help == *--expand-environment* ]]; then
+    literal=(--expand-environment=no)
+  fi
+  # Both execs keep this PID, which identifies the scope's protected CLI.
+  exec mise x "$tool" -- systemd-run --user --scope --quiet --collect \
+    "${literal[@]+"${literal[@]}"}" --slice=agents.slice --unit="agent-$program-$$" -- "$real" "$@"
+fi
+exec mise x "$tool" -- "$real" "$@"

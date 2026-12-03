@@ -12,6 +12,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "only Linux installs slices")
+    def test_agent_slice_installs_without_starting_or_stopping_live_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            for name in ("systemctl", "mise"):
+                executable = home / name
+                executable.write_text(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/systemctl.log\"\n"
+                )
+                executable.chmod(0o755)
+            env = dict(os.environ, HOME=directory, PATH=f"{home}:{os.environ['PATH']}",
+                       XDG_CONFIG_HOME=str(home / "config"), XDG_STATE_HOME=str(home / "state"),
+                       SKILL_DUMP_BIN_DIR=str(home / "bin"))
+            for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                env.pop(name, None)
+
+            def skill_dump(*args):
+                result = subprocess.run([str(ROOT / "bin/skill-dump"), *args], env=env,
+                                        text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            skill_dump("install", "--only", "agent-coord,cli-launchers",
+                       "--no-skills", "--no-agent-instructions", "--no-git-hooks")
+            unit = home / "config/systemd/user/agents.slice"
+            self.assertTrue(unit.is_file())
+            self.assertTrue((home / "bin/copilot").is_symlink())
+            skill_dump("uninstall")
+            self.assertFalse(unit.exists())
+            jobs = (home / "systemctl.log").read_text()
+            self.assertIn("enable --now --quiet agent-coord.service", jobs)
+            self.assertNotIn("agents.slice", jobs)
+
     def test_isolated_install_and_both_update_paths(self):
         with tempfile.TemporaryDirectory(prefix=".install-test-", dir=ROOT) as directory:
             temporary = Path(directory)
