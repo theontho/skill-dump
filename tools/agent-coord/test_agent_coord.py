@@ -4,6 +4,7 @@ import json
 import math
 import os
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2084,6 +2085,120 @@ class FootprintTest(unittest.TestCase):
             self.assertLess(reaped, active)
         else:
             self.assertGreaterEqual(reaped + 1e-6, active)  # sums in another order
+
+
+class CommandMemoryTest(unittest.TestCase):
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.scope = ac.CGROUP_ROOT / "agents.slice/agent-copilot-1000.scope"
+        self.group = "/agents.slice/agent-copilot-1000.scope"
+        guard = ac.CommandMemoryGuard(scopes=lambda: [self.scope], limit=100 * 1024**2)
+        self.coord = ac.Coordinator(
+            Path(state.name, "state.json"),
+            measure=lambda: {"vms": [], "busy": 0.0, "available": 8 * GIB},
+            cap=lambda: (4.0, 4 * GIB), command_guard=guard,
+        )
+        self.proc = self.mock("_scope_processes")
+        self.stop = self.mock("signal_process")
+        self.mock("_command_details", return_value=("mine", "/my/worktree", "npm test"))
+
+    def mock(self, name, **kwargs):
+        stub = patch.object(ac, name, **kwargs)
+        self.addCleanup(stub.stop)
+        return stub.start()
+
+    def process(self, parent, group, rss, start="123"):
+        return ac.AgentProcess(parent, group, start, rss * 1024**2)
+
+    def signalled(self):
+        return {(call.args[0], call.args[2], call.args[3]) for call in self.stop.call_args_list}
+
+    def test_summed_sibling_rss_stops_one_tree_but_keeps_cli_and_other_commands(self):
+        self.proc.return_value = {
+            1000: self.process(5, 1000, 500),
+            1001: self.process(1000, 1000, 5),
+            1002: self.process(1001, 1002, 60),
+            1003: self.process(1001, 1003, 60),
+            1004: self.process(1000, 1000, 95),
+        }
+        with patch("sys.stderr") as journal:
+            self.coord.tick()
+        self.assertEqual(self.signalled(), {(pid, signal.SIGTERM, self.group) for pid in (1001, 1002, 1003)})
+        self.assertIn("command RAM ceiling", str(journal.write.call_args_list))
+        messages = self.coord.handle({"op": "inbox", "agent": "mine"})["messages"]
+        self.assertEqual(len(messages), 1)
+        for value in ("npm test", "/my/worktree", "125 MiB RSS", "100 MiB"):
+            self.assertIn(value, messages[0]["text"])
+        self.assertEqual(self.coord.handle({"op": "inbox", "agent": "other"})["messages"], [])
+        self.assertEqual(self.coord.state_file.stat().st_mode & 0o777, 0o600)
+        [event] = ac.read_history(0, self.coord.history_file)
+        self.assertEqual(event["event"], "command-memory-limit")
+        self.assertEqual((event["agent"], event["mem_peak"], event["mem_limit"]),
+                         ("mine", 125 * 1024**2, 100 * 1024**2))
+        self.assertNotIn("npm test", self.coord.history_file.read_text())
+
+    def test_orphan_group_escalates_to_kill_without_hitting_reused_pid(self):
+        self.proc.return_value = {
+            1000: self.process(5, 1000, 1),
+            1001: self.process(1, 1001, 60),
+            1002: self.process(1, 1001, 60),
+            1003: self.process(1002, 1003, 1),
+        }
+        with patch("sys.stderr"):
+            self.coord.tick()
+        self.assertEqual(self.signalled(), {(pid, signal.SIGTERM, self.group) for pid in (1001, 1002, 1003)})
+        self.stop.reset_mock()
+        self.proc.return_value = {
+            1000: self.process(5, 1000, 1),
+            1001: self.process(1000, 1000, 60, start="456"),
+            1002: self.process(1, 1001, 60),
+            1003: self.process(1, 1003, 1),
+            1004: self.process(1002, 1004, 60),
+            1005: self.process(1, 1001, 60),
+        }
+        with patch.object(ac.time, "monotonic", return_value=time.monotonic() + ac.TRACK_INTERVAL + 1):
+            self.coord.tick()
+        self.assertEqual(self.signalled(), {(pid, signal.SIGKILL, self.group) for pid in (1002, 1003, 1004, 1005)})
+        self.assertEqual(len(ac.read_history(0, self.coord.history_file)), 1)
+
+    def test_gemini_relaunch_worker_stays_alive_when_its_tool_exceeds_ceiling(self):
+        self.scope = self.scope.with_name("agent-gemini-1000.scope")
+        self.group = "/agents.slice/agent-gemini-1000.scope"
+        self.proc.return_value = {
+            1000: self.process(5, 1000, 10),
+            1001: self.process(1000, 1000, 150),
+            1002: self.process(1001, 1000, 105),
+        }
+        with patch.object(ac, "_process_env", side_effect=lambda pid, _: "true" if pid != 1000 else ""), \
+                patch.object(ac.os.path, "samefile", return_value=True), patch("sys.stderr"):
+            self.coord.tick()
+        self.assertEqual(self.signalled(), {(1002, signal.SIGTERM, self.group)})
+
+
+class CommandMemoryScopeTest(unittest.TestCase):
+    def test_agent_scope_filters_lease_processes_and_rechecks_before_signalling(self):
+        group = "/agents.slice/agent-copilot-1000.scope"
+        lease = f"{group}/agent-coord-L1-1001.scope"
+        with tempfile.TemporaryDirectory() as root:
+            scope = Path(root)
+            (scope / "cgroup.procs").write_text("1000\n1001\n")
+            stat_line = "1000 (test (name)) S 1 1000" + " 0" * 19
+            read = Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                return stat_line if str(path).startswith("/proc/") else read(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", read_text), \
+                    patch.object(ac, "_cgroup_of", side_effect={1000: group, 1001: lease}.get):
+                processes = ac._scope_processes(scope, group)
+        self.assertEqual(set(processes), {1000})
+        with patch.object(ac, "_cgroup_of", return_value=lease), \
+                patch.object(ac, "process_start", return_value="123"), \
+                patch.object(ac.os, "pidfd_open", side_effect=ProcessLookupError, create=True), \
+                patch.object(ac.os, "kill") as kill:
+            ac.signal_process(1001, "123", signal.SIGTERM, group)
+        kill.assert_not_called()
 
 
 class ArchiveTest(unittest.TestCase):

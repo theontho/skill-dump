@@ -20,6 +20,7 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -29,7 +30,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 WINDOWS = sys.platform == "win32"
 DARWIN = sys.platform == "darwin"
@@ -53,7 +56,7 @@ RUNTIME = Path(os.environ.get("AGENT_COORD_RUNTIME_DIR") or _runtime)
 SOCKET = RUNTIME / ("endpoint.json" if WINDOWS else "sock")
 STATE_FILE = Path(os.environ.get("AGENT_COORD_STATE_DIR") or
                   Path(os.environ.get("XDG_STATE_HOME") or _state_home) / "agent-coord") / "state.json"
-# One JSON line per lease event, next to the state; rotated by size.
+# JSONL events next to the state, rotated by size.
 HISTORY_FILE = STATE_FILE.with_name("history.jsonl")
 HISTORY_MAX_BYTES = 8 * 1024**2
 HISTORY_KEEP = 4  # rotated files kept: history.jsonl.1 .. .4
@@ -109,6 +112,11 @@ def _env_float(name: str, default: float) -> float:
     except ValueError:
         return default
 
+
+# Fraction of physical RAM, read once by the Linux service.
+COMMAND_MEM_FRACTION = _env_float("AGENT_COORD_COMMAND_MEM_FRACTION", 0.20)
+if not 0 <= COMMAND_MEM_FRACTION <= 1:
+    COMMAND_MEM_FRACTION = 0.20
 
 # Measured memory admission. A request that does not fit by reservation (every
 # lease at its full size) may still start when the memory actually available,
@@ -295,7 +303,7 @@ def process_start(pid: int) -> str | None:
         return None
 
 
-def signal_watcher(pid: int, start: str, sig: int) -> None:
+def signal_process(pid: int, start: str, sig: int, scope: str | None = None) -> None:
     # Pin the process on kernels/Python versions with pidfds so PID reuse
     # between the identity check and signalling cannot hit a different job.
     fd = None
@@ -305,7 +313,7 @@ def signal_watcher(pid: int, start: str, sig: int) -> None:
                 fd = os.pidfd_open(pid)
             except OSError:
                 pass
-        if process_start(pid) == start:
+        if process_start(pid) == start and (scope is None or _in_agent_scope(_cgroup_of(pid), scope)):
             if fd is None:
                 os.kill(pid, sig)
             else:
@@ -448,6 +456,7 @@ def tree_footprint(pid: int) -> int:
 
 SCOPE_PREFIX = "agent-coord-"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+AGENT_SCOPE = re.compile(r"agent-([a-z][a-z-]*)-([1-9]\d*)\.scope\Z")
 
 
 def _cgroup_of(pid: int) -> str | None:
@@ -465,6 +474,178 @@ def _cgroup_int(path: Path) -> int | None:
         return int(path.read_text().split()[0])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _in_agent_scope(group: str | None, scope: str) -> bool:
+    if not group or not (group == scope or group.startswith(scope + "/")):
+        return False
+    return not any(part.startswith(SCOPE_PREFIX) and part.endswith(".scope")
+                   for part in group[len(scope):].split("/"))
+
+
+def _rss_over_limit(peak: int, limit: int) -> str:
+    return f"peak {peak / 1024**2:,.0f} MiB RSS > {limit / 1024**2:,.0f} MiB"
+
+
+def _agent_scopes():
+    parts = (_cgroup_of(os.getpid()) or "").split("/")
+    manager = f"user@{os.getuid()}.service"
+    if manager in parts:
+        root = CGROUP_ROOT.joinpath(*parts[1:parts.index(manager) + 1], "agents.slice")
+        yield from root.glob("agent-*.scope")
+
+
+class AgentProcess(NamedTuple):
+    parent: int
+    group: int
+    start: str
+    rss: int
+
+
+def _scope_processes(path: Path, scope: str) -> dict[int, AgentProcess]:
+    processes = {}
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    for procs in path.rglob("cgroup.procs"):
+        try:
+            pids = procs.read_text().split()
+        except OSError:
+            continue
+        for token in pids:
+            try:
+                pid = int(token)
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                if fields[0] not in ("Z", "X") and _in_agent_scope(_cgroup_of(pid), scope):
+                    processes[pid] = AgentProcess(int(fields[1]), int(fields[2]), fields[19],
+                                                  max(0, int(fields[21])) * page_size)
+            except (OSError, ValueError, IndexError):
+                continue  # Exited or left the scope during the sample.
+    return processes
+
+
+def _process_env(pid: int, key: bytes) -> str:
+    try:
+        fields = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return next((os.fsdecode(field[len(key):]) for field in fields if field.startswith(key)), "")
+    except OSError:
+        return ""
+
+
+def _gemini_workers(cli: int, processes: dict[int, AgentProcess]) -> set[int]:
+    # Gemini's Node supervisor can relaunch the real CLI with a larger heap.
+    # The marker is inherited by tools, so don't treat a worker's children as CLIs.
+    key = b"GEMINI_CLI_NO_RELAUNCH="
+    if cli not in processes or _process_env(cli, key):
+        return set()
+    workers = set()
+    for pid, proc in processes.items():
+        if proc.parent == cli and _process_env(pid, key) == "true":
+            try:
+                if os.path.samefile(f"/proc/{cli}/exe", f"/proc/{pid}/exe"):
+                    workers.add(pid)
+            except OSError:
+                continue
+    return workers
+
+
+def _command_details(pid: int, cli: int, frontend: str) -> tuple[str, str, str]:
+    def cwd(current: int) -> str:
+        try:
+            return os.readlink(f"/proc/{current}/cwd")
+        except OSError:
+            return ""
+
+    directory = cwd(pid)
+    key = b"AGENT_COORD_AS="
+    owner = _process_env(pid, key).strip() or _process_env(cli, key).strip()
+    try:
+        with Path(f"/proc/{pid}/cmdline").open("rb") as stream:
+            data = stream.read(1025)
+        command = shlex.join(os.fsdecode(arg) for arg in data[:1024].removesuffix(b"\0").split(b"\0"))
+        if len(data) > 1024:
+            command += "…"
+    except OSError:
+        command = ""
+    worktree = cwd(cli) or directory
+    if not owner:
+        owner = _agent_for_cwd(worktree) if worktree else "unknown"
+    # Keep raw terminal controls (including newlines in args) out of the inbox.
+    command = "".join(c if c.isprintable() else repr(c)[1:-1] for c in command)
+    return owner, directory or worktree, command or f"{frontend} child PID {pid}"
+
+
+class CommandMemoryGuard:
+    """Track sibling tool trees without ever signalling the scope's CLI."""
+
+    def __init__(self, scopes=_agent_scopes, limit: int | None = None):
+        self.scopes = scopes
+        self.limit = int(mem_total() * COMMAND_MEM_FRACTION) if limit is None else limit
+        self.pending: dict[str, list[tuple[set[tuple[int, str]], set[int]]]] = {}
+
+    def sample(self, protected: set[int]):
+        if not self.limit:
+            return
+        previous, self.pending = self.pending, {}
+        for path in self.scopes():
+            if not (match := AGENT_SCOPE.fullmatch(path.name)):
+                continue
+            frontend, pid = match.groups()
+            cli = int(pid)
+            scope = "/" + path.relative_to(CGROUP_ROOT).as_posix()
+            processes = _scope_processes(path, scope)
+            clis = {cli}
+            if frontend == "gemini":
+                clis.update(_gemini_workers(cli, processes))
+            candidates = processes.keys() - protected - clis
+            children = defaultdict(list)
+            for pid in candidates:
+                children[processes[pid].parent].append(pid)
+
+            def descendants(roots):
+                seen, stack = set(), list(roots)
+                while stack:
+                    pid = stack.pop()
+                    if pid not in seen:
+                        seen.add(pid)
+                        stack.extend(children[pid])
+                return seen
+
+            def stop(pids, sig):
+                for pid in pids:
+                    signal_process(pid, processes[pid].start, sig, scope)
+
+            # Reap survivors on the next sample. Catch new descendants and
+            # members of dedicated process groups even if their parent exited.
+            killing = set()
+            for identities, groups in previous.get(scope, ()):
+                known = {pid for pid in candidates if (pid, processes[pid].start) in identities}
+                # Without a known member, a numeric PGID may have been reused.
+                active_groups = groups & {processes[pid].group for pid in known}
+                survivors = known | {pid for pid in candidates if processes[pid].group in active_groups}
+                killing.update(descendants(survivors))
+            stop(killing, signal.SIGKILL)
+
+            commands = {pid: descendants([pid]) for leader in clis for pid in children[leader]}
+            orphans = defaultdict(list)
+            for pid in candidates:
+                parent = processes[pid].parent
+                if parent not in clis and parent not in candidates:
+                    orphans[processes[pid].group].append(pid)
+            for group, roots in orphans.items():
+                representative = group if group in roots else min(roots)
+                commands[representative] = descendants(roots)
+
+            for root, members in commands.items():
+                members -= killing
+                rss = sum(processes[pid].rss for pid in members)
+                if rss <= self.limit:
+                    continue
+                owner, cwd, command = _command_details(root, cli, frontend)
+                dedicated_groups = ({processes[pid].group for pid in members}
+                                    - {processes[pid].group for pid in processes.keys() - members})
+                identities = {(pid, processes[pid].start) for pid in members}
+                self.pending.setdefault(scope, []).append((identities, dedicated_groups))
+                stop([root, *(members - {root})] if root in members else members, signal.SIGTERM)
+                yield path.name, owner, cwd, command, rss, self.limit
 
 
 def scope_memory(pid: int) -> tuple[int, int | None] | None:
@@ -577,19 +758,21 @@ def measure_vms(sample: float = 1.0) -> list[dict]:
     return list(guests.values())
 
 
-def default_agent() -> str:
-    if name := os.environ.get("AGENT_COORD_AS", "").strip():
-        return name
+def _agent_for_cwd(cwd: str) -> str:
     try:
         top = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True, timeout=5,
+            cwd=cwd, capture_output=True, text=True, check=True, timeout=5,
         ).stdout.strip()  # fmt: skip
         if top:
             return Path(top).name
     except (OSError, subprocess.SubprocessError):
         pass
-    return Path.cwd().name
+    return Path(cwd).name or "unknown"
+
+
+def default_agent() -> str:
+    return os.environ.get("AGENT_COORD_AS", "").strip() or _agent_for_cwd(os.getcwd())
 
 
 def load_average() -> list[float] | None:
@@ -836,7 +1019,7 @@ class Coordinator:
                  history_file: Path | None = None, footprint=tree_footprint,
                  cpu_seconds=tree_cpu_seconds, tree_pids=tree_pids,
                  scope_memory=scope_memory, measured_mem: bool | None = None,
-                 gpu_sample=gpu_utilization):
+                 gpu_sample=gpu_utilization, command_guard: CommandMemoryGuard | None = None):
         self._saved = None
         self._peak_samples: dict[tuple, list[int]] = {}
         self.scope_memory = scope_memory
@@ -869,6 +1052,7 @@ class Coordinator:
         self._low_since: dict[tuple[str, str], float] = {}
         self.gpu_sample = gpu_sample
         self._track_at = -math.inf
+        self.command_guard = command_guard
         self._exclusive_sample_at = -math.inf
         self.state_file = state_file
         self.history_file = history_file or state_file.with_name(HISTORY_FILE.name)
@@ -901,6 +1085,9 @@ class Coordinator:
             return
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
+        # Inbox messages may include command arguments.
+        tmp.touch(mode=0o600, exist_ok=True)
+        tmp.chmod(0o600)
         tmp.write_text(serialized)
         tmp.replace(self.state_file)
         self._saved = serialized
@@ -921,6 +1108,9 @@ class Coordinator:
         entry.update(extra)
         if self._samples is not None:
             self._remember(entry)
+        self._append_history(entry)
+
+    def _append_history(self, entry: dict) -> None:
         path = self.history_file
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1193,7 @@ class Coordinator:
                 continue
             if "kill_after" in watch:
                 if now >= watch["kill_after"]:
-                    signal_watcher(pid, watch["start"], signal.SIGKILL)
+                    signal_process(pid, watch["start"], signal.SIGKILL)
                     changed = True
                     continue
                 live.append(watch)
@@ -1015,7 +1205,7 @@ class Coordinator:
             else:
                 live.append(watch)
                 continue
-            signal_watcher(pid, watch["start"], signal.SIGTERM)
+            signal_process(pid, watch["start"], signal.SIGTERM)
             # Let agent-wait stop its child command and post a result first.
             watch["kill_after"] = now + TICK
             live.append(watch)
@@ -1031,6 +1221,19 @@ class Coordinator:
         with self.lock:
             targets = [(x["id"], x.get("unit"), x.get("pidfile"))
                        for x in self.state["leases"] if x.get("pidfile") or x.get("unit")]
+            # The runner can forward signals into an otherwise protected scope.
+            runners = {x["pid"] for x in self.state["leases"] if not x.get("running")}
+        if self.command_guard is not None:
+            for scope, owner, cwd, command, peak, limit in self.command_guard.sample(runners):
+                summary = f"command RAM ceiling: {_rss_over_limit(peak, limit)}"
+                print(f"agent-coord: {scope}: {summary}", file=sys.stderr, flush=True)
+                with self.lock:
+                    self._append_history({
+                        "time": round(time.time(), 1), "event": "command-memory-limit",
+                        "agent": owner, "scope": scope, "mem_peak": peak, "mem_limit": limit,
+                    })
+                    self._post("agent-coord", owner, f"{summary}; stopping {command} in {cwd!r}")
+                    self._save()
         units = {name: unit_pid(name) for name in {unit for _, unit, _ in targets if unit}}
         files = {path: read_pidfile(path) for path in {file for _, _, file in targets if file}}
         found = {}
@@ -2357,6 +2560,11 @@ def serve(
             return
     else:
         socket_path.unlink(missing_ok=True)
+    if (sys.platform == "linux" and socket_path == SOCKET and state_file == STATE_FILE
+            and not os.environ.get("AGENT_COORD_RUNTIME_DIR")
+            and not os.environ.get("AGENT_COORD_STATE_DIR")
+            and "command_guard" not in coordinator_args):
+        coordinator_args["command_guard"] = CommandMemoryGuard()
     coordinator = Coordinator(state_file, **coordinator_args)
 
     class Handler(socketserver.StreamRequestHandler):
@@ -3170,6 +3378,10 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 0
     for e in events:
         stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(e["time"]))
+        if e["event"] == "command-memory-limit":
+            print(f"{stamp} {e['event']} {e['agent']}: {e['scope']} "
+                  + _rss_over_limit(e["mem_peak"], e["mem_limit"]))
+            continue
         flag = {"machine": " EXCLUSIVE", "lock": " EXCLUSIVE-ON "
                 + ",".join(e.get("exclusive_locks", []))}.get(e.get("exclusive"), "")  # fmt: skip
         if e.get("locks"):
@@ -3202,7 +3414,7 @@ def cmd_history(args: argparse.Namespace) -> int:
               + (f" [{', '.join(times)}]" if times else "")
               + (f" -- {detail}" if detail else ""))  # fmt: skip
     if not events:
-        print("no lease events in that time")
+        print("no events in that time")
     return 0
 
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Safety ceilings for agent CLI sessions
+
+[Slice]
+MemoryHigh=75%
+MemoryMax=80%
+MemorySwapMax=2G
+TasksMax=4096

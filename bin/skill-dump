@@ -281,6 +281,7 @@ remove_stale() {
     [[ -e $path || -L $path ]] || continue
     if [[ -L $path ]] || { [[ -f $path ]] && grep -Fq "$MARKER" "$path"; }; then
       case $path in
+        "$UNIT_DIR"/*.slice) ;; # Stopping a slice would kill the sessions in it.
         "$UNIT_DIR"/*) have_systemd_user && systemctl --user disable --now "$(basename "$path")" >/dev/null 2>&1 || true ;;
         "$LAUNCH_DIR"/*) launchctl bootout "gui/$(id -u)/$(basename "$path" .plist)" >/dev/null 2>&1 || true ;;
       esac
@@ -392,6 +393,7 @@ install_tools() {
     fi
     for unit in $UNITS; do
       write_rendered "$SD_HOME/tools/$tool/$unit" "$UNIT_DIR/$unit" "#" || continue
+      [[ $unit != *.slice ]] || continue # Slices start on demand; never restart live sessions.
       [[ $INSTALL_ONLY == yes ]] || ENABLE_UNITS+=("$unit")
       if in_list "$unit" "$RESTART_ON_CHANGE" &&
         { [[ $old_hash != "$new_hash" ]] || in_list "$unit" "${CHANGED_UNITS[*]+"${CHANGED_UNITS[*]}"}"; }; then
