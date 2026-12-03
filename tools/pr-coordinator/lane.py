@@ -23,11 +23,13 @@ def git(*args, cwd=None, check=True):
 
 
 def touches(number):
+    # The files API pages up to 3,000 files; `gh pr diff` refuses PRs over 300 (HTTP 406).
     result = gh(
-        "pr",
-        "diff",
-        str(number),
-        "--name-only",
+        "api",
+        "--paginate",
+        f"repos/{P.repo}/pulls/{number}/files?per_page=100",
+        "--jq",
+        ".[].filename",
         capture_output=True,
         text=True,
         timeout=90,
