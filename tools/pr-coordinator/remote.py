@@ -697,7 +697,7 @@ def check_cert_review(pr, head, force, *, warn=False):
         raise ValueError("head changed before certification")
     if not eligible({**row, "isDraft": False}):
         raise ValueError(
-            "cert-pr needs an eligible owner PR in the configured repository"
+            "cert-pr needs an eligible owner or allowlisted bot PR in the configured repository"
         )
     if not review_state(pr, head, row).settled:
         if not force:

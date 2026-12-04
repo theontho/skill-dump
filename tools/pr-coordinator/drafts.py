@@ -1,4 +1,4 @@
-"""Verify and adopt an owner draft without bypassing the landing train."""
+"""Verify and adopt a draft without bypassing the landing train."""
 
 import argparse
 import os
@@ -15,33 +15,46 @@ from cert_policy import (
     routed,
     statuses,
 )
-from landing import assert_owner, json_gh, labels, paused, review
+from landing import (
+    allowed_bot,
+    assert_owner,
+    bot_admission,
+    bot_admitted,
+    eligible,
+    json_gh,
+    owner_authored,
+    paused,
+    review,
+)
 from reconcile import cert_pid
 from runtime import P, cli, gh, load, locked, save
 from stack_landing import lookup
 from worktrees import prepare
 
 
-def owner_pr(pr, *, draft):
+def landing_pr(pr, *, draft):
     row = review(pr)
-    target = row["baseRefName"]
-    if not draft and target != P.base and (stack := lookup(pr)):
-        target = stack.base
-    if (
-        row["state"] != "OPEN"
-        or row["isDraft"] != draft
-        or (row["author"] or {}).get("login") != P.owner
-        or row["isCrossRepository"]
-        or target != P.base
-        or row["labels"]["pageInfo"]["hasNextPage"]
-        or P.hands_off in labels(row)
-    ):
-        raise ValueError("not an eligible owner PR in the expected draft state")
+    stack = (
+        lookup(pr)
+        if not draft and row["baseRefName"] != P.base and owner_authored(row)
+        else None
+    )
+    if not eligible(row, draft=draft, stack=stack):
+        raise ValueError(
+            "not an eligible owner or allowlisted bot PR in the expected draft state"
+        )
+    return row
+
+
+def ready_pr(pr):
+    row = landing_pr(pr, draft=False)
+    if not bot_admitted(pr, row):
+        raise ValueError("bot PR head needs readiness admission via finish-draft")
     return row
 
 
 def handoff(pr, head=None):
-    row = owner_pr(pr, draft=False)
+    row = ready_pr(pr)
     head = head or row["headRefOid"]
     if row["headRefOid"] != head:
         raise ValueError("head changed before handoff")
@@ -152,7 +165,7 @@ def request_certification(pr, head, targets):
 
 def await_review(pr, head):
     with locked(f"draft-prerequisites-{pr}.lock"):
-        row = owner_pr(pr, draft=True)
+        row = landing_pr(pr, draft=True)
         if row["headRefOid"] != head:
             return
         state = review_state(pr, head, row)
@@ -198,7 +211,7 @@ def await_review(pr, head):
 
 def record_independent_review(pr, head):
     with locked(f"draft-prerequisites-{pr}.lock"):
-        row = owner_pr(pr, draft=True)
+        row = landing_pr(pr, draft=True)
         if row["headRefOid"] != head:
             raise ValueError(
                 "--independent-review must match the full published draft head SHA"
@@ -238,7 +251,7 @@ def request_missing(pr, head, result, *, base=None):
         marker = load(path, {})
         if marker.get("head") != head:
             marker = {"head": head}
-        row = owner_pr(pr, draft=True)
+        row = landing_pr(pr, draft=True)
         if row["headRefOid"] != head:
             return False
         requested = marker.get("cert", [])
@@ -289,7 +302,7 @@ def watch(pr):
     while True:
         if time.monotonic() >= deadline:
             raise ValueError("timed out waiting for settled review and certification")
-        row = owner_pr(pr, draft=True)
+        row = landing_pr(pr, draft=True)
         head = row["headRefOid"]
         state = review_state(pr, head, row)
         if not state.settled:
@@ -308,7 +321,7 @@ def watch(pr):
         previous_head = head
         if (
             complete(result, planned=planned)
-            and owner_pr(pr, draft=True)["headRefOid"] == head
+            and landing_pr(pr, draft=True)["headRefOid"] == head
         ):
             print(
                 f"PR {pr} head {head[:9]}: review and certification plan settled",
@@ -407,7 +420,7 @@ def try_admit(pr, head, branch, *, active=lambda: True):
             planned = (
                 plan_outcome(pr, head, base) == "complete" if base is not None else None
             )
-            row = owner_pr(pr, draft=True)
+            row = landing_pr(pr, draft=True)
             state = review_state(pr, head, row)
             if row["headRefOid"] != head or not complete(
                 evidence(pr, head, state=state), planned=planned
@@ -424,7 +437,7 @@ def try_admit(pr, head, branch, *, active=lambda: True):
                     check=True,
                     timeout=90,
                 )
-            row = owner_pr(pr, draft=True)
+            row = landing_pr(pr, draft=True)
             if (
                 row["headRefOid"] != head
                 or not review_state(pr, head, row).settled
@@ -433,6 +446,13 @@ def try_admit(pr, head, branch, *, active=lambda: True):
                 raise ValueError("draft head, review or certification base changed")
             if paused() or not active():
                 return "PR readiness admission is paused or withdrawn"
+            admission = bot_admission(pr) if allowed_bot(row) else None
+            if admission:
+                if row["headRefName"] != branch:
+                    raise ValueError("bot PR branch changed before readiness")
+                # Never reuse an earlier admission when re-admitting the same head.
+                admission.parent.mkdir(mode=0o700, exist_ok=True)
+                admission.unlink(missing_ok=True)
             since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             gh("pr", "ready", str(pr), check=True, timeout=90)
             if workflow := P.get("drafts", "ready_workflow"):
@@ -447,16 +467,43 @@ def try_admit(pr, head, branch, *, active=lambda: True):
                         "suffix": P.get("drafts", "ready_run_suffix", "/ ready"),
                     },
                 )
+            if admission:
+                ready = landing_pr(pr, draft=False)
+                if (
+                    not allowed_bot(ready)
+                    or ready["headRefOid"] != head
+                    or ready["headRefName"] != branch
+                ):
+                    raise ValueError("bot PR head or eligibility changed at readiness")
+                save(admission, {"head": head, "branch": branch})
     except BlockingIOError:
         return "Another readiness admission is in progress"
-    if owner_pr(pr, draft=False)["headRefOid"] != head:
+    if ready_pr(pr)["headRefOid"] != head:
         raise ValueError("head changed at readiness; not submitted to train")
     return None
 
 
-def finish(pr):
+def finish(pr, *, independent_review=None):
     with locked(f"finish-draft-{pr}.lock", wait=False):
-        if not review(pr)["isDraft"]:
+        row = review(pr)
+        if not row["isDraft"] and allowed_bot(row) and not bot_admitted(pr, row):
+            if not eligible(row):
+                raise ValueError("bot PR is not eligible for readiness admission")
+            if paused() or row["mergeQueueEntry"] or row["autoMergeRequest"]:
+                raise ValueError(
+                    "cannot draft a bot PR while paused, queued or set to auto-merge"
+                )
+            if independent_review and independent_review != row["headRefOid"]:
+                raise ValueError(
+                    "--independent-review must match the full published head SHA"
+                )
+            gh("pr", "ready", str(pr), "--undo", check=True, timeout=90)
+            if landing_pr(pr, draft=True)["headRefOid"] != row["headRefOid"]:
+                raise ValueError("bot PR head changed during conversion to draft")
+            row = {**row, "isDraft": True}
+        if independent_review:
+            record_independent_review(pr, independent_review)
+        if not row["isDraft"]:
             marker = load(P.data / "ready-admission.json", {})
             return handoff(pr, marker["head"] if marker.get("pr") == pr else None)
         head = watch(pr)
@@ -479,12 +526,15 @@ def main(command):
         parser.error("provide a positive PR number")
     try:
         assert_owner()
-        if getattr(args, "independent_review", None):
-            record_independent_review(args.pr, args.independent_review)
+        independent_review = getattr(args, "independent_review", None)
+        if command == "finish-draft":
+            return finish(args.pr, independent_review=independent_review)
         if command == "watch-draft":
+            if independent_review:
+                record_independent_review(args.pr, independent_review)
             watch(args.pr)
             return 0
-        return (finish if command == "finish-draft" else handoff)(args.pr)
+        return handoff(args.pr)
     except (
         OSError,
         RuntimeError,
