@@ -12,7 +12,10 @@ from pathlib import Path
 import stack_landing as stacks
 from landing import (
     EnqueueResult,
+    allowed_bot,
     assert_owner,
+    bot_admission,
+    bot_admitted,
     checks,
     eligible,
     enqueue_result,
@@ -588,10 +591,16 @@ def refresh_to_draft(n, wt, branch, head, *, active):
     current = review(n)
     if not active() or not eligible(current) or current["headRefOid"] != head:
         return
+    bot = allowed_bot(current)
+    if bot and (not bot_admitted(n, current) or current["headRefName"] != branch):
+        need_agent(n, f"#{n}: bot PR branch or admission changed; no refresh made.")
+        return
     if current["mergeQueueEntry"] or current["autoMergeRequest"]:
         need_agent(n, f"#{n}: dequeue or disable auto-merge before refreshing this PR.")
         return
     gh("pr", "ready", str(n), "--undo", check=True, timeout=90)
+    if bot:
+        bot_admission(n).unlink(missing_ok=True)
     pushed = refresh(n, wt, branch, active=active, draft_head=head)
     if pushed:
         need_agent(
@@ -629,7 +638,7 @@ def assigned(entry):
 
 
 def admit_waiting(entry):
-    from drafts import owner_pr, try_admit
+    from drafts import ready_pr, try_admit
 
     n, head = entry["pr"], entry["head"]
     with locked(f"finish-draft-{n}.lock", wait=False):
@@ -649,7 +658,7 @@ def admit_waiting(entry):
                 return
         else:
             # Recover if interrupted after marking ready but before updating train.json.
-            if owner_pr(n, draft=False)["headRefOid"] != head:
+            if ready_pr(n)["headRefOid"] != head:
                 raise ValueError("head changed before train registration")
         register(n, entry["worktree"], head, expected=entry["token"])
 
@@ -756,11 +765,15 @@ def land(entry):
         except stacks.StackError as exc:
             need_agent(n, f"Could not determine stack membership: {exc}")
             return
-        if not eligible(review(n), stack=stack):
+        current = review(n)
+        if not eligible(current, stack=stack):
             need_agent(
                 n,
-                f"#{n} is not an eligible ready owner PR targeting the configured base.",
+                f"#{n} is not an eligible ready owner or allowlisted bot PR targeting the configured base.",
             )
+            return
+        if not bot_admitted(n, current):
+            need_agent(n, f"#{n}: bot PR head needs readiness admission via finish-draft.")
             return
         if in_queue(n):
             status(n, "queued", "already in the merge queue; watching")
@@ -876,7 +889,7 @@ def main():
     if a.cmd in {"add", "retry", "remove"} and (a.pr is None or a.pr < 1):
         p.error(f"{a.cmd} requires a positive PR number")
     if a.cmd in {"add", "retry"}:
-        from drafts import handoff_worktree, owner_pr
+        from drafts import handoff_worktree, ready_pr
 
         assert_owner()
         retry = a.cmd == "retry"
@@ -893,7 +906,7 @@ def main():
             if parked is None:
                 raise ValueError(f"#{a.pr} has no blocked landing train entry")
             path = path or parked["worktree"]
-        head = owner_pr(a.pr, draft=False)["headRefOid"]
+        head = ready_pr(a.pr)["headRefOid"]
         wt = Path(path).expanduser() if path else P.worktree(a.pr)
         if not wt.exists() and not wt.is_symlink():
             wt, _ = handoff_worktree(a.pr, head)

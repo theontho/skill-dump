@@ -225,7 +225,7 @@ def supervise_cycle():
                 continue
             if (
                 n in train
-                or not eligible(current)
+                or not eligible(current, allow_bots=False)
                 or current["mergeQueueEntry"]
                 or current["autoMergeRequest"]
             ):

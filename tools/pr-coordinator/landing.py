@@ -5,7 +5,7 @@ import subprocess
 from enum import Enum, auto
 
 import stack_landing as stacks
-from runtime import P, gh
+from runtime import P, gh, load
 
 
 def json_gh(*args):
@@ -96,7 +96,7 @@ def checks(number):
 def review(number):
     return pull(
         number,
-        "id state isDraft author{login} isCrossRepository baseRefName headRefName headRefOid "
+        "id state isDraft author{__typename login} isCrossRepository baseRefName headRefName headRefOid "
         "mergeable mergeStateStatus reviewDecision mergeQueueEntry{position} autoMergeRequest{enabledAt} "
         "labels(first:100){nodes{name} pageInfo{hasNextPage}} "
         "reviewRequests(first:100){nodes{requestedReviewer{... on Bot{login} ... on User{login}}} "
@@ -109,19 +109,48 @@ def labels(info):
     return {entry["name"] for entry in info["labels"]["nodes"]}
 
 
-def eligible(info, *, owned=True, stack=None):
+def allowed_bot(info):
+    author = info.get("author") or {}
+    # GraphQL returns an unprefixed login for a Bot; the config uses app/<login>.
+    branches = P.bot_branches.get(f"app/{author.get('login')}", ())
+    return (
+        author.get("__typename") == "Bot"
+        and info["isCrossRepository"] is False
+        and info["baseRefName"] == P.base
+        and info["headRefName"] in branches
+    )
+
+
+def owner_authored(info):
+    return (
+        (info.get("author") or {}).get("login") == P.owner
+        and not info["isCrossRepository"]
+    )
+
+
+def bot_admission(pr):
+    return P.data / "bot-admissions" / f"{pr}.json"
+
+
+def bot_admitted(pr, info):
+    """Only allowlisted bots need a local record of exact-head readiness admission."""
+    return not allowed_bot(info) or load(bot_admission(pr), {}) == {
+        "head": info["headRefOid"],
+        "branch": info["headRefName"],
+    }
+
+
+def eligible(info, *, owned=True, stack=None, draft=False, allow_bots=True):
     if (
         not info
         or info["state"] != "OPEN"
-        or info["isDraft"]
+        or info["isDraft"] != draft
         or (stack.base if stack else info["baseRefName"]) != P.base
     ):
         return False
     if info["labels"]["pageInfo"]["hasNextPage"] or P.hands_off in labels(info):
         return False
-    if owned and (
-        (info.get("author") or {}).get("login") != P.owner or info["isCrossRepository"]
-    ):
+    if owned and not (owner_authored(info) or (allow_bots and allowed_bot(info))):
         return False
     return True
 
@@ -284,6 +313,7 @@ def stack_enqueue(pr, head, stack, info, active):
         current = review(pr)
         if (
             not eligible(current, stack=fresh)
+            or not bot_admitted(pr, current)
             or not reviewed(current)
             or current["mergeQueueEntry"]
             or current["autoMergeRequest"]
@@ -345,6 +375,7 @@ def enqueue_result(number, head, *, priority=False, active=lambda: True):
     before = review(number)
     if (
         not eligible(before, owned=not priority, stack=stack)
+        or (not priority and not bot_admitted(number, before))
         or before["headRefOid"] != head
     ):
         return EnqueueResult.STOPPED, "", "PR head or eligibility changed"
@@ -361,6 +392,7 @@ def enqueue_result(number, head, *, priority=False, active=lambda: True):
     info = review(number)
     if (
         not eligible(info, owned=not priority, stack=stack)
+        or (not priority and not bot_admitted(number, info))
         or not reviewed(info)
         or info["headRefOid"] != head
     ):

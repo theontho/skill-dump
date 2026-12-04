@@ -166,12 +166,31 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   Set `idle_alert = false` in a host entry to suppress its alerts without
   hiding the dashboard's “idle since” marker.
 - **GitHub:** `github.repo`, `owner`, `tracked_authors`, `base_branch`, `remote`.
-  Tracked bots appear in the dashboards but are not automatically refreshed or
-  enqueued as owner PRs. Mutating loops check the authenticated owner. A
-  `hands-off` label forbids all mutation. A `priority` PR can yield capacity;
+  Tracking a bot only makes it visible in the dashboards. Landing a bot
+  requires the separate opt-in below. Mutating loops check the authenticated
+  owner. A `hands-off` label forbids all mutation. A `priority` PR can yield capacity;
   an existing reviewed queue entry can be moved to the front. `land-asap`
   authorizes cancelled-only retries and front enqueueing, without editing the
   collaborator's branch. Coordinate ownership and label rules with the repo.
+- **Bot landing:** opt in with `landing.bot_branches`, a table of GitHub App
+  logins in `app/<login>` form mapped to arrays of exact head branch names:
+
+  ```toml
+  [landing]
+  bot_branches = {"app/github-actions" = ["automation/pixi-refresh"]}
+  ```
+
+  The author must be a GitHub App bot, the head must be in the same repository,
+  and the PR must directly target `github.base_branch`. No patterns or forks
+  are accepted. Keep write access to allowlisted branches limited to trusted
+  automation and maintainers. Without this setting, the owner route is unchanged.
+  An operator starts the bot route with `finish-draft PR`; it converts an
+  unadmitted non-draft PR to draft unless it is paused, enqueued, or has
+  auto-merge enabled. It then uses the normal exact-head review, certification,
+  and readiness gates. `handoff`, `train add`, and `train retry` can resume an
+  already admitted bot head; a new head needs `finish-draft` again. The
+  supervisor does not automatically adopt bot PRs. Required checks, any
+  GitHub workflow-run approvals, and merge-queue requirements still apply.
 - **Landing:** `lane.generated` is a list of full-path regexes, with ordered
   PR classes `top` and `priority`. `landing.pr_checks_ready` receives `gh pr
   checks --json bucket,name,workflow,link` on stdin; use it for draft-to-ready

@@ -42,6 +42,8 @@ top = []
 hold_seconds = 7200
 
 [landing]
+# Optional: exact GitHub App author and same-repo head branch, targeting github.base_branch.
+# bot_branches = {"app/github-actions" = ["automation/pixi-refresh"]}
 merge_flags = ["--squash", "--auto"]
 stack_merge_action = "merge_queue" # use "direct_merge" only for a base without a queue
 # stack_merge_method = "squash"  # optional, for direct_merge only

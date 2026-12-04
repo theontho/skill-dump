@@ -86,6 +86,19 @@ class Project:
             raise ValueError("github.repo and github.owner are required")
         self.authors = set(self.get("github", "tracked_authors", [])) | {self.owner}
         self.base = self.get("github", "base_branch", "main")
+        self.bot_branches = self.get("landing", "bot_branches", {})
+        if not isinstance(self.bot_branches, dict) or not all(
+            re.fullmatch(r"app/[A-Za-z0-9-]+", login)
+            and isinstance(branches, list)
+            and all(
+                isinstance(branch, str) and branch.split() == [branch]
+                for branch in branches
+            )
+            for login, branches in self.bot_branches.items()
+        ):
+            raise ValueError(
+                "landing.bot_branches must map app/<login> keys to arrays of branch names"
+            )
         self.remote = self.get("github", "remote", "origin")
         self.web = f"https://github.com/{self.repo}"
         self.checkout = local_path(self.get("paths", "checkout", Path.cwd()))

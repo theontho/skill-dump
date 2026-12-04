@@ -39,6 +39,11 @@ every machine staffed with implementer or long-run work suited to its hardware.
   with work still available.
 - Landing continues in the background: implementers hand drafts to
   `finish-draft`, and the train lands them.
+- For bot PRs, opt in per project with `landing.bot_branches` (exact
+  `app/<login>` and same-repository head branch targeting the configured
+  base). Start with `finish-draft PR`; it converts an unadmitted ready bot PR
+  to draft and applies the same review, certification, readiness and merge
+  gates. Use `finish-draft` again if the head changes.
 
 ## Coordinator setup
 

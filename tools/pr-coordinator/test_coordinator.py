@@ -1156,7 +1156,7 @@ ssh = "spare"
             mock.patch.object(drafts, "P", project),
             mock.patch("runtime.P", project),
             mock.patch("cert_policy.P", project),
-            mock.patch.object(drafts, "owner_pr", return_value={"headRefOid": head}),
+            mock.patch.object(drafts, "landing_pr", return_value={"headRefOid": head}),
             mock.patch.object(drafts, "evidence", return_value=(True, {}, False)),
             mock.patch.object(drafts, "review_state", return_value=drafts.ReviewState.SETTLED),
             mock.patch.object(drafts, "request_certification") as request,
@@ -1193,7 +1193,7 @@ ssh = "spare"
 
     def fake_draft(
         self, head, *, statuses, review_head=None, pending=False, unresolved=False,
-        base="base", review_after=None, previous=None,
+        base="base", review_after=None, previous=None, pr_fields=None,
     ):
         state = self.root / "ready"
         requests = self.root / "review-requests"
@@ -1217,6 +1217,11 @@ ssh = "spare"
                 "pageInfo": {"hasNextPage": False},
             },
             "reviewDecision": None,
+            "mergeQueueEntry": None,
+            "autoMergeRequest": None,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            **(pr_fields or {}),
         }
         command = self.root / "gh"
         command.write_text(
@@ -1233,11 +1238,22 @@ elif args[:2] == ["api", "graphql"]:
     if "pullRequest(number:8)" in args[3]:
         row.update({previous or {}!r})
     print(json.dumps({{"data": {{"repository": {{"pullRequest": row}}}}}}))
+elif "stacks?pull_request=" in args[-1]:
+    print("HTTP/2 200 OK\\n\\n[]")
 elif args[:2] == ["pr", "view"]:
-    print(json.dumps({{"number": 7, "headRefName": "feature", "headRefOid": {head!r},
+    print(json.dumps({{"number": 7, "headRefName": {review["headRefName"]!r}, "headRefOid": {head!r},
         "baseRefOid": {base!r}, "isCrossRepository": False}}))
 elif args[:2] == ["pr", "ready"]:
-    state.touch()
+    if "--undo" in args:
+        state.unlink()
+    else:
+        state.touch()
+elif args[:2] == ["pr", "checks"]:
+    bucket = "pass" if state.with_name("required-checks-passed").exists() else "fail"
+    print(json.dumps([{{"name": "required", "bucket": bucket}}]))
+    raise SystemExit(0 if bucket == "pass" else 1)
+elif args[:2] == ["pr", "merge"]:
+    state.with_name("merged-head").write_text(args[args.index("--match-head-commit") + 1])
 elif args[:2] == ["pr", "comment"]:
     Path({str(notes)!r}).write_text(args[args.index("--body") + 1])
 elif args[:2] == ["pr", "edit"] and "@copilot" in args:
@@ -1254,7 +1270,7 @@ elif args[1].endswith("/reviews"):
 elif args[1].endswith("/statuses"):
     print(json.dumps([{statuses!r}]))
 elif "/actions/workflows/" in args[1]:
-    print(json.dumps({{"workflow_runs": [{{"head_sha": {head!r}, "head_branch": "feature",
+    print(json.dumps({{"workflow_runs": [{{"head_sha": {head!r}, "head_branch": {review["headRefName"]!r},
         "head_repository": {{"full_name": "example/gadgets"}}, "pull_requests": [],
         "display_title": "PR area / ready_for_review / ready"}}]}}))
 else:
@@ -1478,7 +1494,7 @@ platform = "macos-arm64"
             mock.patch("runtime.P", project),
             mock.patch.object(drafts, "P", project),
             mock.patch("cert_policy.P", project),
-            mock.patch.object(drafts, "owner_pr", return_value={"headRefOid": head}),
+            mock.patch.object(drafts, "landing_pr", return_value={"headRefOid": head}),
             mock.patch.object(
                 drafts,
                 "evidence",
@@ -1508,6 +1524,117 @@ platform = "macos-arm64"
         train.unlink()
         self.command("train", "add", "7")
         self.assertEqual(json.loads(train.read_text())[0]["worktree"], row["worktree"])
+
+    def test_ready_bot_needs_exact_head_admission_before_train_enqueue(self):
+        branch = "automation/refresh"
+        bot = {
+            "author": {"__typename": "Bot", "login": "github-actions"},
+            "headRefName": branch,
+        }
+        with self.config.open("a") as f:
+            f.write('\nbot_branches = {"app/github-actions" = ["automation/refresh"]}\n')
+        _, head = self.create_git(branch=branch)
+        self.git("switch", "trunk")
+        self.draft_config()
+        statuses = [
+            {"context": "local-ci/generic", "state": "success"},
+            {"context": "local-ci/macos", "state": "success"},
+        ]
+        state = self.fake_draft(head, pr_fields=bot, statuses=statuses, review_head="b" * 40)
+        state.touch()
+        for args in (("train", "add", "7"), ("handoff", "7")):
+            rejected = self.command(*args, check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("needs readiness admission", rejected.stdout + rejected.stderr)
+            self.assertTrue(state.exists())
+
+        rejected = self.command("finish-draft", "7", check=False, timeout=5)
+        self.assertIn("review couldn't start", rejected.stdout)
+        self.assertFalse(state.exists())  # initial ready PR was converted to draft
+        train = self.data / "train.json"
+        self.assertFalse(train.exists())
+
+        self.fake_draft(head, pr_fields=bot, statuses=statuses[:1])
+        rejected = self.command("finish-draft", "7", check=False, timeout=5)
+        self.assertIn("no running certification", rejected.stdout)
+        self.assertFalse(state.exists())
+        self.assertFalse(train.exists())
+
+        self.fake_draft(head, pr_fields=bot, statuses=statuses)
+        self.command("finish-draft", "7", timeout=5)
+        self.assertTrue(state.exists())
+        [entry] = json.loads(train.read_text())
+        self.assertEqual(entry["head"], head)
+        self.command("finish-draft", "7", timeout=5)
+        self.command("train", "add", "7", timeout=5)
+        self.assertEqual(json.loads(train.read_text()), [entry])
+
+        enqueue = """import sys
+import runtime
+runtime.P = runtime.Project('gadgets', config_file=sys.argv[1], data_dir=sys.argv[2])
+from landing import enqueue_result
+print(enqueue_result(7, sys.argv[3])[0].name)
+"""
+
+        def outcome(sha):
+            return subprocess.run(
+                [sys.executable, "-c", enqueue, str(self.config), str(self.data), sha],
+                cwd=TOOL,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            ).stdout.strip()
+
+        receipt = self.root / "merged-head"
+        self.assertEqual(outcome(head), "RECHECK")
+        self.assertFalse(receipt.exists())
+        (self.root / "required-checks-passed").touch()
+        self.assertEqual(outcome(head), "QUEUED")
+        self.assertEqual(receipt.read_text(), head)
+
+        self.fake_draft("c" * 40, pr_fields=bot, statuses=statuses)
+        self.assertEqual(outcome("c" * 40), "STOPPED")
+        self.assertEqual(receipt.read_text(), head)
+
+    def test_finish_draft_leaves_unallowlisted_or_protected_bot_prs_untouched(self):
+        bot = {
+            "author": {"__typename": "Bot", "login": "github-actions"},
+            "headRefName": "automation/refresh",
+        }
+        head = "a" * 40
+        state = self.fake_draft(head, pr_fields=bot, statuses=[])
+        state.touch()
+        denied = self.command("finish-draft", "7", check=False, timeout=5)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertTrue(state.exists())
+
+        with self.config.open("a") as f:
+            f.write('\nbot_branches = {"app/github-actions" = ["automation/refresh"]}\n')
+        for changes in (
+            {"author": {"__typename": "User", "login": "github-actions"}},
+            {"author": {"__typename": "Bot", "login": "another-app"}},
+            {"headRefName": "automation/refresh-extra"},
+            {"isCrossRepository": True},
+            {"baseRefName": "other"},
+            {"labels": {"nodes": [{"name": "hands-off"}], "pageInfo": {"hasNextPage": False}}},
+            {"mergeQueueEntry": {"position": 1}},
+            {"autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}},
+        ):
+            with self.subTest(changes=changes):
+                self.fake_draft(head, pr_fields={**bot, **changes}, statuses=[])
+                denied = self.command("finish-draft", "7", check=False, timeout=5)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertTrue(state.exists())
+                self.assertFalse((self.data / "train.json").exists())
+
+    def test_bot_branch_allowlist_rejects_a_bare_branch_string(self):
+        with self.config.open("a") as f:
+            f.write('\nbot_branches = {"app/github-actions" = "automation/refresh"}\n')
+        rejected = self.command("status", check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("landing.bot_branches", rejected.stderr)
 
     def test_issue_37_rearms_a_blocked_train_entry_at_the_published_head(self):
         _, head = self.create_git()
@@ -1809,7 +1936,7 @@ for base in sys.argv[2:4]:
             text=True,
         ).stdout.strip()
 
-    def create_git(self, name="generated.txt"):
+    def create_git(self, name="generated.txt", *, branch="feature"):
         remote = self.root / "remote.git"
         self.git("init", "--bare", "--initial-branch=trunk", str(remote), cwd=self.root)
         self.git("clone", str(remote), str(self.checkout), cwd=self.root)
@@ -1819,16 +1946,16 @@ for base in sys.argv[2:4]:
         self.git("add", ".")
         self.git("commit", "-m", "base")
         self.git("push", "origin", "trunk")
-        self.git("switch", "-c", "feature")
+        self.git("switch", "-c", branch)
         (self.checkout / name).write_text("changed on branch")
         self.git("commit", "-am", "changes in generated file")
-        self.git("push", "origin", "feature")
+        self.git("push", "origin", branch)
         head = self.git("rev-parse", "HEAD")
         self.git("switch", "trunk")
         self.git("rm", name)
         self.git("commit", "-m", "remove stale generated output")
         self.git("push", "origin", "trunk")
-        self.git("switch", "feature")
+        self.git("switch", branch)
         return remote, head
 
     def fake_review(self, head, *, queued):
