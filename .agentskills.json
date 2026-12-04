@@ -50,7 +50,7 @@
       "description": "Use when the owner asks to coordinate work across machines: landing a pull request backlog, then working through the issue queue with implementer agents.",
       "license": "MIT",
       "path": "skills/pr-coordinator/SKILL.md",
-      "sha256": "422cb6f22f9da85de0eb9b86c7a0848d37e59fa5cca5a3a23827ba7f3d593597",
+      "sha256": "a242b967ec37f8c701e31161456d49cb5bf13eecf881716218de162a567bdb4c",
       "metadata": {
         "author": "theontho",
         "version": "1.0.0"
