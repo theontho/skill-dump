@@ -174,7 +174,9 @@ QUOTA
       Register a watcher without a compute lease. D is a hard expiry.
   agent-coord poll ID [--json]   Track a lease across process restarts.
   agent-coord release ID
-  --io          For downloads, uploads and disk streaming: count measured CPU
+  --io          For downloads, uploads and disk streaming: start without
+                waiting for free cores (memory, disk, locks, headroom and a
+                whole-machine --exclusive still apply) and count measured CPU
                 use, even during warmup. Defaults to 1 core and 512M; both
                 sizes are required without --io. Memory counts at least the
                 requested size, or more if the process tree uses more.
@@ -1619,7 +1621,10 @@ class Coordinator:
                     borrow.add(x["id"])
         used_cores, used_mem = self._usage(borrow)
         req_cores = self._cpu_claim(req)
-        if used_cores + req_cores > cores:
+        # IO leases (downloads, uploads, disk streams) don't wait for free
+        # cores: they barely use CPU, and their measured use still counts
+        # against everyone else (and the io_hint check still catches misuse).
+        if not req.get("io") and used_cores + req_cores > cores:
             return "cores", f"{max(cores - used_cores, 0):.1f} of {cores:g} cores free"
         # Memory: by reservation (every lease at its size, as always), or by
         # measured use (see _mem_room) when that does not fit.
@@ -1946,8 +1951,9 @@ class Coordinator:
           GPU work don't stall every CPU job behind it.
         - Capacity waits keep the tiny pass rule alongside EASY backfill:
           finish before the pinned head start or leave its capacity free.
-          Larger jobs stop passing BACKFILL_PASS_WINDOW after head arrival.
-          Disk and lock safeguards remain.
+          Larger jobs stop passing BACKFILL_PASS_WINDOW after head arrival,
+          except --io ones, which never wait for cores (memory still holds
+          them). Disk and lock safeguards remain.
         - A stuck request (see _stuck) doesn't count as being ahead: no lease
           ending would let it start, so the line behind it moves on, in order.
           It takes its turn again as soon as it would fit."""
@@ -2000,7 +2006,9 @@ class Coordinator:
                     and not req.get("disk")) or hold("ordering behind a stuck head")
         if req_cores <= BACKFILL_CORES and req["mem"] <= BACKFILL_MEM and not req.get("disk"):
             return True
-        if now - head.get("head_since", now) >= BACKFILL_PASS_WINDOW:
+        # The window bounds how long passing jobs can postpone the head's
+        # cores; IO doesn't wait for cores, so only memory (_easy) holds it.
+        if now - head.get("head_since", now) >= BACKFILL_PASS_WINDOW and not req.get("io"):
             return hold("capacity pass window expired")
         if self._overruns(head):
             return hold(f"overrun delays {head['id']}")
@@ -3473,7 +3481,7 @@ def main(argv: list[str] | None = None) -> int:
     subs = parser.add_subparsers(dest="action", required=True)
     for name in ("run", "hold", "check"):
         sub = subs.add_parser(name)
-        sub.add_argument("--io", action="store_true", help="IO-bound job (defaults: 1 core, 512M)")
+        sub.add_argument("--io", action="store_true", help="IO-bound job: no wait for free cores (defaults: 1 core, 512M)")
         sub.add_argument("--cores", type=float)
         sub.add_argument("--mem", type=parse_size)
         sub.add_argument("--exclusive", action="store_true")
