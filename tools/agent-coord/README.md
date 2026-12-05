@@ -169,9 +169,12 @@ on idle backfill.
   little, since each is capped at its size at nice 19. CPU should therefore stay
   busy, not idle behind reservations. Time spent waiting on disk is not CPU use.
 - **`--io`** on `run`, `hold`, and `check` marks downloads, uploads, and disk
-  streaming. CPU counts at measured process-tree use, up to `--cores`, even
-  during startup, headroom checks, and backfill. Before the first sample it
-  counts as zero. With `--io`, `--cores` defaults to 1 and `--mem` to 512M;
+  streaming. They never wait for free cores, even when CPU-heavy jobs fill
+  them, and pass a line held up by cores; memory, disk, locks, headroom and a
+  whole-machine `--exclusive` lease still hold them. CPU counts at measured
+  process-tree use, up to `--cores`, even during startup, headroom checks, and
+  backfill, so an `--io` job that burns CPU still counts against everyone
+  else and is nudged like any holder. Before the first sample it counts as zero. With `--io`, `--cores` defaults to 1 and `--mem` to 512M;
   both are still caps for `run`. Use `--lock wan` if large transfers should
   take turns; `--io` does not take a lock on its own. `status --json` shows
   `io`, `measured_cores`, and `claimed_mem` for running IO leases.

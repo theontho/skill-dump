@@ -1457,6 +1457,38 @@ class CoordinatorTest(unittest.TestCase):
         self.release(self.c.state["queue"][0])
         self.assertEqual(self.ask(7, mem=2 * GIB)["state"], "granted")
 
+    def test_io_starts_when_cores_are_full_but_memory_is_free(self):
+        self.ask(8, mem=4 * GIB, agent="gate")
+        self.busy = self.c.busy = 8.0  # the gate's tests fill every core
+        self.assertEqual(self.ask(1, agent="cpu")["state"], "waiting")
+        download = self.ask(1, mem=GIB // 2, agent="download", io=True)
+        self.assertEqual(download["state"], "granted")
+        self.assertTrue(self.c.handle({"op": "check", "cores": 1, "mem": GIB, "io": True})["ok"])
+        self.assertFalse(self.c.handle({"op": "check", "cores": 1, "mem": GIB})["ok"])
+
+    def test_io_passes_a_cores_head_after_the_pass_window(self):
+        with patch.object(ac.time, "time", return_value=100000) as clock:
+            self.ask(8, mem=4 * GIB, agent="gate", expect=7200)
+            self.busy = self.c.busy = 8.0
+            head = self.ask(4, mem=4 * GIB, agent="head")
+            clock.return_value += ac.BACKFILL_PASS_WINDOW + 1
+            self.assertEqual(self.ask(1, mem=2 * GIB, expect=60)["state"], "waiting")
+            download = self.ask(1, mem=2 * GIB, agent="download", io=True, expect=36000)
+            self.assertEqual(download["state"], "granted")
+            self.assertEqual(self.c.state["queue"][0]["id"], head["id"])
+
+    def test_io_still_waits_for_memory(self):
+        self.ask(1, mem=15 * GIB, agent="big")
+        download = self.ask(1, mem=2 * GIB, agent="download", io=True)
+        self.assertEqual(download["state"], "waiting")
+        self.assertEqual(self.c.state["queue"][0]["reason_kind"], "mem")
+
+    def test_io_waits_for_a_whole_machine_exclusive(self):
+        self.ask(1, mem=GIB, agent="timing", exclusive=True)
+        download = self.ask(1, mem=GIB // 2, agent="download", io=True)
+        self.assertEqual(download["state"], "waiting")
+        self.assertEqual(self.c.state["queue"][0]["reason_kind"], "exclusive")
+
     def test_io_uses_measured_cpu_for_headroom(self):
         self.ask(3, io=True)
         self.sample_io({os.getpid(): 0.25})
@@ -1603,6 +1635,7 @@ class SameAsMainWithoutExclusiveLeasesTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("main_agent_coord", path)
         cls.main = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.main)
+        cls.main_io_skips_cores = 'if not req.get("io") and used_cores' in source
 
     @classmethod
     def tearDownClass(cls):
@@ -1635,7 +1668,9 @@ class SameAsMainWithoutExclusiveLeasesTest(unittest.TestCase):
                                    "expect": rng.choice([60, 600, 3600]),
                                    "headroom": rng.choice([0, 0, 0, 1, 2]),
                                    "locks": rng.choice([[], [], ["nas"]]),
-                                   "io": rng.random() < 0.1}
+                                   # --io no longer waits for cores, a deliberate
+                                   # change from main, so it gets its own tests.
+                                   "io": rng.random() < 0.1 and self.main_io_skips_cores}
                         replies = [c.handle(dict(request)) for c in coordinators]
                     elif op < 0.65:
                         ids = [x["id"] for x in coordinators[0].state["leases"]
