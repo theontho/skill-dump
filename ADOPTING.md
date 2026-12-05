@@ -33,8 +33,9 @@ Record what you find. Change nothing yet.
   `~/.local/libexec`, `~/.config/systemd/user/` and `~/Library/LaunchAgents/`. Follow wrappers to their real
   sources (for example `exec python3 /some/dir/tool.py`), which may live in a project folder.
 - Agent instructions: `~/.copilot/copilot-instructions.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
-  `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md` and any other global instruction files. Note any sections that
-  duplicate `tools/*/agents.md`, and any machine-specific rules (storage, VMs, hardware).
+  `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.pi/agent/AGENTS.md` and any other global instruction
+  files. Note any sections that duplicate `tools/*/agents.md`, and any machine-specific rules (storage, VMs,
+  hardware).
 - Skills already in `~/.agents/skills` and `~/.claude/skills` with the same names as repo skills.
 - Live state that must survive: `agent-coord status` (leases, locks, waiters), `sudo-session status`,
   and `op-session status`.

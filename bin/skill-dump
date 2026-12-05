@@ -490,6 +490,7 @@ instruction_targets() {
   [[ -d $HOME/.codex ]] && echo "$HOME/.codex/AGENTS.md"
   [[ -d $HOME/.gemini ]] && echo "$HOME/.gemini/GEMINI.md"
   [[ -d ${XDG_CONFIG_HOME:-$HOME/.config}/opencode ]] && echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
+  [[ -d ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent} ]] && echo "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/AGENTS.md"
   return 0
 }
 
