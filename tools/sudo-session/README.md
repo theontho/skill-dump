@@ -10,8 +10,10 @@ Authenticate from a private SSH terminal, not Copilot chat:
 ssh -t USER@HOST sudo-session start --ssh
 ```
 
-Enter the sudo password at sudo's terminal prompt. Once it reports an active
-session, press **Ctrl-b**, then **d** to detach. SSH can then disconnect.
+Enter the sudo password at sudo's terminal prompt. Once sudo accepts it, the
+helper detaches by itself and returns the terminal, like `op-session`; the
+credential stays in a background tmux pane, so SSH can disconnect and a
+`--terminal` window closes.
 Use the host's reachable name or address for `USER@HOST`.
 
 From a non-interactive agent harness, open a real terminal for approval:
@@ -88,8 +90,8 @@ other processes running as this user share access to the authenticated session.
 Stopping or expiry invalidates the credential and rejects new commands, but
 does not kill commands already running.
 
-Bare `sudo` in unrelated terminals is not unlocked. Reboot or loss of the
-authentication terminal ends the session. Reattach with
+Bare `sudo` in unrelated terminals is not unlocked. Reboot or killing the
+background tmux pane ends the session. Reattach with
 `tmux -L sudo-session attach -t auth`; detach with Ctrl-b, d instead of Ctrl-c
 to keep it alive. Lifecycle records are in
 `~/.local/state/copilot-agent-sessions/audit.log`, and additionally

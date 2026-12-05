@@ -44,6 +44,7 @@ class SessionTests(unittest.TestCase):
                   patch.object(session, "DURATION", duration),
                   patch.object(session, "audit"),
                   patch.object(session, "remove_legacy_grant"),
+                  patch.object(session, "detach_clients") as detach,
                   patch.object(session.subprocess, "run", side_effect=run_sudo),
                   patch.object(session.subprocess, "Popen", side_effect=launch),
                   contextlib.redirect_stdout(io.StringIO())):
@@ -62,6 +63,7 @@ class SessionTests(unittest.TestCase):
                         time.sleep(0.01)
                     if errors:
                         raise errors[0]
+                    detach.assert_called_once_with()
                     yield runtime
                 finally:
                     if session.ADDRESS.exists():
@@ -169,11 +171,15 @@ class SessionTests(unittest.TestCase):
               patch.object(session, "start", return_value=0) as start):
             self.assertEqual(session.main(), 0)
             start.assert_called_once_with(86400)
+        output = io.StringIO()
+        output.isatty = lambda: True
         with (patch.object(session.sys.stdin, "isatty", return_value=True),
-              patch.object(session.sys.stdout, "isatty", return_value=True),
               patch.object(session, "prepare_runtime"),
-              patch.object(session, "request", side_effect=FileNotFoundError),
-              patch.object(session.subprocess, "call", return_value=0) as launch):
+              patch.object(session, "request", side_effect=[
+                  FileNotFoundError(), FileNotFoundError(), {"code": 0, "remaining": 43200},
+              ]),
+              patch.object(session.subprocess, "call", return_value=0) as launch,
+              contextlib.redirect_stdout(output)):
             self.assertEqual(session.start(43200), 0)
             self.assertEqual(
                 session.shlex.split(launch.call_args.args[0][-1]),
@@ -207,6 +213,41 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(session.start(), 0)
             request.assert_called_once_with({"action": "status"})
             launch.assert_not_called()
+
+    def test_start_releases_terminal_after_authentication(self):
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with (patch.object(session.sys.stdin, "isatty", return_value=True),
+              patch.object(session, "prepare_runtime"),
+              patch.object(session, "request", side_effect=[
+                  FileNotFoundError(), {"code": 0, "remaining": 3600},
+              ]),
+              patch.object(session.subprocess, "call", return_value=0) as launch,
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(session.start(), 0)
+            self.assertEqual(launch.call_args.args[0][-5:-1], ["new-session", "-A", "-s", "auth"])
+            self.assertIn("free to close", output.getvalue())
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with (patch.object(session.sys.stdin, "isatty", return_value=True),
+              patch.object(session, "prepare_runtime"),
+              patch.object(session, "request", side_effect=FileNotFoundError),
+              patch.object(session, "pending", side_effect=[True, False]),
+              patch.object(session.subprocess, "call", return_value=0),
+              contextlib.redirect_stdout(output),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(session.start(), 2)
+            self.assertEqual(session.start(), 1)
+
+    def test_detach_releases_only_from_inside_tmux(self):
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(session.subprocess, "run") as run):
+            session.detach_clients()
+            run.assert_not_called()
+        with (patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/sudo-session,1,0"}, clear=True),
+              patch.object(session.subprocess, "run") as run):
+            session.detach_clients()
+            self.assertEqual(run.call_args.args[0][-3:], ["detach-client", "-s", "auth"])
 
     def test_terminal_start_preserves_pending_approval_and_waits_for_broker(self):
         with (patch.object(session, "pending", return_value=True),

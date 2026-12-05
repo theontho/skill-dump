@@ -95,10 +95,11 @@ CHANGING THE LIFETIME
 
 TERMINAL AND PASSWORD SAFETY
   Enter the password only at sudo's private terminal prompt, never in agent
-  chat, arguments, or files. Once active, detach with Ctrl-b, then d.
-  The dedicated tmux terminal keeps running after SSH disconnects.
+  chat, arguments, or files. Once sudo accepts it, start detaches and returns
+  your terminal (or closes the --terminal window); the credential stays in a
+  background tmux pane, which keeps running after SSH disconnects.
   To reattach: tmux -L sudo-session attach -t auth
-  Ctrl-c in that terminal ends the session; detach instead to keep it active.
+  Ctrl-c in that pane ends the session; detach with Ctrl-b, d to keep it.
 
 SCOPE AND EXPIRY
   This does not unlock bare sudo in unrelated shells or add a passwordless
@@ -106,7 +107,7 @@ SCOPE AND EXPIRY
   Normal sudo policy and auditing apply. Other processes running as your
   user can also use this session. Longer lifetimes increase that exposure.
   Credentials are refreshed while active, then invalidated on stop/expiry.
-  Reboot or loss of the authentication terminal ends the session.
+  Reboot or killing the background tmux pane ends the session.
   Session audit log: ~/.local/state/copilot-agent-sessions/audit.log
                     and journalctl -t sudo-session on Linux.
 
@@ -142,7 +143,7 @@ def format_duration(seconds):
 def start_parser(prog="sudo-session start"):
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Authenticate in a private terminal, then detach with Ctrl-b, d.",
+        description="Authenticate in a private terminal; it is released once sudo accepts the password.",
         epilog=(
             "Examples: sudo-session start --duration 12h; "
             "ssh -t USER@HOST sudo-session start --ssh --duration 12h. "
@@ -287,6 +288,13 @@ def remove_legacy_grant():
             raise RuntimeError("Sudo authentication failed after removing the legacy grant")
 
 
+def detach_clients():
+    """Release the authenticating terminal; the pane keeps the sudo credential."""
+    if os.environ.get("TMUX"):
+        subprocess.run([*TMUX, "detach-client", "-s", "auth"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def serve(duration=None):
     if duration is None:
         duration = DURATION
@@ -312,7 +320,8 @@ def serve(duration=None):
             server.listen(16)
             lifetime = format_duration(duration)
             audit(f"Started {lifetime} authenticated terminal session ({duration} seconds)")
-            print(f"Sudo session active for {lifetime}. Detach with Ctrl-b, then d.", flush=True)
+            print(f"Sudo session active for {lifetime}; releasing this terminal.", flush=True)
+            detach_clients()
             while active or jobs:
                 now = time.monotonic()
                 if active and now >= refresh:
@@ -447,7 +456,20 @@ def start(duration=None):
         )
         return 0
     command = shlex.join([sys.executable, str(ROOT), "_serve", "--duration", f"{duration}s"])
-    return subprocess.call([*TMUX, "new-session", "-A", "-s", "auth", command])
+    subprocess.call([*TMUX, "new-session", "-A", "-s", "auth", command])
+    try:
+        result = request({"action": "status"})
+    except (FileNotFoundError, ConnectionRefusedError):
+        result = {"code": 1}
+    if result["code"] == 0:
+        print(f"Sudo session active ({format_duration(result['remaining'])} remaining); "
+              "this terminal is free to close.")
+        return 0
+    if pending():
+        print("Detached before authenticating; resume with: sudo-session start")
+        return 2
+    print("Sudo authentication did not establish a session.", file=sys.stderr)
+    return 1
 
 
 def terminal_unit_active():
