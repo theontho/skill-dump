@@ -55,7 +55,8 @@ class InstallTests(unittest.TestCase):
                 ))
             shutil.copy2(ROOT / "install.sh", source / "install.sh")
             home = temporary / "home"
-            for name in (".copilot", ".claude", ".codex", ".gemini", ".config/opencode"):
+            for name in (".copilot", ".claude", ".codex", ".gemini", ".config/opencode",
+                         ".pi/agent"):
                 (home / name).mkdir(parents=True)
             env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                        XDG_DATA_HOME=str(home / ".local/share"),
@@ -127,7 +128,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn("up to date", run(str(command), "update"))
             for file in (home / ".copilot/copilot-instructions.md", home / ".claude/CLAUDE.md",
                          home / ".codex/AGENTS.md", home / ".gemini/GEMINI.md",
-                         home / ".config/opencode/AGENTS.md"):
+                         home / ".config/opencode/AGENTS.md", home / ".pi/agent/AGENTS.md"):
                 text = file.read_text()
                 self.assertEqual(text.count("<!-- BEGIN skill-dump:"), 1)
                 self.assertIn("Wait outside the model", text)
