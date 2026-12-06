@@ -175,6 +175,9 @@ rt_xml = "out/**/*.xml"
 default_targets = ["generic", "linux"]
 must_run = ["generic"]
 slot_timeout = 2700
+# Bounded wait (and poll interval) for busy mapped hosts during routed certification.
+cert_host_wait = 2700
+cert_host_poll = 30
 # Certification holds with more time remaining are treated as reservations.
 long_hold_seconds = 3600
 # Controller output meaning "host busy, try later" (e.g. a lock acquired after preflight):

@@ -105,16 +105,42 @@ def plan_outcome(pr, head, base):
     return load(planned_path(pr, head, base), {}).get("outcome")
 
 
+FETCH_RETRY_DELAYS = (0.5, 1.0, 2.0)
+
+
+def _transient_fetch_lock_error(stderr):
+    text = (stderr or "").lower()
+    return "cannot lock ref" in text or (
+        "unable to create" in text and ".lock" in text and "file exists" in text
+    )
+
+
+def _fetch_router_refs(pr, *, delays=FETCH_RETRY_DELAYS):
+    command = ["git", "fetch", "-q", "--no-tags", P.remote, P.base, f"pull/{pr}/head"]
+    for attempt in range(len(delays) + 1):
+        result = subprocess.run(
+            command,
+            cwd=P.checkout,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if result.returncode == 0:
+            return
+        if attempt < len(delays) and _transient_fetch_lock_error(result.stderr):
+            time.sleep(delays[attempt])
+            continue
+        raise subprocess.CalledProcessError(
+            result.returncode, command, output=result.stdout, stderr=result.stderr
+        )
+
+
 def router_layers(pr, head, base):
     """Run a trusted project router against the pinned PR and base commits."""
     if not all(re.fullmatch(r"[a-f0-9]{40}", oid) for oid in (head, base)):
         raise ValueError("certification router needs full base and head commit IDs")
-    subprocess.run(
-        ["git", "fetch", "-q", "--no-tags", P.remote, P.base, f"pull/{pr}/head"],
-        cwd=P.checkout,
-        check=True,
-        timeout=120,
-    )
+    _fetch_router_refs(pr)
     command = P.command("certification", "ready_router", pr=pr, head=head, base=base)
     output = subprocess.run(
         command, cwd=P.checkout, capture_output=True, text=True, check=True, timeout=90

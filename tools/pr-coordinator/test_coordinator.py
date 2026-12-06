@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -1762,7 +1763,7 @@ slots = 2
         plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
         self.assertEqual(plan["hosted"], [])
 
-    def routed_checkout(self, *, remote, prepare_fails=False, busy=None):
+    def routed_checkout(self, *, remote, prepare_fails=False, busy=None, cert_host_wait=None):
         _, head = self.create_git("feature.txt")
         self.git("push", "origin", "HEAD:refs/pull/7/head")
         self.git("switch", "trunk")
@@ -1821,10 +1822,13 @@ slots = 2
             f"import sys; assert sys.argv[1:] == [{base!r}, {head!r}, 'generic']; "
             "print('default dev')"
         )
+        wait_line = (
+            f"cert_host_wait = {cert_host_wait}\n" if cert_host_wait is not None else ""
+        )
         with self.config.open("a") as config:
             config.write(f"""
 [certification]
-ready_router = {json.dumps([sys.executable, "-c", router, "{base}", "{head}"])}
+{wait_line}ready_router = {json.dumps([sys.executable, "-c", router, "{base}", "{head}"])}
 environments = {json.dumps([sys.executable, "-c", selector, "{base}", "{sha}", "{layer}"])}
 controller_prepare = ["must-not-install"]
 {kind}_prepare = ["must-not-install"]
@@ -1882,10 +1886,402 @@ cert_checkout_prepare = {json.dumps(prepare)}
         self.routed_checkout(remote=True, prepare_fails=True)
 
     def test_issue_38_busy_remote_cert_falls_back_without_running_certifier(self):
-        self.routed_checkout(remote=True, busy="initial")
+        self.routed_checkout(remote=True, busy="initial", cert_host_wait=0)
 
     def test_issue_38_remote_cert_cleans_up_if_host_becomes_busy(self):
         self.routed_checkout(remote=True, busy="after-prepare")
+
+    def setup_routed_cert(self, *, layers=("generic",), extra_cert="", extra_hosts="", slots_block=None):
+        _, head = self.create_git("feature.txt")
+        self.git("push", "origin", "HEAD:refs/pull/7/head")
+        self.git("switch", "trunk")
+        base = self.git("rev-parse", "HEAD")
+        self.fake_draft(head, statuses=[], base=base)
+        coord = self.root / "agent-coord"
+        coord.write_text("#!/bin/sh\nprintf '{}\\n'\n")
+        coord.chmod(0o700)
+        ran = self.root / "cert-command"
+        router = (
+            f"import json, sys; print(json.dumps({dict(layers=list(layers))!r} "
+            "| dict(base=sys.argv[1], head=sys.argv[2])))"
+        )
+        slots = slots_block if slots_block is not None else 'generic = ["local"]\n'
+        with self.config.open("a") as config:
+            config.write(f"""
+[certification]
+ready_router = {json.dumps([sys.executable, "-c", router, "{base}", "{head}"])}
+local_command = [{json.dumps(sys.executable)}, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])", {json.dumps(str(ran))}, "{{layer}}"]
+{extra_cert}[certification.slots]
+{slots}[hosts.local]
+platform = "linux-x64"
+slots = 1
+{extra_hosts}""")
+        return head, base, ran
+
+    def test_routed_cert_waits_for_busy_host_lock_before_falling_back(self):
+        head, base, ran = self.setup_routed_cert(
+            extra_cert="cert_host_wait = 5\ncert_host_poll = 0.05\n"
+        )
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (locks / "cert-host-local-0.lock").open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = subprocess.Popen(
+                self.argv("cert-pr", "7", "--head", head),
+                cwd=self.root,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                first_line = proc.stdout.readline()
+                self.assertIn("waiting for local", first_line)
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+                rest_out, stderr = proc.communicate(timeout=10)
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
+        stdout = first_line + rest_out
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout.count("waiting for local"), 1, stdout)
+        self.assertNotIn("hosted fallback", stdout)
+        self.assertEqual(ran.read_text(), "generic")
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": []})
+
+    def test_routed_cert_waits_for_busy_cert_capacity_then_runs_locally(self):
+        counter = self.root / "admission-count"
+        check = (
+            f"from pathlib import Path; p = Path({str(counter)!r}); "
+            "n = int(p.read_text()) + 1 if p.exists() else 1; "
+            "p.write_text(str(n)); raise SystemExit(0 if n >= 3 else 1)"
+        )
+        head, base, ran = self.setup_routed_cert(
+            extra_cert="cert_host_wait = 5\ncert_host_poll = 0.05\n",
+            extra_hosts=f"cert_admission = {json.dumps([sys.executable, '-c', check])}\n",
+        )
+        result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertEqual(result.stdout.count("waiting for local"), 1, result.stdout)
+        self.assertNotIn("hosted fallback", result.stdout)
+        self.assertEqual(ran.read_text(), "generic")
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": []})
+
+    def test_routed_cert_falls_back_after_bounded_host_wait_expires(self):
+        head, base, ran = self.setup_routed_cert(
+            extra_cert="cert_host_wait = 0.25\ncert_host_poll = 0.05\n"
+        )
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (locks / "cert-host-local-0.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertEqual(result.stdout.count("waiting for local"), 1, result.stdout)
+        self.assertIn("hosted fallback for generic", result.stdout)
+        self.assertFalse(ran.exists())
+        self.assertFalse((self.root / "wt-cert7").exists())
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": ["generic"]})
+
+    def test_routed_cert_stops_waiting_when_head_moves(self):
+        head, base, ran = self.setup_routed_cert(
+            extra_cert="cert_host_wait = 5\ncert_host_poll = 0.05\n"
+        )
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (locks / "cert-host-local-0.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = subprocess.Popen(
+                self.argv("cert-pr", "7", "--head", head),
+                cwd=self.root,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                first_line = proc.stdout.readline()
+                self.assertIn("waiting for local", first_line)
+                moved_at = time.monotonic()
+                self.fake_draft("b" * 40, statuses=[], base=base)
+                _, stderr = proc.communicate(timeout=10)
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
+        self.assertEqual(proc.returncode, 1)
+        self.assertLess(time.monotonic() - moved_at, 3.0)
+        self.assertIn("head changed", stderr)
+        self.assertFalse(ran.exists())
+        self.assertFalse((self.root / "wt-cert7").exists())
+        self.assertFalse((self.data / "cert-plans" / f"7-{head}-{base}.json").exists())
+
+    def test_routed_cert_does_not_wait_when_no_local_host_maps_to_layer(self):
+        head, base, ran = self.setup_routed_cert(
+            layers=("generic", "macos-arm64"),
+            extra_cert="cert_host_wait = 600\ncert_host_poll = 30\n",
+        )
+        started = time.monotonic()
+        result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertNotIn("waiting for", result.stdout)
+        self.assertIn("hosted fallback for macos-arm64", result.stdout)
+        self.assertEqual(ran.read_text(), "generic")
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": ["macos-arm64"]})
+
+    def test_routed_cert_runs_two_layers_sequentially_on_single_slot_host(self):
+        _, head = self.create_git("feature.txt")
+        self.git("push", "origin", "HEAD:refs/pull/7/head")
+        self.git("switch", "trunk")
+        base = self.git("rev-parse", "HEAD")
+        self.fake_draft(head, statuses=[], base=base)
+        coord = self.root / "agent-coord"
+        coord.write_text("#!/bin/sh\nprintf '{}\\n'\n")
+        coord.chmod(0o700)
+        ran = self.root / "cert-layers"
+        router = (
+            "import json, sys; print(json.dumps("
+            "{'layers': ['generic', 'linux-x64'], 'base': sys.argv[1], 'head': sys.argv[2]}))"
+        )
+        record = (
+            "from pathlib import Path; import sys; "
+            "p = Path(sys.argv[1]); "
+            "p.write_text((p.read_text() if p.exists() else '') + sys.argv[2] + '\\n')"
+        )
+        with self.config.open("a") as config:
+            config.write(f"""
+[certification]
+cert_host_wait = 5
+cert_host_poll = 0.05
+ready_router = {json.dumps([sys.executable, "-c", router, "{base}", "{head}"])}
+local_command = [{json.dumps(sys.executable)}, "-c", {json.dumps(record)}, {json.dumps(str(ran))}, "{{layer}}"]
+[certification.layers]
+linux = "platform"
+[certification.slots]
+generic = ["local"]
+linux = ["local"]
+[hosts.local]
+platform = "linux-x64"
+slots = 1
+""")
+        result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertNotIn("hosted fallback", result.stdout)
+        self.assertEqual(ran.read_text().splitlines(), ["generic", "linux-x64"])
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": []})
+
+    def test_admit_cert_host_does_not_retry_after_deadline_expires(self):
+        import remote
+
+        # Case 1: sleeping the remaining wait budget reaches the deadline;
+        # neither check_cert_plan nor _try_admit_cert_host is called after expiry.
+        now = 100.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(remote, "check_cert_plan") as check_plan,
+            mock.patch.object(
+                remote, "_try_admit_cert_host", return_value=("local", [])
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=30,
+                initial_busy=["local"],
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(10.0)
+        check_plan.assert_not_called()
+        try_admit.assert_not_called()
+
+        # Case 2: first probe is busy when initial_busy is None, then sleeping
+        # the remaining budget expires the deadline before any retry.
+        now = 200.0
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(remote, "check_cert_plan") as check_plan,
+            mock.patch.object(
+                remote,
+                "_try_admit_cert_host",
+                side_effect=[(None, ["local"]), ("local", [])],
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=30,
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(10.0)
+        check_plan.assert_not_called()
+        self.assertEqual(try_admit.call_count, 1)
+
+        # Case 3: deadline is not expired before check_cert_plan, but expires
+        # during check_cert_plan; admission is not retried afterward.
+        now = 300.0
+
+        def slow_check(*_args):
+            nonlocal now
+            now += 6.0
+
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(
+                remote, "check_cert_plan", side_effect=slow_check
+            ) as check_plan,
+            mock.patch.object(
+                remote, "_try_admit_cert_host", return_value=("local", [])
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=4,
+                initial_busy=["local"],
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(4.0)
+        self.assertEqual(check_plan.call_count, 1)
+        try_admit.assert_not_called()
+
+    def test_routed_cert_cancels_busy_host_waiters_when_worktree_lock_is_blocked(self):
+        head, base, ran = self.setup_routed_cert(
+            layers=("generic", "linux-x64"),
+            extra_cert=(
+                "cert_host_wait = 600\n"
+                "cert_host_poll = 30\n"
+                "[certification.layers]\n"
+                'linux = "platform"\n'
+            ),
+            slots_block='generic = ["local"]\nlinux = ["busy-linux"]\n',
+            extra_hosts=(
+                "[hosts.busy-linux]\n"
+                'platform = "linux-x64"\n'
+                "slots = 1\n"
+            ),
+        )
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (
+            (locks / "cert-host-busy-linux-0.lock").open("a") as host_lock,
+            (locks / "worktree-pr-7.lock").open("a") as wt_lock,
+        ):
+            fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(wt_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("hosted fallback for generic, linux-x64", result.stdout)
+        self.assertFalse(ran.exists())
+        self.assertFalse((self.root / "wt-cert7").exists())
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": ["generic", "linux-x64"]})
+
+    def install_flaky_fetch_git(self, fail_count):
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        attempts = self.root / "git-fetch-attempts"
+        wrapper = self.root / "git"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"real_git = {real_git!r}\n"
+            f"attempts = Path({str(attempts)!r})\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'fetch':\n"
+            "    n = int(attempts.read_text()) + 1 if attempts.exists() else 1\n"
+            "    attempts.write_text(str(n))\n"
+            f"    if n <= {fail_count}:\n"
+            "        print(\"error: cannot lock ref 'refs/remotes/origin/trunk': "
+            "is at 1111111111111111111111111111111111111111 but expected "
+            "2222222222222222222222222222222222222222\", file=sys.stderr)\n"
+            "        raise SystemExit(1)\n"
+            "os.execv(real_git, [real_git, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o700)
+        return attempts
+
+    def test_router_layers_retries_transient_git_fetch_lock_failure(self):
+        head, base, ran = self.setup_routed_cert()
+        attempts = self.install_flaky_fetch_git(fail_count=2)
+        result = self.command("cert-pr", "7", "--head", head, timeout=15)
+        self.assertEqual(int(attempts.read_text()), 3)
+        self.assertNotIn("hosted fallback", result.stdout)
+        self.assertEqual(ran.read_text(), "generic")
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": []})
+
+    def test_router_unavailable_exits_nonzero_without_saving_complete_plan(self):
+        head, base, ran = self.setup_routed_cert()
+        plan_path = self.data / "cert-plans" / f"7-{head}-{base}.json"
+        attempts = self.install_flaky_fetch_git(fail_count=10)
+        failed = self.command("cert-pr", "7", "--head", head, check=False, timeout=15)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(int(attempts.read_text()), 4)
+        self.assertIn("ready router unavailable", failed.stderr)
+        self.assertIn("cannot lock ref", failed.stderr)
+        self.assertFalse(plan_path.exists())
+        self.assertFalse(ran.exists())
+        # Once the fetch/router recovers, a later run certifies locally instead of seeing a settled fallback plan.
+        (self.root / "git").unlink()
+        recovered = self.command("cert-pr", "7", "--head", head, timeout=15)
+        self.assertNotIn("hosted fallback", recovered.stdout)
+        self.assertEqual(ran.read_text(), "generic")
+        self.assertEqual(
+            json.loads(plan_path.read_text()), {"outcome": "complete", "hosted": []}
+        )
+
+    def test_router_command_failure_exits_nonzero_without_saving_complete_plan(self):
+        _, head = self.create_git("feature.txt")
+        self.git("push", "origin", "HEAD:refs/pull/7/head")
+        self.git("switch", "trunk")
+        base = self.git("rev-parse", "HEAD")
+        self.fake_draft(head, statuses=[], base=base)
+        with self.config.open("a") as config:
+            config.write(f"""
+[certification]
+ready_router = [{json.dumps(sys.executable)}, "-c", "import sys; print('router boom', file=sys.stderr); raise SystemExit(2)"]
+[certification.slots]
+generic = ["local"]
+[hosts.local]
+""")
+        failed = self.command("cert-pr", "7", "--head", head, check=False, timeout=10)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("ready router unavailable", failed.stderr)
+        self.assertIn("router boom", failed.stderr)
+        self.assertFalse((self.data / "cert-plans" / f"7-{head}-{base}.json").exists())
 
     def test_1632_reconcile_leaves_live_routed_certification_running(self):
         project = Project("gadgets", config_file=self.config, data_dir=self.data)

@@ -642,7 +642,7 @@ def cert_pr_main():
             print(f"PR #{args.pr} head {sha[:9]}: certification already running")
             return 0
         if routed():
-            return certify_route(args.pr, pr, args.targets, slots, args.force, stack)
+            return certify_route(args.pr, pr, args.targets, slots, args.force)
         runnable = []
         for target in targets:
             blocked = blocked_hosts(
@@ -720,26 +720,120 @@ def check_cert_plan(pr, sha, base, force):
         )
 
 
-def admit_cert_host(pr, target, sha, base, hosts, stack):
+CERT_HOST_WAIT_SECONDS = 2700
+CERT_HOST_POLL_SECONDS = 30
+CERT_WAIT_LOG_INTERVAL = 180
+
+
+def _try_admit_cert_host(pr, target, sha, base, hosts, stack):
+    """Try once to reserve a mapped host slot; return (host, busy_hosts)."""
+    busy = []
     for host, state in cert_host_states(hosts):
-        if state is not None:
+        if state in {"offline", "reserved"}:
+            continue
+        if state == "busy":
+            busy.append(host)
             continue
         ctx = cert_args(P.checkout, pr, target, sha, base, host)
-        if not cert_capacity(
-            host, ctx, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        ):
-            print(f"PR #{pr}: {target} host {host} cannot admit certification now")
-            continue
-        for slot in range(P.hosts[host].get("slots", 1)):
-            try:
-                stack.enter_context(locked(f"cert-host-{host}-{slot}.lock", wait=False))
-            except BlockingIOError:
+        with ExitStack() as slot_stack:
+            acquired = False
+            for slot in range(P.hosts[host].get("slots", 1)):
+                try:
+                    slot_stack.enter_context(
+                        locked(f"cert-host-{host}-{slot}.lock", wait=False)
+                    )
+                except BlockingIOError:
+                    continue
+                acquired = True
+                break
+            if not acquired:
+                busy.append(host)
                 continue
-            return host
-    return None
+            if not cert_capacity(
+                host, ctx, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ):
+                busy.append(host)
+                continue
+            stack.push(slot_stack.pop_all())
+            return host, []
+    return None, busy
 
 
-def certify_route(pr, row, requested, slots, force, stack):
+def admit_cert_host(
+    pr,
+    layer,
+    targets,
+    sha,
+    base,
+    force,
+    stack,
+    *,
+    wait_seconds=None,
+    poll_seconds=None,
+    log_interval=CERT_WAIT_LOG_INTERVAL,
+    stop_event=None,
+    initial_busy=None,
+):
+    """Wait boundedly for a mapped certification host to admit this layer."""
+    if wait_seconds is None:
+        wait_seconds = P.get("certification", "cert_host_wait", CERT_HOST_WAIT_SECONDS)
+    if poll_seconds is None:
+        poll_seconds = P.get("certification", "cert_host_poll", CERT_HOST_POLL_SECONDS)
+    wait_budget = max(0.0, float(wait_seconds))
+    poll = max(0.05, float(poll_seconds))
+    deadline = time.monotonic() + wait_budget
+    last_log = None
+    first = True
+    while True:
+        if stop_event and stop_event.is_set():
+            return None
+        if first and initial_busy is not None:
+            busy_hosts = list(initial_busy)
+            first = False
+        else:
+            retrying = not first
+            if retrying:
+                if time.monotonic() >= deadline:
+                    return None
+                check_cert_plan(pr, sha, base, force)
+                if (stop_event and stop_event.is_set()) or time.monotonic() >= deadline:
+                    return None
+            first = False
+            busy_hosts = []
+            for target, hosts in targets:
+                if (stop_event and stop_event.is_set()) or (
+                    retrying and time.monotonic() >= deadline
+                ):
+                    return None
+                host, busy = _try_admit_cert_host(pr, target, sha, base, hosts, stack)
+                if host is not None:
+                    return target, host
+                for candidate in busy:
+                    if candidate not in busy_hosts:
+                        busy_hosts.append(candidate)
+        if not busy_hosts:
+            return None
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            return None
+        if stop_event and stop_event.is_set():
+            return None
+        if last_log is None or now - last_log >= log_interval:
+            print(
+                f"PR #{pr} head {sha[:9]}: waiting for {', '.join(busy_hosts)} ({layer})",
+                flush=True,
+            )
+            last_log = now
+        sleep_for = min(poll, remaining)
+        if stop_event is not None:
+            if stop_event.wait(sleep_for):
+                return None
+        else:
+            time.sleep(sleep_for)
+
+
+def certify_route(pr, row, requested, slots, force, _stack=None):
     sha, base = row["headRefOid"], row["baseRefOid"]
     path = planned_path(pr, sha, base)
     path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -753,15 +847,13 @@ def certify_route(pr, row, requested, slots, force, stack):
         TypeError,
         subprocess.SubprocessError,
     ) as exc:
-        if requested:
-            raise ValueError(f"ready router unavailable: {exc}") from exc
-        check_cert_plan(pr, sha, base, force)
-        print(
-            f"PR #{pr}: ready router unavailable; hosted fallback ({exc})",
-            file=sys.stderr,
+        stderr = (
+            exc.stderr.strip()
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr
+            else ""
         )
-        save(path, {"outcome": "complete", "hosted": ["unknown"]})
-        return 0
+        detail = f"{exc}: {stderr}" if stderr else str(exc)
+        raise ValueError(f"ready router unavailable: {detail}") from exc
 
     mapping = routed_targets(layers, slots)
     if set(requested) - {target for target, hosts in mapping.items() if hosts}:
@@ -787,7 +879,7 @@ def certify_route(pr, row, requested, slots, force, stack):
         layer for layer in layers if latest.get(P.cert_prefix + layer) == "success"
     }
     hosted = set()
-    reserved = {}
+    routable = []
     candidates = requested or mapping
     for layer in sorted(
         layers - completed, key=lambda layer: (layer != "generic", layer)
@@ -798,52 +890,142 @@ def certify_route(pr, row, requested, slots, force, stack):
         ):
             hosted.add(layer)
             continue
-        for target in candidates:
-            hosts = [
-                host
-                for host, candidate in mapping[target].items()
-                if candidate == layer
-            ]
-            if hosts and (host := admit_cert_host(pr, target, sha, base, hosts, stack)):
-                reserved[layer] = (target, host)
-                break
-        else:
+        layer_targets = [
+            (target, hosts)
+            for target in candidates
+            if (
+                hosts := [
+                    host
+                    for host, candidate in mapping[target].items()
+                    if candidate == layer
+                ]
+            )
+        ]
+        if not layer_targets:
             hosted.add(layer)
-    if reserved:
-        check_cert_plan(pr, sha, base, force)
-        from worktrees import prepare
+            continue
+        routable.append((layer, layer_targets))
 
-        try:
-            with locked(f"worktree-pr-{pr}.lock", wait=False):
-                wt = prepare(pr, row, "cert")
-        except BlockingIOError:
-            hosted.update(reserved)
-            reserved.clear()
-    if reserved:
-        check_cert_plan(pr, sha, base, force)
+    initial = []
+    waiting = []
+    wait_seconds = max(
+        0.0,
+        float(P.get("certification", "cert_host_wait", CERT_HOST_WAIT_SECONDS)),
+    )
+    try:
+        for layer, layer_targets in routable:
+            layer_stack = ExitStack()
+            admitted = None
+            busy_hosts = []
+            try:
+                for target, hosts in layer_targets:
+                    host, busy = _try_admit_cert_host(
+                        pr, target, sha, base, hosts, layer_stack
+                    )
+                    if host is not None:
+                        admitted = (target, host)
+                        break
+                    for candidate in busy:
+                        if candidate not in busy_hosts:
+                            busy_hosts.append(candidate)
+            except Exception:
+                layer_stack.close()
+                raise
+            if admitted is not None:
+                initial.append((layer, admitted[0], admitted[1], layer_stack))
+            else:
+                layer_stack.close()
+                if busy_hosts and wait_seconds > 0:
+                    waiting.append((layer, layer_targets, busy_hosts))
+                else:
+                    hosted.add(layer)
+    except Exception:
+        for _, _, _, layer_stack in initial:
+            layer_stack.close()
+        raise
+
+    if initial or waiting:
+        stop_event = threading.Event()
         attempt_lock = threading.Lock()
+        wt_lock = threading.Lock()
+        wt = None
+        wt_blocked = False
 
-        def execute(layer, target, host):
-            phase = ""
+        def ensure_worktree():
+            nonlocal wt, wt_blocked
+            with wt_lock:
+                if wt is not None or wt_blocked:
+                    return wt
+                check_cert_plan(pr, sha, base, force)
+                from worktrees import prepare
 
-            def capture(value):
-                nonlocal phase
-                phase = value
+                try:
+                    with locked(f"worktree-pr-{pr}.lock", wait=False):
+                        wt = prepare(pr, row, "cert")
+                except BlockingIOError:
+                    wt_blocked = True
+                    stop_event.set()
+                return wt
 
-            check_cert_plan(pr, sha, base, force)
-            with attempt_lock:
-                attempted[layer] = "started"
-                save(attempt_path, attempted)
-            certify(wt, pr, target, sha, base, admitted=host, on_status=capture)
-            with attempt_lock:
-                attempted[layer] = phase
-                save(attempt_path, attempted)
-            return layer, phase
+        def run_layer(layer, target, host, layer_stack):
+            try:
+                if stop_event.is_set():
+                    return layer, None
+                worktree = ensure_worktree()
+                if worktree is None:
+                    return layer, "hosted"
+                check_cert_plan(pr, sha, base, force)
+                phase = ""
 
-        with ThreadPoolExecutor(max_workers=len(reserved)) as pool:
-            jobs = [
-                pool.submit(execute, layer, *job) for layer, job in reserved.items()
-            ]
+                def capture(value):
+                    nonlocal phase
+                    phase = value
+
+                with attempt_lock:
+                    attempted[layer] = "started"
+                    save(attempt_path, attempted)
+                certify(
+                    worktree, pr, target, sha, base, admitted=host, on_status=capture
+                )
+                with attempt_lock:
+                    attempted[layer] = phase
+                    save(attempt_path, attempted)
+                if phase == "fail":
+                    stop_event.set()
+                return layer, phase
+            except Exception:
+                stop_event.set()
+                raise
+            finally:
+                layer_stack.close()
+
+        def wait_and_run(layer, layer_targets, busy_hosts):
+            layer_stack = ExitStack()
+            try:
+                admitted = admit_cert_host(
+                    pr,
+                    layer,
+                    layer_targets,
+                    sha,
+                    base,
+                    force,
+                    layer_stack,
+                    stop_event=stop_event,
+                    initial_busy=busy_hosts,
+                )
+                if admitted is None:
+                    layer_stack.close()
+                    return layer, None if stop_event.is_set() else "hosted"
+                target, host = admitted
+            except Exception:
+                layer_stack.close()
+                stop_event.set()
+                raise
+            return run_layer(layer, target, host, layer_stack)
+
+        with ThreadPoolExecutor(max_workers=len(initial) + len(waiting)) as pool:
+            jobs = [pool.submit(run_layer, *item) for item in initial]
+            jobs += [pool.submit(wait_and_run, *item) for item in waiting]
             outcomes = dict(job.result() for job in jobs)
         if "fail" in outcomes.values():
             save(path, {"outcome": "failure"})
