@@ -178,6 +178,32 @@ on idle backfill.
   both are still caps for `run`. Use `--lock wan` if large transfers should
   take turns; `--io` does not take a lock on its own. `status --json` shows
   `io`, `measured_cores`, and `claimed_mem` for running IO leases.
+- **CPU tuning** (each set by the service's environment, read at start):
+  - *Learned CPU claims* (`AGENT_COORD_LEARNED_CPU`, default on). Once a
+    label has 5 successful runs of at least 30 s with measured peaks (this
+    agent's, else any agent's), a request with that label is admitted, and
+    counted while it warms up, at the 90th percentile of its last 20 runs'
+    peak cores plus 15% (`AGENT_COORD_CPU_LEARN_MARGIN`, at least 1 core),
+    when that is less than `--cores`. The scope keeps its `CPUQuota` at
+    `--cores`, so a run that needs more than its label's history only runs a
+    little slower beside the others; once it ramps up, its measured use counts.
+    `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve` and `--io`
+    leases always count at their size. Memory is not learned this way: it
+    stays on the rules below.
+  - *Warming leases count once* (`AGENT_COORD_WARMUP_ONCE`, default on). A
+    lease in its first minute counts at its claim; the part of its own use
+    that has already reached the smoothed busy figure comes off that figure,
+    instead of counting twice (only its own use, up to its claim).
+  - *CPU overcommit under low pressure* (`AGENT_COORD_CPU_OVERCOMMIT`, default
+    1.25; `AGENT_COORD_CPU_PSI_LIMIT`, default 20). A request may start while
+    measured busy cores plus warming claims plus its own claim stay within 1.25
+    times the cores, as long as host CPU pressure (`/proc/pressure/cpu`,
+    "some" avg10) is at most 20%. All leases run at nice 19 inside their
+    quota, so this only slows them a little, and the pressure guard stops
+    admitting as soon as tasks really queue for CPU. Never without a pressure
+    reading, for a request that needs guaranteed cores (`--exclusive-lock`,
+    `--headroom`, `--reserve`, `--exclusive`), or while such a lease runs.
+    Set it to 1 to turn it off. Backfill projections keep the plain capacity.
 - **Memory is admitted on reservations, or on measured use when they are
   full.** A request starts if either rule lets it:
   - *By reservation* (as always): every lease at its requested size (or its
@@ -345,6 +371,29 @@ on idle backfill.
 - A lease ends when its process exits, subject to the restart grace for
   tracked holds and detached runs.
 
+## Private temp directories and core dumps
+
+`run` gives the command a private temp directory: when the lease is granted
+the service creates `/tmp/agent-coord/<lease id>` (mode 0700, in a root
+owned by this user and closed to others; never followed through a link) and
+the command sees `TMPDIR`, `TMP` and `TEMP` pointing at it (Python
+`tempfile`, `mktemp`, Node's `os.tmpdir()` and Chromium honor them). The
+service removes it when the lease ends for any reason: the command's exit,
+failure, a kill at its memory cap, its runner dying, or a release. At start
+it sweeps directories of leases that are no longer live, so a service restart
+leaves nothing behind either. Jobs that must hand temp files to a later job
+use `run --shared-tmp` (or `AGENT_COORD_PRIVATE_TMP=0` in the client's
+environment). `AGENT_COORD_TMP_ROOT` moves the root; a trial instance
+(`AGENT_COORD_STATE_DIR`) uses `tmp/` in its state directory. `hold` leases
+get none.
+
+Leased commands also run with a soft `RLIMIT_CORE` of 0, inherited by
+everything they start, so a crashing or aborting worker writes no core file
+(systemd-coredump honors it). `run --core-dumps` (or
+`AGENT_COORD_CORE_DUMPS=1`) keeps the inherited limit for a job that wants
+them. The job's exit signal is reported at release (`signal` on its `ended`
+event, `sg` in its job record).
+
 ## History
 
 Every lease event is appended as one JSON line to
@@ -379,6 +428,57 @@ agent-coord history --peaks "gate:" --json   # {label: {runs, ok, mem_peak_max, 
 
 It looks at each label's last 10 measured runs (`--last N`) in the last 30
 days (`--since`), and suggests `--mem` as the largest memory peak plus 15%.
+
+## Job telemetry and report
+
+When a lease ends, the service appends one compact record to
+`~/.local/state/agent-coord/jobs/YYYY-MM.jsonl` (UTC month of its end). At
+the first record of a new month the earlier months are gzipped
+(`YYYY-MM.jsonl.gz`) and months older than 24 are deleted
+(`AGENT_COORD_JOBS_KEEP_MONTHS`); `AGENT_COORD_JOB_TELEMETRY=0` turns it off.
+A record is about 380 bytes (short keys, no spaces) and gzip shrinks it
+about fivefold, so 500 jobs a day is under 6 MB for the current month and
+about 15 MB a year compressed (about 20 MB on disk in all). Append-only JSON lines match the history,
+survive crashes without a database, and read with `jq` or `zcat`.
+
+Keys: `id`, `t` (end time), `as` (agent), `lb` (label), `repo` (the
+repository's main folder name, shared by its worktrees), `c`/`m` (requested
+cores, memory bytes), `io`, `lk` (locks), `ex` (exclusive mode), `hr`, `pr`,
+`rs`, `hold`, `xp` (expected seconds), `w` (queue wait s), `wk` (the reason it
+waited longest: `cores`, `mem`, `available`, `headroom`, `disk`, `exclusive`,
+`lock:NAME`, `backfill`, `priority` or `line`), `wq` (seconds per reason, when
+several), `r` (run s), `x` (exit code), `sg` (signal that ended it: from the
+runner, or exit codes 128+N for ILL, ABRT, BUS, FPE, KILL, SEGV, TERM),
+`why`, `mu` (sampled unreclaimable memory peak), `cps` (smoothed peak cores, as
+in history), and from the job's cgroup (its `run` scope, or a detached run's
+service): `cu`/`cs` (user/system CPU seconds), `ca` (average cores: CPU time
+over run time), `cp` (peak cores over 4 s windows), `mp` (`memory.peak`), `oo`/`ok`
+(`memory.events` oom / oom_kill), `rb`/`wb` (`io.stat` bytes), `ps` (pressure
+stall seconds, `{"c": [some, full], "m": [...], "i": [...]}`), `src` (`cg`, or
+`tree` for holds measured by process-tree CPU time), `gu`/`gx`/`gm` (average
+and peak GPU utilization and peak GPU memory, sampled every 30 s while the
+lease holds the `gpu` lock), and `tb` (bytes left in its private temp directory
+when it was removed). The service reads the counters from its own tick (every
+2 s, a few small files per lease) and once more at the end; a scope that is
+already gone keeps its last reading.
+
+```sh
+agent-coord report                    # last 30 days, per label
+agent-coord report --days 7 --by repo # or --by as (agent)
+agent-coord report --json --top 0     # every group, machine-readable
+```
+
+Per group: jobs, total/average queue wait (and seconds per wait reason in
+`--json`), average run time, requested vs average-used vs 90th-percentile
+peak cores, requested vs 95th-percentile vs largest memory peak, OOM kills
+(or exit 137 without cgroup data), crash signals, CPU efficiency (CPU time
+over cores reserved times run time; peak over request without cgroup data)
+and a suggested reservation once a label has 3 successful measured runs:
+`--cores` as the 90th-percentile peak plus 15% (at most the request: a job
+at its cap cannot show it needs more), `--mem` as the larger of the
+95th-percentile peak times 1.25 and the largest peak plus 15%, and never
+less than 1.25 times the request after a kill. Leases that ended before job
+telemetry are rebuilt from the history (no cgroup counters).
 
 On Linux, `run` enforces the lease in a systemd user scope (a service when
 detached) with
