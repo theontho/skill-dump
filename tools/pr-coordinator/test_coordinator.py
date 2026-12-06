@@ -1365,6 +1365,8 @@ else:
             ({"state": "CLOSED"}, True),
             ({"state": "MERGED"}, True),
             ({"headRefOid": "b" * 40}, True),
+            ({"mergeable": "CONFLICTING"}, True),
+            ({"mergeable": "UNKNOWN"}, False),
         ):
             with self.subTest(details=details):
                 marker.write_text(json.dumps(previous))
