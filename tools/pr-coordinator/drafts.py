@@ -358,6 +358,9 @@ def wait_registered():
         or row["state"] != "OPEN"
         or row["isDraft"]
         or row["headRefOid"] != previous["head"]
+        # GitHub runs no pull_request workflow without a merge ref, so a
+        # conflicted admission would hold every later admission forever.
+        or row.get("mergeable") == "CONFLICTING"
     ):
         marker.unlink()
         return True
