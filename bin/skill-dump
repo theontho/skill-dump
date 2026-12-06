@@ -555,6 +555,8 @@ install_agent_instructions() {
       done
       [[ -f $SD_HOME/agents/hosts/$host.md ]] && { echo; render "$SD_HOME/agents/hosts/$host.md"; }
       echo
+      render "$SD_HOME/agents/shell-commands.md"
+      echo
       render "$SD_HOME/agents/skill-dump.md"
       echo "$END_MARK"
     } >"$block"

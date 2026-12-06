@@ -15,7 +15,8 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
   (`compact-tool-output.ts`: compact tool rows; Ctrl+O expands them);
 - writes a managed block of usage notes for the installed tools into the agents' global instruction files
   (`~/.copilot/copilot-instructions.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, ... for agents that are present),
-  plus `agents/hosts/<hostname>.md` when one exists for that computer;
+  plus `agents/shell-commands.md` (how to write `rm` commands that agent permission checks can resolve)
+  and `agents/hosts/<hostname>.md` when one exists for that computer;
 - sets git hooks in the clone (`core.hooksPath=githooks`), so every `git pull` or checkout there reinstalls.
   There is no background update service: sync a computer with `skill-dump update` (or `git pull` in the clone).
   Services whose tool changed are restarted.
