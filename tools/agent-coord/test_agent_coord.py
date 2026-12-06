@@ -1656,7 +1656,11 @@ class SameAsMainWithoutExclusiveLeasesTest(unittest.TestCase):
                         measure=lambda: {"vms": [], "busy": env["busy"], "available": 64 * GIB},
                         cap=lambda: (12.0, 58 * GIB), footprint=lambda pid: 0,
                         cpu_seconds=lambda pid: env["cpu"].get(pid),
-                        **({"measured_mem": False, "scope_memory": lambda pid: None}
+                        # The CPU tuning (learned claims, warmup counted once,
+                        # overcommit) is a deliberate change from main with
+                        # its own tests.
+                        **({"measured_mem": False, "scope_memory": lambda pid: None,
+                            "learned_cpu": False, "warmup_once": False, "cpu_overcommit": 1.0}
                            if module is ac else {}))
                     for module, name in ((self.main, "main"), (ac, "branch"))]
                 for step in range(40):
@@ -2236,6 +2240,458 @@ class CommandMemoryScopeTest(unittest.TestCase):
         kill.assert_not_called()
 
 
+class JobTelemetryTest(unittest.TestCase):
+    """Per-job records, private temp directories, learned CPU claims, CPU
+    overcommit and warmup accounting, with simulated measurements."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name, "state.json")
+        self.busy = 0.0
+        self.psi = None
+        self.groups: dict[int, set[str]] = {}
+        self.stats: dict[str, dict | None] = {}
+        self.gpu = None
+        self.c = self.make()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make(self, **kwargs):
+        return ac.Coordinator(
+            self.state,
+            measure=lambda: {"vms": [], "busy": self.busy, "available": 64 * GIB, "cpu_psi": self.psi},
+            cap=lambda: (8.0, 16 * GIB), cpu_seconds=lambda pid: None, scope_memory=lambda pid: None,
+            lease_cgroups=lambda pid, managed: set(self.groups.get(pid, ())),
+            cgroup_stats=lambda group: dict(self.stats[group]) if self.stats.get(group) else None,
+            gpu_stats=lambda: self.gpu, **kwargs)
+
+    def ask(self, cores, mem=GIB, label="job", agent="a", pid=None, **extra):
+        return self.c.handle({"op": "acquire", "agent": agent, "pid": pid or os.getpid(),
+                              "cores": cores, "mem": mem, "label": label, "exclusive": False,
+                              "locks": [], **extra})
+
+    def lease(self, reply):
+        return next(x for x in self.c.state["leases"] + self.c.state["queue"] if x["id"] == reply["id"])
+
+    def jobs(self):
+        self.c._finish_jobs()
+        return ac.read_jobs(0, Path(self.tmp.name, "jobs"))
+
+    def tick_at(self, mono):
+        with patch.object(ac.time, "monotonic", return_value=mono):
+            self.c.tick()
+
+    def write_history(self, label, runs, cores=4, peak=1.0, run=120, agent="a"):
+        with Path(self.tmp.name, "history.jsonl").open("a") as f:
+            for i in range(runs):
+                f.write(json.dumps({"time": 1000 + i, "event": "ended", "id": f"H{i}", "agent": agent,
+                                    "label": label, "cores": cores, "mem": GIB, "run": run, "code": 0,
+                                    "held": False, "cores_peak": peak, "mem_peak": GIB // 2}) + "\n")
+
+    @staticmethod
+    def counters(usage, **extra):
+        return {"usage_usec": usage, "user_usec": usage * 3 // 4, "system_usec": usage // 4,
+                "memory_peak": 3 * GIB, "oom": 0, "oom_kill": 0, "rbytes": 10, "wbytes": 20,
+                "cpu_some": 1_000_000, "cpu_full": 0, "memory_some": 2_000_000, "memory_full": 500_000,
+                "io_some": 0, "io_full": 0, **extra}
+
+    # -- job records
+
+    def test_record_carries_cgroup_counters_and_window_peak(self):
+        reply = self.ask(2, mem=4 * GIB, label="build", repo="proj")
+        self.groups[os.getpid()] = {"/u/agent-coord-L1-1.scope"}
+        self.stats["/u/agent-coord-L1-1.scope"] = self.counters(0)
+        self.tick_at(1000)
+        self.stats["/u/agent-coord-L1-1.scope"] = self.counters(8_000_000)
+        self.tick_at(1004)  # 8 s of CPU in 4 s: 2 cores
+        self.stats["/u/agent-coord-L1-1.scope"] = self.counters(10_000_000)
+        self.tick_at(1010)
+        self.lease(reply)["granted"] -= 10
+        self.c.handle({"op": "release", "id": reply["id"], "code": 0})
+        [rec] = self.jobs()
+        self.assertEqual((rec["id"], rec["as"], rec["lb"], rec["repo"], rec["c"], rec["m"], rec["x"]),
+                         (reply["id"], "a", "build", "proj", 2.0, 4 * GIB, 0))
+        self.assertEqual(rec["src"], "cg")
+        self.assertEqual((rec["cu"], rec["cs"]), (7.5, 2.5))
+        self.assertAlmostEqual(rec["ca"], 1.0, places=1)
+        self.assertEqual(rec["cp"], 2.0)
+        self.assertEqual((rec["mp"], rec["ok"], rec["oo"], rec["rb"], rec["wb"]), (3 * GIB, 0, 0, 10, 20))
+        self.assertEqual(rec["ps"], {"c": [1.0, 0.0], "m": [2.0, 0.5], "i": [0.0, 0.0]})
+        self.assertNotIn("sg", rec)
+        month = time.strftime("%Y-%m", time.gmtime(rec["t"]))
+        self.assertTrue(Path(self.tmp.name, "jobs", f"{month}.jsonl").exists())
+        # Short keys and no spaces keep a record small.
+        self.assertLess(len(json.dumps(rec, separators=(",", ":"))), 600)
+
+    def test_counters_of_a_collected_scope_are_kept(self):
+        reply = self.ask(1)
+        self.groups[os.getpid()] = {"/s"}
+        self.stats["/s"] = self.counters(4_000_000, oom=1, oom_kill=1)
+        self.tick_at(1000)
+        self.stats["/s"] = None  # systemd collected the scope when the job exited
+        self.c.handle({"op": "release", "id": reply["id"], "code": 137, "signal": 9})
+        [rec] = self.jobs()
+        self.assertEqual((rec["cu"], rec["ok"], rec["oo"], rec["sg"], rec["x"]), (3.0, 1, 1, 9, 137))
+
+    def test_hold_falls_back_to_tree_cpu_time(self):
+        cpu = {os.getpid(): 100.0}
+        self.c.cpu_seconds = cpu.get
+        reply = self.ask(2, running=True)
+        self.tick_at(1000)
+        cpu[os.getpid()] = 112.0
+        self.tick_at(1006)
+        self.lease(reply)["granted"] -= 6
+        self.c.handle({"op": "release", "id": reply["id"]})
+        [rec] = self.jobs()
+        self.assertEqual((rec["src"], rec["hold"], rec["cu"], rec["cp"]), ("tree", 1, 12.0, 2.0))
+        self.assertAlmostEqual(rec["ca"], 2.0, places=1)
+
+    def test_exit_codes_count_as_crash_signals_only_for_known_ones(self):
+        for code, signal_number in ((134, 6), (139, 11), (149, None), (1, None)):
+            reply = self.ask(1)
+            self.c.handle({"op": "release", "id": reply["id"], "code": code})
+            rec = self.jobs()[-1]
+            self.assertEqual(rec.get("sg"), signal_number, code)
+        self.assertEqual(self.c.handle({"op": "release", "id": self.ask(1)["id"], "code": 134, "signal": 6}),
+                         {"released": True})
+        ended = [e for e in ac.read_history(0, Path(self.tmp.name, "history.jsonl")) if e["event"] == "ended"]
+        self.assertEqual(ended[-1]["signal"], 6)
+
+    def test_gpu_is_sampled_only_for_gpu_lock_holders(self):
+        plain = self.ask(1, label="cpu")
+        gpu = self.ask(1, label="gpu", locks=["gpu"])
+        self.gpu = (50.0, 2 * GIB)
+        self.tick_at(1000)
+        self.gpu = (90.0, 3 * GIB)
+        self.tick_at(1000 + ac.GPU_SAMPLE / 2)  # too soon: not sampled
+        self.tick_at(1000 + ac.GPU_SAMPLE)
+        for reply in (plain, gpu):
+            self.c.handle({"op": "release", "id": reply["id"], "code": 0})
+        records = {r["lb"]: r for r in self.jobs()}
+        self.assertNotIn("gu", records["cpu"])
+        self.assertEqual((records["gpu"]["gu"], records["gpu"]["gx"], records["gpu"]["gm"]), (70.0, 90.0, 3 * GIB))
+        self.assertEqual(records["gpu"]["lk"], ["gpu"])
+
+    def test_dominant_wait_reason_is_recorded(self):
+        with patch.object(ac.time, "time", return_value=100000) as clock:
+            self.busy = self.c.busy = 8
+            reply = self.ask(4)
+            self.assertEqual(self.c.handle({"op": "poll", "id": reply["id"]})["state"], "waiting")
+            clock.return_value += 100
+            self.busy = self.c.busy = 0
+            self.c.handle({"op": "ping"})
+            self.assertEqual(self.c.handle({"op": "poll", "id": reply["id"]})["state"], "granted")
+            clock.return_value += 30
+            self.c.handle({"op": "release", "id": reply["id"], "code": 0})
+        [rec] = self.jobs()
+        self.assertEqual((rec["w"], rec["wk"], rec["r"]), (100.0, "cores", 30.0))
+        self.assertNotIn("wq", rec)
+
+    def test_telemetry_can_be_turned_off(self):
+        self.c = self.make(job_telemetry=False)
+        self.c.handle({"op": "release", "id": self.ask(1)["id"], "code": 0})
+        self.assertEqual(self.jobs(), [])
+
+    def test_months_are_gzipped_and_old_ones_dropped(self):
+        jobs = Path(self.tmp.name, "jobs")
+        jobs.mkdir()
+        for month in ("2026-10", "2026-11"):
+            Path(jobs, f"{month}.jsonl").write_text(json.dumps({"id": month, "t": 1}) + "\n")
+        import gzip
+        with gzip.open(Path(jobs, "2024-01.jsonl.gz"), "wt") as f:
+            f.write(json.dumps({"id": "old", "t": 1}) + "\n")
+        ac.compact_jobs(jobs, "2026-12", keep=24)
+        self.assertEqual(sorted(p.name for p in jobs.iterdir()), ["2026-10.jsonl.gz", "2026-11.jsonl.gz"])
+        self.assertEqual(sorted(r["id"] for r in ac.read_jobs(0, jobs)), ["2026-10", "2026-11"])
+        # A record of a new month starts its file and compacts the rest.
+        self.c._append_job({"id": "new", "t": time.mktime((2027, 1, 15, 0, 0, 0, 0, 0, -1))})
+        self.assertTrue(Path(jobs, "2027-01.jsonl").exists())
+        self.assertEqual(len(ac.read_jobs(0, jobs)), 3)
+        self.assertEqual(ac.read_jobs(time.mktime((2026, 11, 2, 0, 0, 0, 0, 0, -1)), jobs)[0]["id"], "new")
+
+    # -- private temp directories
+
+    def test_private_tmp_is_made_at_grant_and_removed_at_release(self):
+        reply = self.ask(1, private_tmp=True)
+        ticket = self.c.handle({"op": "poll", "id": reply["id"]})
+        path = Path(ticket["tmp"])
+        self.assertEqual(path, Path(self.tmp.name, "tmp", reply["id"]))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        Path(path, "sub").mkdir()
+        Path(path, "sub", "big").write_bytes(b"x" * 1024**2)
+        Path(path, "sub").chmod(0o500)  # a job's read-only directory still goes
+        self.c.handle({"op": "release", "id": reply["id"], "code": 137, "signal": 9})
+        self.assertFalse(path.exists())
+        [rec] = self.jobs()
+        self.assertGreaterEqual(rec["tb"], 1024**2)
+        self.assertEqual(list(Path(self.tmp.name, "tmp").iterdir()), [])
+
+    def test_private_tmp_goes_when_the_runner_dies(self):
+        pid = dead_pid()
+        proc = subprocess.Popen(["sleep", "60"])
+        try:
+            reply = self.ask(1, pid=proc.pid, private_tmp=True)
+            path = Path(self.lease(reply)["tmp"])
+            proc.kill()
+            proc.wait()
+            self.c.tick()
+            self.jobs()
+            self.assertFalse(path.exists())
+        finally:
+            proc.kill()
+        self.assertTrue(pid)
+
+    def test_no_private_tmp_unless_asked_or_for_a_waiting_request(self):
+        self.assertNotIn("tmp", self.c.handle({"op": "poll", "id": self.ask(1)["id"]}))
+        self.busy = self.c.busy = 8
+        waiting = self.ask(4, private_tmp=True)
+        self.assertNotIn("tmp", self.lease(waiting))
+        self.c.handle({"op": "release", "id": waiting["id"]})
+        self.jobs()
+        self.assertFalse(Path(self.tmp.name, "tmp", waiting["id"]).exists())
+
+    def test_unsafe_root_gets_no_private_tmp(self):
+        target = Path(self.tmp.name, "elsewhere")
+        target.mkdir()
+        Path(self.tmp.name, "tmp").symlink_to(target)
+        reply = self.ask(1, private_tmp=True)
+        self.assertNotIn("tmp", self.lease(reply))
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertIsNone(ac.private_tmp("../x", Path(self.tmp.name, "root")))
+
+    def test_startup_sweeps_dirs_of_gone_leases_only(self):
+        live = self.ask(1, private_tmp=True)
+        root = Path(self.tmp.name, "tmp")
+        for name in ("L999", ".gone-L5", "not-a-lease"):
+            Path(root, name).mkdir()
+            Path(root, name, "f").write_text("x")
+        self.c._save()
+        self.make()
+        self.assertEqual(sorted(p.name for p in root.iterdir()), sorted([live["id"], "not-a-lease"]))
+
+    def test_shared_service_alone_uses_the_shared_root(self):
+        self.assertEqual(self.c.tmp_root, Path(self.tmp.name, "tmp"))
+        with patch.object(ac, "STATE_FILE", self.state):
+            self.assertEqual(self.make().tmp_root, ac.TMP_ROOT)
+
+    # -- tuning
+
+    def test_learned_claim_admits_a_label_that_uses_less_than_it_asks(self):
+        self.write_history("build", 5, cores=4, peak=1.0)
+        self.busy = self.c.busy = 6
+        reply = self.ask(4, label="build")
+        self.assertEqual(self.c.handle({"op": "poll", "id": reply["id"]})["state"], "granted")
+        self.assertAlmostEqual(self.c._reserved_cpu(self.c.state["leases"]), 1.15)
+        self.assertEqual(self.ask(4, label="unknown")["state"], "waiting")
+
+    def test_learned_claim_needs_enough_long_runs_and_skips_guaranteed_leases(self):
+        self.write_history("few", 4)
+        self.write_history("short", 5, run=10)
+        self.write_history("build", 5)
+        self.busy = self.c.busy = 6
+        self.assertEqual(self.ask(4, label="few")["state"], "waiting")
+        self.assertEqual(self.ask(4, label="short")["state"], "waiting")
+        self.assertIsNone(self.c._learned_cores({"label": "build", "agent": "a", "headroom": 1}))
+        self.assertIsNone(self.c._learned_cores({"label": "build", "agent": "a", "exclusive_locks": ["gpu"]}))
+        self.assertIsNone(self.c._learned_cores({"label": "build", "agent": "a", "io": True}))
+        self.assertAlmostEqual(self.c._learned_cores({"label": "build", "agent": "b"}), 1.15)
+        self.c = self.make(learned_cpu=False)
+        self.assertIsNone(self.c._learned_cores({"label": "build", "agent": "a"}))
+
+    def test_check_uses_the_learned_claim(self):
+        self.write_history("build", 5)
+        self.busy = self.c.busy = 6
+        reply = self.c.handle({"op": "check", "cores": 4, "mem": GIB, "label": "build", "agent": "a"})
+        self.assertTrue(reply["ok"], reply)
+
+    def test_overcommit_needs_low_cpu_pressure(self):
+        self.busy = 6
+        self.c.tick()
+        self.c.busy = 6
+        self.assertEqual(self.ask(4, label="p1")["state"], "waiting")  # no pressure reading
+        self.c.handle({"op": "release", "id": self.c.state["queue"][0]["id"]})
+        self.psi = ac.CPU_PSI_LIMIT + 1
+        self.c.tick()
+        self.c.busy = 6
+        self.assertEqual(self.ask(4, label="p2")["state"], "waiting")
+        self.c.handle({"op": "release", "id": self.c.state["queue"][0]["id"]})
+        self.psi = 1.0
+        self.c.tick()
+        self.c.busy = 6
+        self.assertEqual(self.ask(4, label="p3")["state"], "granted")  # 6 + 4 <= 8 x 1.25
+        self.assertEqual(self.ask(1, label="p4", headroom=1)["state"], "waiting")
+
+    def test_no_overcommit_beside_a_guaranteed_lease(self):
+        self.psi = 1.0
+        self.c.tick()
+        self.ask(2, label="timing", exclusive_locks=["gpu"], locks=["gpu"])
+        self.c.busy = 5  # 2 of them outside load the timing run's idle size absorbs: 3 + 2 + 4 > 8
+        self.assertEqual(self.ask(4, label="cpu")["state"], "waiting")
+        self.c = self.make(cpu_overcommit=1.0)
+        self.c.cpu_psi, self.c.busy = 1.0, 4.5
+        self.assertEqual(self.ask(4, label="cpu")["state"], "waiting")
+
+    def test_warming_lease_counts_once(self):
+        first = self.ask(4, label="warm")
+        self.c._own_cores[first["id"]] = 3.0
+        self.c.busy = 3.0
+        self.assertEqual(self.ask(4, label="next")["state"], "granted")
+        self.c = self.make(warmup_once=False)
+        self.c.state["leases"] = []
+        first = self.ask(4, label="warm")
+        self.c._own_cores[first["id"]] = 3.0
+        self.c.busy = 3.0
+        self.assertEqual(self.ask(4, label="next")["state"], "waiting")
+
+
+class ReportTest(unittest.TestCase):
+    def record(self, label="t", **extra):
+        return {"v": 1, "id": "L1", "t": 1.0, "as": "a", "lb": label, "repo": "r", "c": 4, "m": 8 * GIB,
+                "w": 60, "wk": "cores", "r": 120, "x": 0, **extra}
+
+    def test_summary_and_suggestions(self):
+        records = [self.record(cp=cp, ca=cp / 2, mu=GIB) for cp in (1.0, 1.0, 1.0, 1.0, 2.0)]
+        [row] = ac.summarize_jobs(records)
+        self.assertEqual((row["group"], row["jobs"], row["wait_total_s"], row["cores_peak_p90"]),
+                         ("t", 5, 300, 2.0))
+        self.assertEqual(row["wait_by_reason_s"], {"cores": 300})
+        self.assertEqual(row["suggest_cores"], 2.5)  # 2.0 + 15%, rounded up to a half core
+        self.assertEqual(row["suggest_mem"], int(1.5 * GIB))  # 1G x 1.25 -> 1.5G
+        self.assertAlmostEqual(row["efficiency"], 0.15)
+        self.assertEqual(row["cores_used_avg"], 0.6)
+
+    def test_suggestions_are_conservative_after_kills_and_capped_at_the_request(self):
+        records = [self.record(cp=4.0, mu=GIB) for _ in range(4)] + [self.record(x=137, sg=9, ok=1, mu=GIB)]
+        [row] = ac.summarize_jobs(records)
+        self.assertEqual(row["suggest_cores"], 4)
+        self.assertEqual(row["suggest_mem"], 10 * GIB)
+        self.assertEqual((row["oom_kills"], row["killed"], row["signals"]), (1, 1, {"KILL": 1}))
+        self.assertNotIn("suggest_cores", ac.summarize_jobs([self.record(cp=1.0)] * 2)[0])
+
+    def test_reserved_leases_and_grouping(self):
+        records = [self.record(cp=0.0, mu=0, rs=1), self.record(label="u", **{"as": "b", "repo": "q"})]
+        rows = {row["group"]: row for row in ac.summarize_jobs(records)}
+        self.assertIsNone(rows["t"]["cores_peak_p90"])
+        self.assertEqual(sorted(r["group"] for r in ac.summarize_jobs(records, "as")), ["a", "b"])
+        self.assertEqual(sorted(r["group"] for r in ac.summarize_jobs(records, "repo")), ["q", "r"])
+
+    def test_history_events_become_records(self):
+        base = {"id": "L7", "agent": "a", "label": "t", "cores": 4, "mem": GIB}
+        events = [{**base, "time": 100, "event": "requested"},
+                  {**base, "time": 101, "event": "waiting", "kind": "mem"},
+                  {**base, "time": 110, "event": "waiting", "kind": "cores"},
+                  {**base, "time": 200, "event": "started", "wait": 100},
+                  {**base, "time": 290, "event": "ended", "wait": 100, "run": 90, "code": 134,
+                   "cores_peak": 2.5, "mem_peak": GIB}]
+        [rec] = ac.jobs_from_history(events)
+        self.assertEqual((rec["wk"], rec["sg"], rec["cps"], rec["mu"], rec["w"], rec["r"]),
+                         ("cores", 6, 2.5, GIB, 100, 90))
+
+    def test_report_command_merges_job_records_and_history(self):
+        now = time.time()
+        jobs = [self.record(id="L1", t=now, cp=2.0, ca=1.0, mu=GIB)]
+        events = [{"time": now, "event": "ended", "id": "L1", "agent": "a", "label": "t", "cores": 4,
+                   "mem": GIB, "wait": 5, "run": 5, "code": 0},
+                  {"time": now, "event": "ended", "id": "L2", "agent": "a", "label": "t", "cores": 4,
+                   "mem": GIB, "wait": 5, "run": 5, "code": 0}]
+        from io import StringIO
+        for argv in (["report", "--json"], ["report", "--by", "as"]):
+            with patch.object(ac, "read_jobs", return_value=list(jobs)), \
+                    patch.object(ac, "read_history", return_value=events), \
+                    patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(ac.main(argv), 0)
+            if "--json" in argv:
+                report = json.loads(out.getvalue())
+                self.assertEqual((report["jobs"], report["groups"][0]["jobs"]), (2, 2))
+            else:
+                self.assertIn("2 jobs in 30 days", out.getvalue())
+                self.assertIn("SUGGEST", out.getvalue())
+
+
+class RunEnvironmentTest(unittest.TestCase):
+    """What run gives its command: the private TMPDIR, no core dumps, and the
+    crash signal reported at release."""
+
+    def run_cli(self, *flags, code=-6):
+        calls, envs = [], []
+        with tempfile.TemporaryDirectory() as root:
+            tmp = Path(root, "L1")
+            tmp.mkdir(mode=0o700)
+
+            def call(request, **_kwargs):
+                calls.append(request)
+                return {"id": "L1", "state": "granted", "tmp": str(tmp)} if request["op"] == "acquire" else {}
+
+            class Child:
+                def wait(self):
+                    return code
+
+            def spawn(cmd, cores, mem, env, **_kwargs):
+                envs.append(env)
+                return Child(), None
+
+            with patch.object(ac, "call", side_effect=call), \
+                    patch.object(ac, "spawn_limited", side_effect=spawn), \
+                    patch.object(ac, "no_core_dumps") as no_cores, patch("sys.stderr"):
+                result = ac.main(["--as", "a", "run", "--cores=1", "--mem=1G", "--label=x", *flags, "--", "true"])
+            return result, calls, envs[0], no_cores, str(tmp)
+
+    def test_defaults(self):
+        result, calls, env, no_cores, tmp = self.run_cli()
+        self.assertEqual(result, 134)
+        self.assertTrue(calls[0]["private_tmp"])
+        self.assertTrue(calls[0]["repo"])
+        self.assertEqual((env["TMPDIR"], env["TMP"], env["TEMP"]), (tmp, tmp, tmp))
+        no_cores.assert_called_once()
+        self.assertEqual({k: calls[-1][k] for k in ("op", "code", "signal")},
+                         {"op": "release", "code": 134, "signal": 6})
+
+    def test_opt_outs(self):
+        result, calls, env, no_cores, _ = self.run_cli("--shared-tmp", "--core-dumps", code=0)
+        self.assertEqual(result, 0)
+        self.assertFalse(calls[0]["private_tmp"])
+        no_cores.assert_not_called()
+        self.assertNotIn("signal", calls[-1])
+
+    def test_detached_run_passes_the_opt_outs_on(self):
+        with patch.object(ac.sys, "platform", "linux"), \
+                patch.object(ac.subprocess, "check_output", return_value="--expand-environment"), \
+                patch.object(ac.subprocess, "run") as run, patch("sys.stdout"):
+            ac.main(["--as", "a", "run", "--cores=1", "--mem=1G", "--label=x", "--shared-tmp",
+                     "--core-dumps", "--detach", "--unit=bench", "--", "true"])
+        self.assertIn("--shared-tmp", run.call_args.args[0])
+        self.assertIn("--core-dumps", run.call_args.args[0])
+
+    def test_no_core_dumps_sets_the_soft_limit_to_zero(self):
+        code = ("import agent_coord as ac, resource; ac.no_core_dumps(); "
+                "print(resource.getrlimit(resource.RLIMIT_CORE)[0])")
+        out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent,
+                             capture_output=True, text=True, check=True, timeout=30).stdout
+        self.assertEqual(out.strip(), "0")
+
+    def test_cgroup_stats_reads_cgroup_v2_files(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(ac, "CGROUP_ROOT", Path(root)):
+            group = Path(root, "user.slice", "agent-coord-L1-2.scope")
+            group.mkdir(parents=True)
+            files = {"cpu.stat": "usage_usec 300\nuser_usec 200\nsystem_usec 100\nnr_periods 0\n",
+                     "memory.peak": "4096\n", "memory.events": "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\n",
+                     "io.stat": "259:0 rbytes=10 wbytes=20 rios=1 wios=2\n8:0 rbytes=1 wbytes=2\n",
+                     "cpu.pressure": "some avg10=0.00 avg60=0.00 avg300=0.00 total=7\n"
+                                     "full avg10=0.00 avg60=0.00 avg300=0.00 total=3\n"}
+            for name, text in files.items():
+                Path(group, name).write_text(text)
+            stats = ac.cgroup_stats("/user.slice/agent-coord-L1-2.scope")
+            self.assertEqual(stats, {"usage_usec": 300, "user_usec": 200, "system_usec": 100,
+                                     "memory_peak": 4096, "oom": 1, "oom_kill": 1, "rbytes": 11,
+                                     "wbytes": 22, "cpu_some": 7, "cpu_full": 3})
+            self.assertIsNone(ac.cgroup_stats("/user.slice/gone.scope"))
+            pressure = Path(root, "cpu")
+            pressure.write_text("some avg10=12.50 avg60=1 avg300=0 total=9\nfull avg10=0 avg60=0 avg300=0 total=0\n")
+            self.assertEqual(ac.cpu_pressure(pressure), 12.5)
+            self.assertIsNone(ac.cpu_pressure(Path(root, "missing")))
+
+
 class ArchiveTest(unittest.TestCase):
     M = ("/mnt/nas",)
 
@@ -2324,6 +2780,24 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "1")
         status = json.loads(self.cli("status", "--json").stdout)
         self.assertEqual(status["leases"], [])
+
+    def test_run_gets_a_private_tmp_removed_with_a_job_record(self):
+        script = ("import os, tempfile; d = tempfile.mkdtemp(); "
+                  "open(os.path.join(d, 'f'), 'w').write('x' * 100000); print(os.environ['TMPDIR'])")
+        result = self.cli("--as", "t", "run", "--cores", "1", "--mem", "256M", "--label", "tmp",
+                          "--", sys.executable, "-c", script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tmp = Path(result.stdout.strip())
+        self.assertEqual(tmp.parent, Path(self.tmp.name, "tmp"))
+        jobs = []
+        for _ in range(100):
+            jobs = ac.read_jobs(0, Path(self.tmp.name, "jobs"))
+            if jobs and not tmp.exists():
+                break
+            time.sleep(0.1)
+        self.assertFalse(tmp.exists())
+        self.assertEqual(jobs[0]["lb"], "tmp")
+        self.assertGreaterEqual(jobs[0]["tb"], 100000)
 
     def test_phase_cli_finds_enclosing_driver_after_directory_change(self):
         cli = str(Path(ac.__file__).resolve())

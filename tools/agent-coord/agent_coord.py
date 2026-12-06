@@ -13,6 +13,7 @@ logon after "agent-coord service install").
 """
 
 import argparse
+import gzip
 import hmac
 import json
 import math
@@ -150,6 +151,60 @@ PEAK_SIZING_MARGIN = 0.15
 MEM_HISTORY = os.environ.get("AGENT_COORD_MEM_HISTORY", "1") != "0"
 MEM_HISTORY_RUNS, MEM_HISTORY_KEEP = 3, 10
 
+# Learned CPU claims. A label with at least CPU_LEARN_RUNS successful measured
+# runs (this agent's, else any agent's) is admitted, and counted while it
+# warms up, at the 90th percentile of its last CPU_LEARN_KEEP runs' peak cores
+# plus CPU_LEARN_MARGIN (at least CPU_LEARN_FLOOR), when that is below its
+# --cores. The lease is still capped at --cores, so a run that needs more only
+# runs a little slower beside others; measured use counts it once it ramps up.
+# Leases that need their cores guaranteed (--exclusive, --exclusive-lock,
+# --headroom, --reserve) and --io leases always count at their size.
+# AGENT_COORD_LEARNED_CPU=0 turns this off.
+LEARNED_CPU = os.environ.get("AGENT_COORD_LEARNED_CPU", "1") != "0"
+CPU_LEARN_RUNS, CPU_LEARN_KEEP = 5, 20
+CPU_LEARN_MARGIN = max(0.0, _env_float("AGENT_COORD_CPU_LEARN_MARGIN", 0.15))
+CPU_LEARN_FLOOR = 1.0
+# Runs shorter than this never reach a smoothed peak: they count at --cores.
+CPU_LEARN_MIN_RUN = 30
+# CPU overcommit: a request may start while measured busy cores plus the
+# claims of warming leases plus its own claim stay within CPU_OVERCOMMIT times
+# the cores, as long as host CPU pressure (PSI "some" avg10, percent) is at most
+# CPU_PSI_LIMIT. Every lease is capped at nice 19, so an overcommitted CPU only
+# slows them a little; the pressure guard stops admitting once tasks really
+# wait for CPU. Never while a lease needs its cores guaranteed (an
+# --exclusive-lock or --headroom lease runs, or the request is one), and never
+# without a pressure reading. AGENT_COORD_CPU_OVERCOMMIT=1 turns this off.
+CPU_OVERCOMMIT = max(1.0, _env_float("AGENT_COORD_CPU_OVERCOMMIT", 1.25))
+CPU_PSI_LIMIT = max(0.0, _env_float("AGENT_COORD_CPU_PSI_LIMIT", 20.0))
+# A warming lease counts at its claim instead of its claim plus whatever of
+# its own use has already reached the busy figure (both started from zero and
+# smoothed alike). AGENT_COORD_WARMUP_ONCE=0 restores the double count.
+WARMUP_ONCE = os.environ.get("AGENT_COORD_WARMUP_ONCE", "1") != "0"
+
+# Per-job telemetry: one compact JSON line per ended lease in
+# jobs/YYYY-MM.jsonl next to the state, gzipped when the month is over and
+# kept JOBS_KEEP_MONTHS months. AGENT_COORD_JOB_TELEMETRY=0 turns it off.
+JOB_TELEMETRY = os.environ.get("AGENT_COORD_JOB_TELEMETRY", "1") != "0"
+JOBS_KEEP_MONTHS = max(1, int(_env_float("AGENT_COORD_JOBS_KEEP_MONTHS", 24)))
+# Peak cores are the largest use over windows at least this long.
+PEAK_WINDOW = 4.0
+# GPU use of leases holding the gpu lock is sampled this often.
+GPU_SAMPLE = 30
+# Per-lease private temp directories (run): TMPDIR, TMP and TEMP point at
+# TMP_ROOT/<lease id>, removed when the lease ends however it ends (and swept
+# at service start), so jobs killed at their memory cap leave nothing behind.
+# AGENT_COORD_PRIVATE_TMP=0 (for the client) or run --shared-tmp opts out.
+PRIVATE_TMP = os.environ.get("AGENT_COORD_PRIVATE_TMP", "1") != "0"
+TMP_ROOT = Path(os.environ.get("AGENT_COORD_TMP_ROOT") or (
+    STATE_FILE.parent / "tmp" if os.environ.get("AGENT_COORD_STATE_DIR") or WINDOWS
+    else Path("/tmp/agent-coord")))  # noqa: S108 - checked: ours, 0700, no symlink
+LEASE_ID = re.compile(r"L\d+\Z")
+# Signals counted in job telemetry; exit codes 128+N count as these only.
+CRASH_SIGNALS = {4: "ILL", 6: "ABRT", 7: "BUS", 8: "FPE", 9: "KILL", 11: "SEGV", 15: "TERM"}
+# Leased jobs run with RLIMIT_CORE 0 (no core dumps) unless run --core-dumps
+# or AGENT_COORD_CORE_DUMPS=1.
+CORE_DUMPS = os.environ.get("AGENT_COORD_CORE_DUMPS", "0") == "1"
+
 HELP = """\
 agent-coord - share this computer's CPU and RAM between agents, and message them
 
@@ -158,13 +213,16 @@ QUOTA
       Exit 0 if a lease that size would start now, else 1 with the reason.
   agent-coord run [--io] [--cores N] [--mem SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] -- CMD ...
+                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On Windows CMD runs in a job object
       (hard CPU rate cap, job memory limit, idle priority; allocations past the
       limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. The lease ends when CMD exits.
+      CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
+      however it ends (--shared-tmp: keep the usual temp directory), and runs
+      without core dumps (--core-dumps: allow them).
   agent-coord hold [--io] [--cores N] [--mem SIZE] --label TEXT
                    [--pid PID] [--pidfile PATH] [--unit NAME] [--exclusive]
       Register a job that is already running (no waiting: it is running),
@@ -234,6 +292,10 @@ MESSAGES
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
       last N (10) runs in D (30 days), and --mem suggested as peak + 15%.
+  agent-coord report [--days N] [--by label|as|repo] [--top N] [--json]
+      Per label (or agent, or repo) over the last N (30) days: jobs, queue
+      wait, run time, reserved vs used cores and memory, OOM kills and crash
+      signals, CPU efficiency, and suggested --cores/--mem.
 
 SERVICE (Windows; on Linux use systemctl --user ... agent-coord)
   agent-coord service install|uninstall|start|stop|restart|status
@@ -683,6 +745,182 @@ def scope_memory(pid: int) -> tuple[int, int | None] | None:
     return (use, peak) if found else None
 
 
+def cpu_pressure(path: Path = Path("/proc/pressure/cpu")) -> float | None:
+    """Host CPU pressure: the "some" avg10 percentage, or None without PSI."""
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith("some "):
+                return float(dict(f.split("=", 1) for f in line.split()[1:])["avg10"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def lease_cgroups(pid: int, managed: bool = False) -> set[str]:
+    """The cgroups (v2, paths below the cgroup root) a lease's job runs in:
+    the agent-coord run scopes in pid's process tree, and for a detached run
+    (managed) the service the runner itself is in."""
+    if not sys.platform.startswith("linux") or pid <= 0:
+        return set()
+    groups = set()
+    if managed and (own := _cgroup_of(pid)) and own.endswith(".service"):
+        groups.add(own)
+    for current in _tree_pids(pid):
+        group = _cgroup_of(current)
+        if group and Path(group).name.startswith(SCOPE_PREFIX) and group.endswith(".scope"):
+            groups.add(group)
+    return groups
+
+
+def _pressure_totals(path: Path) -> tuple[int, int] | None:
+    """("some", "full") stall totals in microseconds from a *.pressure file."""
+    try:
+        totals = {}
+        for line in path.read_text().splitlines():
+            kind, *fields = line.split()
+            totals[kind] = int(dict(f.split("=", 1) for f in fields)["total"])
+        return totals.get("some", 0), totals.get("full", 0)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def cgroup_stats(group: str) -> dict | None:
+    """Cumulative counters of one cgroup v2 group, or None once it is gone:
+    CPU usage (us), memory.peak, OOM events, IO bytes and pressure stall
+    totals (us). Small reads only: a few files per lease per tick."""
+    base = CGROUP_ROOT / group.lstrip("/")
+    out: dict = {}
+    try:
+        for line in (base / "cpu.stat").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key in ("usage_usec", "user_usec", "system_usec"):
+                out[key] = int(value)
+    except (OSError, ValueError):
+        return None
+    if (peak := _cgroup_int(base / "memory.peak")) is not None:
+        out["memory_peak"] = peak
+    try:
+        for line in (base / "memory.events").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key in ("oom", "oom_kill"):
+                out[key] = int(value)
+    except (OSError, ValueError):
+        pass
+    try:
+        rbytes = wbytes = 0
+        for line in (base / "io.stat").read_text().splitlines():
+            fields = dict(f.split("=", 1) for f in line.split()[1:] if "=" in f)
+            rbytes += int(fields.get("rbytes", 0))
+            wbytes += int(fields.get("wbytes", 0))
+        out["rbytes"], out["wbytes"] = rbytes, wbytes
+    except (OSError, ValueError):
+        pass
+    for resource in ("cpu", "memory", "io"):
+        if (totals := _pressure_totals(base / f"{resource}.pressure")) is not None:
+            out[f"{resource}_some"], out[f"{resource}_full"] = totals
+    return out
+
+
+def gpu_stats() -> tuple[float, int] | None:
+    """(utilization percent, memory used in bytes), the largest over devices."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        )
+        rows = [[float(v) for v in line.split(",")] for line in out.splitlines() if line.strip()]
+        if rows and all(len(r) == 2 for r in rows):
+            return max(r[0] for r in rows), int(max(r[1] for r in rows) * 1024**2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def tree_bytes(path: Path) -> int:
+    """Space the files under path use (allocated blocks where known)."""
+    total = 0
+    for root, dirs, files in os.walk(path, onerror=lambda e: None):
+        for name in dirs + files:
+            try:
+                st = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            blocks = getattr(st, "st_blocks", None)
+            total += blocks * 512 if blocks is not None else st.st_size
+    return total
+
+
+def remove_tree(path: Path) -> None:
+    """Remove path recursively, making unwritable directories writable."""
+    def retry(func, name, _exc):
+        try:
+            os.chmod(os.path.dirname(name), 0o700)
+            if os.path.isdir(name) and not os.path.islink(name):
+                os.chmod(name, 0o700)
+                shutil.rmtree(name, ignore_errors=True)
+            else:
+                func(name)
+        except OSError:
+            pass
+
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+        elif sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=retry)
+        else:
+            shutil.rmtree(path, onerror=retry)
+    except OSError:
+        pass
+
+
+def _owned_dir(path: Path) -> bool:
+    """Whether path is a real directory (not a link) of this user's, closed
+    to everyone else."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    return WINDOWS or (st.st_uid == os.getuid() and not st.st_mode & 0o077)
+
+
+def private_tmp(lease_id: str, root: Path) -> Path | None:
+    """Create root/<lease id>, mode 0700, in a root this user owns (the
+    service, at the grant); None if that is not safely possible."""
+    if not LEASE_ID.fullmatch(lease_id):
+        return None
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _owned_dir(root):
+            print(f"agent-coord: {root} is not a private directory of this user; "
+                  "using the usual temp directory", file=sys.stderr)  # fmt: skip
+            return None
+        path = root / lease_id
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path if _owned_dir(path) else None
+    except OSError as e:
+        print(f"agent-coord: no private temp directory ({e})", file=sys.stderr)
+        return None
+
+
+def git_repo(cwd: str) -> str:
+    """The repository's name for cwd (its main checkout's folder, shared by
+    its worktrees), else the folder's name."""
+    try:
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=cwd, capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()  # fmt: skip
+        if common:
+            path = Path(common)
+            return (path.parent if path.name == ".git" else path).name.removesuffix(".git")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return Path(cwd).name or "unknown"
+
+
 def tree_cpu_seconds(pid: int) -> float | None:
     """CPU time of the live process tree, plus reaped children on Linux."""
     pids = _tree_pids(pid)
@@ -723,7 +961,7 @@ def measure(sample: float = 1.0) -> dict:
         time.sleep(sample)
         busy_after, _ = _host_busy()
     return {"vms": vms, "busy": round((busy_after - busy_before) / sample, 1),
-            "available": mem_available()}  # fmt: skip
+            "available": mem_available(), "cpu_psi": cpu_pressure()}  # fmt: skip
 
 
 def measure_vms(sample: float = 1.0) -> list[dict]:
@@ -1021,8 +1259,33 @@ class Coordinator:
                  history_file: Path | None = None, footprint=tree_footprint,
                  cpu_seconds=tree_cpu_seconds, tree_pids=tree_pids,
                  scope_memory=scope_memory, measured_mem: bool | None = None,
-                 gpu_sample=gpu_utilization, command_guard: CommandMemoryGuard | None = None):
+                 gpu_sample=gpu_utilization, command_guard: CommandMemoryGuard | None = None,
+                 learned_cpu: bool | None = None, cpu_overcommit: float | None = None,
+                 warmup_once: bool | None = None, job_telemetry: bool | None = None,
+                 lease_cgroups=lease_cgroups, cgroup_stats=cgroup_stats, gpu_stats=gpu_stats,
+                 jobs_dir: Path | None = None, tmp_root: Path | None = None):
         self._saved = None
+        self.learned_cpu = LEARNED_CPU if learned_cpu is None else learned_cpu
+        self.cpu_overcommit = CPU_OVERCOMMIT if cpu_overcommit is None else max(1.0, cpu_overcommit)
+        self.warmup_once = WARMUP_ONCE if warmup_once is None else warmup_once
+        self.job_telemetry = JOB_TELEMETRY if job_telemetry is None else job_telemetry
+        self.lease_cgroups, self.cgroup_stats, self.gpu_stats = lease_cgroups, cgroup_stats, gpu_stats
+        self.jobs_dir = jobs_dir or state_file.with_name("jobs")
+        # Only the shared service's state uses the shared temp root: a trial
+        # instance (or a test) never sweeps the live jobs' directories.
+        self.tmp_root = tmp_root or (TMP_ROOT if state_file == STATE_FILE else state_file.with_name("tmp"))
+        self.cpu_psi: float | None = None
+        # Per lease: telemetry gathered while it runs (cgroup counters per
+        # group, the peak-cores window, GPU samples), and its groups.
+        self._tel: dict[str, dict] = {}
+        self._tel_groups: dict[str, set[str]] = {}
+        self._tel_found_at: dict[str, float] = {}
+        self._gpu_at = -math.inf
+        self._cores_samples: dict[tuple, list[float]] = {}
+        # (job record or None, temp directory or None) of ended leases, written
+        # and removed outside the lock (_finish_jobs).
+        self._pending_jobs: list[tuple[dict | None, Path | None]] = []
+        self._jobs_month: str | None = None
         self._peak_samples: dict[tuple, list[int]] = {}
         self.scope_memory = scope_memory
         self.measured_mem = MEASURED_MEM if measured_mem is None else measured_mem
@@ -1078,6 +1341,7 @@ class Coordinator:
                 for key in ("sample_at", "idle_since", "busy"):
                     usage.pop(key, None)
         self._prune()
+        self._sweep_tmp()
 
     # -- persistence and housekeeping
 
@@ -1131,11 +1395,205 @@ class Coordinator:
         if held:
             self._close_exclusive(x, self._exclusive_resources(x), now)
             granted = x.get("granted", now)
-            self._log("ended", x, wait=round(granted - x["asked"], 1),
-                      run=round(now - granted, 1), held=bool(x.get("running")),
+            wait, run = round(granted - x["asked"], 1), round(now - granted, 1)
+            self._log("ended", x, wait=wait, run=run, held=bool(x.get("running")),
                       **self._peaks(x["id"]), **extra)  # fmt: skip
+            record = self._job_record(x, now, wait, run, extra) if self.job_telemetry else None
         else:
             self._log("cancelled", x, wait=round(now - x["asked"], 1), **extra)
+            record = None
+        self._tel.pop(x["id"], None)
+        self._tel_groups.pop(x["id"], None)
+        self._tel_found_at.pop(x["id"], None)
+        self._end_tmp(x["id"], record)
+
+    # -- per-job telemetry and temp directories
+
+    def _end_tmp(self, lease_id: str, record: dict | None) -> None:
+        """Queue the job's record and its private temp directory (moved
+        aside at once, so nothing new lands in it) for _finish_jobs."""
+        path = self.tmp_root / lease_id
+        if LEASE_ID.fullmatch(lease_id) and os.path.lexists(path):
+            gone = self.tmp_root / f".gone-{lease_id}"
+            try:
+                os.replace(path, gone)
+                path = gone
+            except OSError:
+                pass
+        else:
+            path = None
+        if record is not None or path is not None:
+            self._pending_jobs.append((record, path))
+
+    def _sweep_tmp(self) -> None:
+        """At start: remove private temp directories whose lease is gone."""
+        if not _owned_dir(self.tmp_root):
+            return
+        live = {x["id"] for key in ("leases", "queue") for x in self.state[key]}
+        try:
+            entries = list(os.scandir(self.tmp_root))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith(".gone-") or (LEASE_ID.fullmatch(entry.name) and entry.name not in live):
+                remove_tree(Path(entry.path))
+
+    def _finish_jobs(self) -> None:
+        """Measure and remove ended leases' temp directories, then write their
+        job records. Runs outside the lock: a big temp tree takes a while."""
+        with self.lock:
+            pending, self._pending_jobs = self._pending_jobs, []
+        for record, path in pending:
+            if path is not None:
+                size = tree_bytes(path)
+                remove_tree(path)
+                if record is not None:
+                    record["tb"] = size
+            if record is not None:
+                self._append_job(record)
+
+    def _append_job(self, record: dict) -> None:
+        """Append one record to jobs/YYYY-MM.jsonl (UTC month of its end);
+        on the first write of a new month, gzip the earlier months' files and
+        drop those older than JOBS_KEEP_MONTHS. Never fails a request."""
+        month = time.strftime("%Y-%m", time.gmtime(record["t"]))
+        try:
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            if month != self._jobs_month:
+                compact_jobs(self.jobs_dir, month)
+                self._jobs_month = month
+            with (self.jobs_dir / f"{month}.jsonl").open("a") as f:
+                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        except OSError as e:
+            print(f"agent-coord: jobs: {e}", file=sys.stderr, flush=True)
+
+    def _job_record(self, x: dict, now: float, wait: float, run: float, extra: dict) -> dict:
+        """The compact per-job record (short keys; see README "Job telemetry")."""
+        rec = {"v": 1, "id": x["id"], "t": round(now, 1), "as": x["agent"], "lb": x["label"]}
+        if x.get("repo"):
+            rec["repo"] = x["repo"]
+        rec.update(c=x["cores"], m=x["mem"])
+        for key, short in (("io", "io"), ("reserve", "rs"), ("running", "hold")):
+            if x.get(key):
+                rec[short] = 1
+        for key, short in (("locks", "lk"), ("headroom", "hr"), ("priority", "pr")):
+            if x.get(key):
+                rec[short] = x[key]
+        if mode := exclusive_mode(x):
+            rec["ex"] = mode
+        rec.update(xp=round(x.get("expect", 0), 1), w=wait)
+        kinds = self._wait_kinds(x, x.get("granted", now))
+        if kinds:
+            rec["wk"] = max(kinds, key=kinds.get)
+            if len(kinds) > 1:
+                rec["wq"] = {k: round(v, 1) for k, v in kinds.items()}
+        rec["r"] = run
+        if "code" in extra:
+            rec["x"] = extra["code"]
+        if extra.get("signal"):
+            rec["sg"] = extra["signal"]
+        elif type(extra.get("code")) is int and extra["code"] - 128 in CRASH_SIGNALS:
+            rec["sg"] = extra["code"] - 128  # a shell's report of a signal death
+        if extra.get("why"):
+            rec["why"] = extra["why"]
+        lease_id = x["id"]
+        if lease_id in self._mem_peak:
+            rec["mu"] = self._mem_peak[lease_id]
+        if lease_id in self._cores_peak:
+            rec["cps"] = round(self._cores_peak[lease_id], 2)
+        tel = self._tel.get(lease_id) or {"groups": {}}
+        for group in self._tel_groups.get(lease_id, ()):
+            # A last read: a scope is usually collected moments after its job exits.
+            if (latest := self.cgroup_stats(group)) is not None:
+                tel["groups"][group] = latest
+        groups = list(tel["groups"].values())
+        total = lambda key: sum(g.get(key, 0) for g in groups)  # noqa: E731
+        if groups:
+            tel["cpu"] = total("usage_usec") / 1e6
+            rec["src"] = "cg"
+            rec["cu"] = round(total("user_usec") / 1e6, 1)
+            rec["cs"] = round(total("system_usec") / 1e6, 1)
+            if any("memory_peak" in g for g in groups):
+                rec["mp"] = total("memory_peak")
+            for key, short in (("oom", "oo"), ("oom_kill", "ok"), ("rbytes", "rb"), ("wbytes", "wb")):
+                if any(key in g for g in groups):
+                    rec[short] = total(key)
+            pressure = {r[0]: [round(total(f"{r}_some") / 1e6, 1), round(total(f"{r}_full") / 1e6, 1)]
+                        for r in ("cpu", "memory", "io") if any(f"{r}_some" in g for g in groups)}
+            if pressure:
+                rec["ps"] = pressure
+        elif "cpu" in tel:
+            rec["src"] = "tree"
+        if (cpu := tel.get("cpu")) is not None and run > 0:
+            rec["ca"] = round(cpu / run, 2)
+            if "cu" not in rec:
+                rec["cu"] = round(cpu, 1)
+        if tel.get("peak"):
+            rec["cp"] = round(tel["peak"], 2)
+        if gpu := tel.get("gpu"):
+            rec.update(gu=round(gpu[1] / gpu[0], 1), gx=gpu[2], gm=gpu[3])
+        return rec
+
+    def _sample_telemetry(self, mono: float, every: dict[str, float]) -> None:
+        """Cgroup counters of each lease's job (found in its process tree),
+        its CPU total and its peak cores over PEAK_WINDOW windows; tree CPU
+        seconds (every) where no cgroup is known. Called outside the lock
+        except for the final update."""
+        with self.lock:
+            leases = [(x["id"], x["pid"], bool(x.get("run_unit"))) for x in self.state["leases"]
+                      if x["pid"] > 0 and "missing_since" not in x]
+        found = {}
+        for lease_id, pid, managed in leases:
+            if mono - self._tel_found_at.get(lease_id, -math.inf) >= TRACK_INTERVAL:
+                found[lease_id] = self.lease_cgroups(pid, managed)
+        stats = {}
+        for lease_id, _, _ in leases:
+            for group in self._tel_groups.get(lease_id, set()) | found.get(lease_id, set()):
+                stats[(lease_id, group)] = self.cgroup_stats(group)
+        with self.lock:
+            live = {x["id"] for x in self.state["leases"]}
+            for lease_id, _, _ in leases:
+                if lease_id not in live:
+                    continue
+                if lease_id in found:
+                    self._tel_found_at[lease_id] = mono
+                    self._tel_groups.setdefault(lease_id, set()).update(found[lease_id])
+                tel = self._tel.setdefault(lease_id, {"groups": {}, "peak": 0.0})
+                for group in self._tel_groups.get(lease_id, ()):
+                    if stats.get((lease_id, group)) is not None:
+                        tel["groups"][group] = stats[(lease_id, group)]  # a gone group keeps its last
+                if tel["groups"]:
+                    cpu = sum(g.get("usage_usec", 0) for g in tel["groups"].values()) / 1e6
+                elif lease_id in every:
+                    cpu = every[lease_id] - tel.setdefault("cpu0", every[lease_id])
+                else:
+                    continue
+                tel["cpu"] = cpu
+                start = tel.get("window")
+                if start is None or cpu < start[1]:
+                    tel["window"] = (mono, cpu)
+                elif mono - start[0] >= PEAK_WINDOW:
+                    tel["peak"] = max(tel["peak"], (cpu - start[1]) / (mono - start[0]))
+                    tel["window"] = (mono, cpu)
+
+    def _sample_gpu(self, mono: float) -> None:
+        """GPU utilization and memory, every GPU_SAMPLE, while a lease holds
+        the gpu lock: [samples, utilization sum, peak utilization, peak memory]."""
+        if mono - self._gpu_at < GPU_SAMPLE:
+            return
+        with self.lock:
+            holders = [x["id"] for x in self.state["leases"] if "gpu" in x.get("locks", ())]
+        if not holders:
+            return
+        self._gpu_at = mono
+        sample = self.gpu_stats()
+        if sample is None:
+            return
+        with self.lock:
+            for lease_id in holders:
+                tel = self._tel.setdefault(lease_id, {"groups": {}, "peak": 0.0})
+                n, total, top, mem = tel.get("gpu", [0, 0.0, 0.0, 0])
+                tel["gpu"] = [n + 1, total + sample[0], max(top, sample[0]), max(mem, sample[1])]
 
     def _peaks(self, lease_id: str) -> dict:
         """A lease's measured peaks so far, for its 'ended' event (sampled
@@ -1325,6 +1783,41 @@ class Coordinator:
         """Full size for a CPU lease; observed use for IO (zero before sampling)."""
         return self._measured_cores.get(lease.get("id"), 0.0) if lease.get("io") else lease["cores"]
 
+    def _learned_cores(self, x: dict) -> float | None:
+        """The label's learned CPU claim (see LEARNED_CPU), or None when it
+        has too few measured runs or the lease must count at its size."""
+        if (not self.learned_cpu or x.get("io") or x.get("reserve") or x.get("exclusive")
+                or x.get("exclusive_locks") or x.get("headroom") or not x.get("label")):
+            return None
+        self._runs(x.get("agent"), x["label"])  # loads the history once
+        samples = self._cores_samples.get((x.get("agent"), x["label"]), [])
+        if len(samples) < CPU_LEARN_RUNS:
+            samples = self._cores_samples.get((None, x["label"]), [])
+        if len(samples) < CPU_LEARN_RUNS:
+            return None
+        p90 = sorted(samples)[math.ceil(0.9 * len(samples)) - 1]
+        return max(CPU_LEARN_FLOOR, p90 * (1 + CPU_LEARN_MARGIN))
+
+    def _cpu_need(self, lease: dict) -> float:
+        """Cores a lease is admitted and warmed up at: its claim, or its
+        label's learned claim when that is smaller."""
+        claim = self._cpu_claim(lease)
+        learned = self._learned_cores(lease)
+        return claim if learned is None else min(claim, learned)
+
+    def _cpu_limit(self, req: dict) -> float:
+        """Cores req may be admitted within: the machine's, or
+        CPU_OVERCOMMIT times them while host CPU pressure is low and no
+        running lease or req needs its cores guaranteed."""
+        cores = self.capacity()[0]
+        if (self.cpu_overcommit <= 1 or self.cpu_psi is None or self.cpu_psi > CPU_PSI_LIMIT
+                or any(req.get(k) for k in ("exclusive", "exclusive_locks", "headroom", "reserve"))):
+            return cores
+        if any(not x.get("io") and (x.get("exclusive_locks") or x.get("headroom") or x.get("exclusive"))
+               for x in self.state["leases"]):
+            return cores
+        return cores * self.cpu_overcommit
+
     def _mem_claim(self, lease: dict) -> int:
         if lease.get("io") and "granted" in lease:
             return max(lease["mem"], self._footprint(lease["pid"]))
@@ -1414,7 +1907,7 @@ class Coordinator:
 
     def _reserved_cpu(self, leases: list[dict]) -> float:
         warming = {x["id"] for x in self._warming()}
-        return sum(x["cores"] for x in leases
+        return sum(self._cpu_need(x) if x["id"] in warming else x["cores"] for x in leases
                    if not x.get("io") and (x["id"] in warming or x.get("exclusive_locks")
                                            or x.get("reserve")))
 
@@ -1456,6 +1949,7 @@ class Coordinator:
         comes off as well, up to each exclusive-lock lease's unmeasured
         size. An idle one therefore keeps its full size reserved."""
         once = self._counted_once() - (released or set())
+        warming = self._warming_once() - (released or set())
         covered = self._covered()
         net = self.busy
         attributed, slack, open_once = 0.0, 0.0, []
@@ -1467,6 +1961,11 @@ class Coordinator:
             if x.get("io"):
                 continue
             used = min(own or 0.0, x["cores"])
+            if x["id"] in warming:
+                # Counted at its claim in _reserved_cpu: only its own use
+                # (up to the claim) comes off, never outside load.
+                net -= min(own or 0.0, self._cpu_need(x))
+                continue
             if x["id"] in once:
                 net -= used
                 open_once.append(x["cores"] - used)
@@ -1476,6 +1975,18 @@ class Coordinator:
             outside = self.busy - sum(g["cores"] for g in self._vms()) - attributed
             net -= min(sum(open_once), max(0.0, outside - slack))
         return max(0.0, net)
+
+    def _warming_once(self) -> set[str]:
+        """Warming CPU leases whose own measured use comes out of the busy
+        figure (WARMUP_ONCE), since they count at their claim meanwhile."""
+        if not self.warmup_once:
+            return set()
+        once = self._counted_once()
+        return {x["id"] for x in self._warming() if not x.get("io") and x["id"] not in once}
+
+    def _out_of_busy(self) -> set[str]:
+        """Leases counted in _reserved_cpu whose own use _net_busy takes out."""
+        return self._counted_once() | self._warming_once()
 
     def _warming(self) -> list[dict]:
         """Leases started in the last WARMUP seconds: not yet at full speed,
@@ -1624,7 +2135,7 @@ class Coordinator:
         # IO leases (downloads, uploads, disk streams) don't wait for free
         # cores: they barely use CPU, and their measured use still counts
         # against everyone else (and the io_hint check still catches misuse).
-        if not req.get("io") and used_cores + req_cores > cores:
+        if not req.get("io") and used_cores + self._cpu_need(req) > self._cpu_limit(req):
             return "cores", f"{max(cores - used_cores, 0):.1f} of {cores:g} cores free"
         # Memory: by reservation (every lease at its size, as always), or by
         # measured use (see _mem_room) when that does not fit.
@@ -1704,6 +2215,7 @@ class Coordinator:
             if why:
                 kind, reason = why
                 if head.get("reason_kind") != kind:
+                    self._note_kind(head, kind)
                     head["reason"] = reason
                     head["reason_kind"] = kind
                     self._log("waiting", head, kind=kind, reason=reason,
@@ -1741,8 +2253,36 @@ class Coordinator:
             changed = True
         return changed
 
+    @staticmethod
+    def _wait_kind(kind: str) -> str:
+        """A stable category for a wait: the head's kind, or why a later
+        request is held back (backfill rules, ship priority, the line)."""
+        if kind.startswith("backfill held"):
+            return "priority" if "(ship priority)" in kind else "backfill"
+        return "line" if kind.startswith("backfill") else kind
+
+    def _note_kind(self, req: dict, kind: str, now: float | None = None) -> None:
+        """Account the time since req's last reason change to that reason."""
+        now = time.time() if now is None else now
+        req["wait_kinds"] = self._wait_kinds(req, now)
+        req["wait_kind_at"] = [self._wait_kind(kind), now] if kind else None
+
+    def _wait_kinds(self, req: dict, now: float) -> dict[str, float]:
+        """Seconds req has waited per reason so far (time before its first
+        reason counts as "line")."""
+        kinds = dict(req.get("wait_kinds") or {})
+        current = req.get("wait_kind_at")
+        if current is None and not kinds:
+            current = ["line", req.get("asked", now)]
+        if current:
+            kinds[current[0]] = kinds.get(current[0], 0.0) + max(0.0, now - current[1])
+        return {k: v for k, v in kinds.items() if v >= 0.05}
+
     def _grant(self, req: dict) -> None:
         req["granted"] = time.time()
+        self._note_kind(req, "", req["granted"])
+        if req.get("private_tmp") and (path := private_tmp(req["id"], self.tmp_root)):
+            req["tmp"] = str(path)
         if not req.get("backfill_reason", "").startswith("backfilled:"):
             req.pop("backfill_reason", None)
             req.pop("backfill_head", None)
@@ -1769,7 +2309,7 @@ class Coordinator:
         freed_cores = sum(self._cpu_claim(x) for x in ending)
         freed_mem = sum(self._mem_claim(x) for x in ending)
         need_cores = self._cpu_claim(req) + self._cpu_claim(head)
-        if used_cores - freed_cores + need_cores > cores:
+        if used_cores - freed_cores + self._cpu_need(req) + self._cpu_need(head) > cores:
             return False
         need = req["mem"] + head["mem"]
         reserved = used_mem - freed_mem + need <= mem
@@ -1795,11 +2335,19 @@ class Coordinator:
                 peaks = self._peak_samples.setdefault(key, [])
                 peaks.append(entry["mem_peak"])
                 del peaks[:-MEM_HISTORY_KEEP]
+            if (type(entry.get("cores_peak")) in (int, float) and type(entry.get("cores")) in (int, float)
+                    and not entry.get("io") and not entry.get("exclusive")):
+                # A short run never reaches its smoothed peak: count it at its size.
+                sample = entry["cores_peak"] if run >= CPU_LEARN_MIN_RUN else entry["cores"]
+                cores = self._cores_samples.setdefault(key, [])
+                cores.append(min(float(sample), float(entry["cores"])))
+                del cores[:-CPU_LEARN_KEEP]
 
     def _runs(self, agent: str, label: str) -> list[float]:
         if self._samples is None:
             self._samples = {}
             self._peak_samples = {}
+            self._cores_samples = {}
             for entry in read_history(0, self.history_file):
                 self._remember(entry)
         return self._samples.get((agent, label)) or self._samples.get((None, label), [])
@@ -1846,7 +2394,7 @@ class Coordinator:
             return False
         io_used = sum(self._cpu_claim(x) for x in remaining if x.get("io"))
         outside = self._unleased() + sum(g["cores"] for g in self._vms())
-        once = self._counted_once()  # in _reserved_cpu, out of _net_busy
+        once = self._out_of_busy()  # in _reserved_cpu, out of _net_busy
         net = self._net_busy()
         if req is None:
             # Measured use finds the head's likely start, but subtracting a
@@ -1857,7 +2405,7 @@ class Coordinator:
                                      if x["id"] not in once),
                                  max(0, net - outside))
         used = max(outside + io_used, used) + self._reserved_cpu(remaining)
-        if used + self._cpu_claim(head) + (self._cpu_claim(req) if req else 0) > cores:
+        if used + self._cpu_need(head) + (self._cpu_need(req) if req else 0) > cores:
             return False
         headroom = max(x.get("headroom", 0) for x in jobs)
         if headroom and sum(self._cpu_claim(x) for x in jobs) + outside + headroom > cores:
@@ -1929,6 +2477,7 @@ class Coordinator:
                 reason = why[1] if why else req.get("backfill_reason", "backfill held: waiting in line")
                 kind = why[0] if why else reason
                 if req.get("reason_kind") != kind:
+                    self._note_kind(req, kind)
                     req["reason"] = reason
                     req["reason_kind"] = kind
                     self._log("waiting", req, kind=kind, reason=reason)
@@ -2207,6 +2756,10 @@ class Coordinator:
         trees = {pid: self.tree_pids(pid) for pid in pids} if len(pids) > 1 else {}
         memory = {pid: self._lease_memory(pid) for pid in pids}
         gpu = self.gpu_sample() if watch_gpu else None
+        self._finish_jobs()
+        if self.job_telemetry:
+            self._sample_telemetry(now, every)
+            self._sample_gpu(now)
         with self.lock:
             self._trees = {lease_id: trees[pid] for lease_id, pid in targets
                            if pid in trees and by_pid[pid] is not None}  # fmt: skip
@@ -2214,6 +2767,7 @@ class Coordinator:
             self._sample_peaks(time.time(), now, every, memory, trees)
             self.vms = sample["vms"]
             self.available = sample["available"]
+            self.cpu_psi = sample.get("cpu_psi")
             # Smoothed over ~10 s: a moment's burst shouldn't hold the line.
             self.busy += BUSY_SMOOTHING * (sample["busy"] - self.busy)
             changed = self._prune()
@@ -2285,6 +2839,10 @@ class Coordinator:
             lease["io"] = True
         if req.get("reserve"):
             lease["reserve"] = True
+        if req.get("repo"):
+            lease["repo"] = str(req["repo"])[:100]
+        if req.get("private_tmp") and not req.get("running"):
+            lease["private_tmp"] = True
         if req.get("priority") and not req.get("running"):
             lease["priority"] = str(req["priority"])
         if headroom:
@@ -2367,7 +2925,8 @@ class Coordinator:
     def _ticket(self, lease_id: str) -> dict:
         for x in self.state["leases"]:
             if x["id"] == lease_id:
-                return {"state": "granted", **({"restarting": True} if "missing_since" in x else {})}
+                return {"state": "granted", **({"restarting": True} if "missing_since" in x else {}),
+                        **({"tmp": x["tmp"]} if x.get("tmp") else {})}
         for position, x in enumerate(self.state["queue"]):
             if x["id"] == lease_id:
                 reason = self._blocked(x) or x.get("backfill_reason") or x.get("reason") or "waiting"
@@ -2427,7 +2986,7 @@ class Coordinator:
 
     def op_release(self, req: dict, _agent: str) -> dict:
         lease_id = str(req.get("id"))
-        extra = {k: req[k] for k in ("code", "why") if req.get(k) is not None}
+        extra = {k: req[k] for k in ("code", "why", "signal") if req.get(k) is not None}
         found = False
         for key in ("leases", "queue"):
             for x in [x for x in self.state[key] if x["id"] == lease_id]:
@@ -2449,7 +3008,8 @@ class Coordinator:
                  "exclusive": bool(req.get("exclusive")),
                  "locks": list(dict.fromkeys([*req.get("locks", []), *scoped])),
                  "exclusive_locks": scoped, "headroom": float(req.get("headroom") or 0),
-                 "disk": req.get("disk", {}), "expect": expect}  # fmt: skip
+                 "disk": req.get("disk", {}), "expect": expect,
+                 "agent": _agent, "label": str(req.get("label", ""))}  # fmt: skip
         if req.get("priority"):
             if req["priority"] not in PRIORITIES:
                 return {"error": f"unknown priority {req['priority']!r} (known: {', '.join(PRIORITIES)})"}
@@ -2608,6 +3168,7 @@ def serve(
     # smoothed CPU starts from a real reading rather than zero.
     first = coordinator.measure()
     coordinator.vms, coordinator.available = first["vms"], first["available"]
+    coordinator.cpu_psi = first.get("cpu_psi")
     coordinator.busy = first["busy"]
     with Server(address, Handler) as server:
         if WINDOWS:
@@ -2632,6 +3193,7 @@ def serve(
         try:
             server.serve_forever()
         finally:
+            coordinator._finish_jobs()  # noqa: SLF001 - records of leases that just ended
             if WINDOWS:
                 _remove_endpoint(socket_path)
                 _release_instance(instance)
@@ -2856,7 +3418,7 @@ def cmd_service(args: argparse.Namespace) -> int:
     return 0 if pid else 3
 
 
-def _wait_for(lease_id: str, reply: dict, max_wait: float | None) -> None:
+def _wait_for(lease_id: str, reply: dict, max_wait: float | None) -> dict:
     deadline = None if max_wait is None else time.monotonic() + max_wait
     said, said_at = None, 0.0
     while reply["state"] == "waiting":
@@ -2873,6 +3435,7 @@ def _wait_for(lease_id: str, reply: dict, max_wait: float | None) -> None:
         reply = call({"op": "poll", "id": lease_id}, retry=120)
     if reply["state"] != "granted":
         raise SystemExit(f"agent-coord: lease {lease_id} vanished")
+    return reply
 
 
 def mount_of(path: str) -> str:
@@ -3048,7 +3611,7 @@ def _lease_request(args: argparse.Namespace, pid: int) -> dict:
             "exclusive": args.exclusive, "locks": args.lock or [],
             "exclusive_locks": args.exclusive_lock or [], "headroom": args.headroom,
             "expect": args.expect, "disk": dict(args.disk or []), "reserve": args.reserve,
-            "priority": getattr(args, "priority", None)}  # fmt: skip
+            "priority": getattr(args, "priority", None), "repo": git_repo(os.getcwd())}  # fmt: skip
 
 
 def detached_run(args: argparse.Namespace, command: list[str]) -> int:
@@ -3056,7 +3619,7 @@ def detached_run(args: argparse.Namespace, command: list[str]) -> int:
     worker = [sys.executable, str(Path(__file__).resolve()), f"--as={args.agent}", "run",
               f"--label={args.label}", f"--cores={args.cores}", f"--mem={args.mem}",
               f"--headroom={args.headroom}", f"--managed-unit={unit}"]
-    for name in ("io", "exclusive", "allow_archive", "reserve"):
+    for name in ("io", "exclusive", "allow_archive", "reserve", "shared_tmp", "core_dumps"):
         if getattr(args, name):
             worker.append("--" + name.replace("_", "-"))
     for name in ("expect", "max_wait"):
@@ -3133,7 +3696,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     in_systemd = args.managed_unit and sys.platform.startswith("linux")
     if in_systemd and unit_pid(args.managed_unit) != pid:
         raise SystemExit("agent-coord: managed run must be the named systemd service's main process")
-    reply = call({**_lease_request(args, pid), "run_unit": args.managed_unit})
+    reply = call({**_lease_request(args, pid), "run_unit": args.managed_unit,
+                  "private_tmp": PRIVATE_TMP and not args.shared_tmp})
     lease_id = reply["id"]
     child = None
     end: dict = {}
@@ -3155,7 +3719,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), forward)
     try:
-        _wait_for(lease_id, reply, args.max_wait)
+        granted = _wait_for(lease_id, reply, args.max_wait)
         print(f"agent-coord: {lease_id} started ({args.cores:g} cores, "
               f"{human(args.mem)})", file=sys.stderr, flush=True)  # fmt: skip
         env = dict(os.environ, COMPUTE_LEASE_CORES=str(max(int(args.cores), 1)))
@@ -3163,6 +3727,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         # get killed at it: tell them the lease's memory (heap up to 60% of it).
         java = f"-XX:MaxRAM={args.mem} -XX:MaxRAMPercentage=60"
         env["JAVA_TOOL_OPTIONS"] = f"{env.get('JAVA_TOOL_OPTIONS', '')} {java}".strip()
+        # A private temp directory the service made at the grant and removes
+        # when the lease ends (a job killed at its memory cap never runs its
+        # own cleanup). Older services send none.
+        if (tmp := granted.get("tmp")) and _owned_dir(Path(tmp)):
+            env.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+        if not (args.core_dumps or CORE_DUMPS):
+            no_core_dumps()
         if in_systemd:
             child = subprocess.Popen(_low_priority(command), env=env)
         elif WINDOWS and args.managed_unit:
@@ -3175,6 +3746,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if code == -getattr(signal, "SIGKILL", 9):
             print(f"agent-coord: {lease_id} was killed; if it used more than "
                   f"--mem {human(args.mem)}, lease more", file=sys.stderr)  # fmt: skip
+        if code < 0:
+            end["signal"] = -code
         end["code"] = 128 - code if code < 0 else code
         return end["code"]
     except KeyboardInterrupt:
@@ -3186,6 +3759,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 call({"op": "release", "id": lease_id, **end}, retry=120)
             except SystemExit:
                 pass
+
+
+def no_core_dumps() -> None:
+    """Soft RLIMIT_CORE 0 for this process and the job it starts (inherited
+    through systemd-run --scope, nice and ionice): crashing workers, like
+    a warm worker aborting on exit, write no core files."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+    except (ImportError, OSError, ValueError):
+        pass
 
 
 def cmd_hold(args: argparse.Namespace) -> int:
@@ -3362,6 +3946,239 @@ def peaks(events: list[dict], prefix: str = "", last: int = 10) -> dict[str, dic
     return out
 
 
+def compact_jobs(directory: Path, current: str, keep: int | None = None) -> None:
+    """Gzip every month's jobs file but current's, and drop months older than
+    keep (JOBS_KEEP_MONTHS) before current."""
+    keep = JOBS_KEEP_MONTHS if keep is None else keep
+    year, month = (int(x) for x in current.split("-"))
+    first = year * 12 + month - 1 - (keep - 1)
+    cutoff = f"{first // 12:04d}-{first % 12 + 1:02d}"
+    for path in sorted(directory.glob("*.jsonl*")):
+        name = path.name.split(".", 1)[0]
+        if not re.fullmatch(r"\d{4}-\d{2}", name):
+            continue
+        if name < cutoff:
+            path.unlink(missing_ok=True)
+        elif path.suffix == ".jsonl" and name != current:
+            target = path.with_name(path.name + ".gz")
+            partial = target.with_name(target.name + ".tmp")
+            with path.open("rb") as src, gzip.open(partial, "wb", compresslevel=9) as dst:
+                shutil.copyfileobj(src, dst)
+            if target.exists():  # a month that had both: keep both parts
+                with gzip.open(target, "rb") as old, gzip.open(partial, "ab", compresslevel=9) as dst:
+                    shutil.copyfileobj(old, dst)
+            partial.replace(target)
+            path.unlink()
+
+
+def read_jobs(since: float, directory: Path | None = None) -> list[dict]:
+    """Job records that ended at or after since, oldest file first."""
+    directory = directory or STATE_FILE.with_name("jobs")
+    month = time.strftime("%Y-%m", time.gmtime(max(since, 0)))
+    records = []
+    for path in sorted(directory.glob("*.jsonl*")):
+        name = path.name.split(".", 1)[0]
+        if not re.fullmatch(r"\d{4}-\d{2}", name) or name < month:
+            continue
+        try:
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", errors="replace") as f:
+                for line in f:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if record.get("t", 0) >= since:
+                        records.append(record)
+        except (OSError, EOFError):
+            continue
+    return records
+
+
+def jobs_from_history(events: list[dict]) -> list[dict]:
+    """Job records rebuilt from history events (leases that ended before
+    job telemetry, or with it off): no cgroup counters, but wait reasons,
+    requested sizes, exit codes and the sampled peaks."""
+    kinds: dict[str, list[tuple[float, str]]] = {}
+    for e in events:
+        if e.get("event") == "waiting" and e.get("id"):
+            kinds.setdefault(e["id"], []).append((e.get("time", 0), Coordinator._wait_kind(str(e.get("kind", "")))))
+    records = []
+    for e in events:
+        if e.get("event") != "ended" or "id" not in e:
+            continue
+        rec = {"v": 0, "id": e["id"], "t": e.get("time", 0), "as": e.get("agent", ""),
+               "lb": e.get("label", ""), "c": e.get("cores", 0), "m": e.get("mem", 0),
+               "w": e.get("wait", 0), "r": e.get("run", 0)}  # fmt: skip
+        for key, short in (("io", "io"), ("reserve", "rs"), ("held", "hold")):
+            if e.get(key):
+                rec[short] = 1
+        if e.get("exclusive"):
+            rec["ex"] = e["exclusive"]
+        if e.get("locks"):
+            rec["lk"] = e["locks"]
+        if "code" in e:
+            rec["x"] = e["code"]
+            if e.get("signal"):
+                rec["sg"] = e["signal"]
+            elif type(e["code"]) is int and e["code"] - 128 in CRASH_SIGNALS:
+                rec["sg"] = e["code"] - 128
+        for key, short in (("mem_peak", "mu"), ("mem_peak_scope", "mp"), ("cores_peak", "cps")):
+            if key in e:
+                rec[short] = e[key]
+        start = rec["t"] - rec["r"] - rec["w"]
+        spans = [(t, k) for t, k in kinds.get(e["id"], []) if start - 1 <= t <= rec["t"] - rec["r"] + 1]
+        if spans and rec["w"] > 0:
+            granted = rec["t"] - rec["r"]
+            total: dict[str, float] = {}
+            marks = [(start, "line"), *spans, (granted, "")]
+            for (t0, k), (t1, _) in zip(marks, marks[1:]):
+                total[k] = total.get(k, 0.0) + max(0.0, t1 - t0)
+            total = {k: v for k, v in total.items() if v >= 0.05}
+            if total:
+                rec["wk"] = max(total, key=total.get)
+        elif rec["w"] >= 1:
+            rec["wk"] = "line"
+        records.append(rec)
+    return records
+
+
+def _quantile(values: list[float], q: float) -> float:
+    values = sorted(values)
+    return values[max(0, math.ceil(q * len(values)) - 1)] if values else 0.0
+
+
+def _round_up(value: float, step: float) -> float:
+    return math.ceil(value / step - 1e-9) * step
+
+
+def summarize_jobs(records: list[dict], by: str = "label") -> list[dict]:
+    """Per group (label, as or repo): counts, waits, run times, reserved vs
+    used cores and memory, OOM kills and crash signals, CPU efficiency and
+    a suggested --cores/--mem. Sorted by total queue wait."""
+    key = {"label": "lb", "as": "as", "repo": "repo"}[by]
+    groups: dict[str, list[dict]] = {}
+    for r in records:
+        groups.setdefault(str(r.get(key) or "?"), []).append(r)
+    rows = []
+    for name, rs in groups.items():
+        n = len(rs)
+        # Reserved leases hold capacity for others: their use says nothing.
+        measured = [r for r in rs if ("cp" in r or "cps" in r) and not r.get("rs")]
+        peak_cores = [r.get("cp", r.get("cps", 0.0)) for r in measured]
+        avg_cores = [r["ca"] for r in rs if "ca" in r]
+        mem_peaks = [r["mu"] for r in rs if "mu" in r and not r.get("rs")]
+        req_cores = [r.get("c", 0) for r in rs]
+        req_mem = [r.get("m", 0) for r in rs]
+        runs = [r.get("r", 0) for r in rs]
+        waits = [r.get("w", 0) for r in rs]
+        kinds: dict[str, float] = {}
+        for r in rs:
+            if r.get("wq"):
+                for k, v in r["wq"].items():
+                    kinds[k] = kinds.get(k, 0.0) + v
+            elif r.get("wk"):
+                kinds[r["wk"]] = kinds.get(r["wk"], 0.0) + r.get("w", 0)
+        oom = sum(r.get("ok", 0) for r in rs)
+        killed = sum(1 for r in rs if r.get("ok") or (r.get("x") == 137 and "ok" not in r))
+        signals: dict[str, int] = {}
+        for r in rs:
+            if sg := r.get("sg"):
+                label = CRASH_SIGNALS.get(sg, str(sg))
+                signals[label] = signals.get(label, 0) + 1
+        reserved_core_seconds = sum(r.get("c", 0) * r.get("r", 0) for r in rs if "ca" in r)
+        used_core_seconds = sum(r["ca"] * r.get("r", 0) for r in rs if "ca" in r)
+        if reserved_core_seconds > 0:
+            efficiency = used_core_seconds / reserved_core_seconds
+        elif measured:
+            efficiency = sum(peak_cores) / max(sum(r.get("c", 0) for r in measured), 1e-9)
+        else:
+            efficiency = None
+        row = {
+            "group": name, "jobs": n, "wait_total_s": round(sum(waits), 1),
+            "wait_avg_s": round(sum(waits) / n, 1), "wait_p90_s": round(_quantile(waits, 0.9), 1),
+            "wait_by_reason_s": {k: round(v, 1) for k, v in sorted(kinds.items(), key=lambda kv: -kv[1])},
+            "run_avg_s": round(sum(runs) / n, 1), "run_total_s": round(sum(runs), 1),
+            "cores_req_avg": round(sum(req_cores) / n, 2),
+            "cores_used_avg": round(sum(avg_cores) / len(avg_cores), 2) if avg_cores else None,
+            "cores_peak_avg": round(sum(peak_cores) / len(peak_cores), 2) if peak_cores else None,
+            "cores_peak_p90": round(_quantile(peak_cores, 0.9), 2) if peak_cores else None,
+            "mem_req_avg": int(sum(req_mem) / n),
+            "mem_peak_p95": _quantile(mem_peaks, 0.95) if mem_peaks else None,
+            "mem_peak_max": max(mem_peaks) if mem_peaks else None,
+            "oom_kills": oom, "killed": killed, "signals": signals,
+            "failed": sum(1 for r in rs if r.get("x") not in (None, 0)),
+            "efficiency": round(efficiency, 2) if efficiency is not None else None,
+            "measured_runs": len(measured),
+        }
+        ok = [r for r in measured if r.get("x") == 0]
+        if len(ok) >= 3:
+            cores = max(CPU_LEARN_FLOOR, _round_up(_quantile([r.get("cp", r.get("cps", 0.0)) for r in ok], 0.9)
+                                                 * (1 + CPU_LEARN_MARGIN), 0.5))
+            # A job at its cap may want more, but its runs cannot show it.
+            row["suggest_cores"] = min(cores, max(r.get("c", 0) for r in ok))
+        ok_mem = [r["mu"] for r in rs if "mu" in r and r.get("x") == 0 and not r.get("rs")]
+        if len(ok_mem) >= 3:
+            mem = max(_quantile(ok_mem, 0.95) * 1.25, max(ok_mem) * (1 + PEAK_SIZING_MARGIN))
+            if killed:
+                # Something was killed at its cap: never suggest less than the
+                # largest request plus a quarter.
+                mem = max(mem, max(req_mem) * 1.25)
+            row["suggest_mem"] = int(_round_up(mem, 512 * 1024**2))
+        rows.append(row)
+    rows.sort(key=lambda row: (-row["wait_total_s"], -row["run_total_s"]))
+    return rows
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    since = time.time() - args.days * 86400
+    records = read_jobs(since)
+    seen = {r["id"] for r in records}
+    # Leases that ended before job telemetry: rebuilt from the history.
+    records += [r for r in jobs_from_history(read_history(since)) if r["id"] not in seen]
+    rows = summarize_jobs(records, args.by)
+    if args.top:
+        rows = rows[: args.top]
+    if args.json:
+        print(json.dumps({"days": args.days, "by": args.by, "jobs": len(records), "groups": rows}, indent=2))
+        return 0
+    if not rows:
+        print("no ended leases in that time")
+        return 0
+
+    def num(value, fmt="{:.1f}"):
+        return "-" if value is None else fmt.format(value)
+
+    def gib(value):
+        return "-" if value is None else f"{value / 1024**3:.1f}"
+
+    total_wait = sum(r.get("w", 0) for r in records) / 3600
+    total_run = sum(r.get("r", 0) for r in records) / 3600
+    print(f"{len(records)} jobs in {args.days:g} days: {total_wait:.1f} h queued, {total_run:.1f} h running")
+    header = (f"{args.by.upper():<28} {'JOBS':>5} {'WAIT_H':>7} {'AVG_W':>6} {'AVG_RUN':>7}  "
+              f"{'CORES req/avg/p90pk':>20}  {'MEM_G req/p95/max':>18} {'OOM':>4} {'SIG':>9} {'EFF':>4}  SUGGEST")
+    print(header)
+    for row in rows:
+        cores = (f"{row['cores_req_avg']:.1f}/{num(row['cores_used_avg'])}/"
+                 f"{num(row['cores_peak_p90'])}")
+        mem = f"{gib(row['mem_req_avg'])}/{gib(row['mem_peak_p95'])}/{gib(row['mem_peak_max'])}"
+        signals = ",".join(f"{k}{v}" for k, v in sorted(row["signals"].items())) or "-"
+        suggest = []
+        if "suggest_cores" in row:
+            suggest.append(f"--cores {row['suggest_cores']:g}")
+        if "suggest_mem" in row:
+            suggest.append(f"--mem {_round_up(row['suggest_mem'] / 1024**3, 0.5):g}G")
+        print(f"{row['group'][:28]:<28} {row['jobs']:>5} {row['wait_total_s'] / 3600:>7.1f} "
+              f"{row['wait_avg_s'] / 60:>5.1f}m {row['run_avg_s'] / 60:>6.1f}m  {cores:>20}  {mem:>18} "
+              f"{row['oom_kills'] or row['killed']:>4} {signals[:9]:>9} {num(row['efficiency'], '{:.2f}'):>4}  "
+              + " ".join(suggest))
+    print("AVG_W/AVG_RUN per job; cores: requested / average used (cgroup CPU time over run time) / 90th "
+          "percentile of peak; memory: requested / 95th percentile / largest measured peak (GiB); "
+          "EFF: CPU time used over cores reserved x run time (peak over request without cgroup data); "
+          "SUGGEST: p90 peak cores + 15%, p95 memory peak x 1.25 (at least largest + 15%).")
+    return 0
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     if args.peaks is not None:
         since = args.since if args.since is not None else 30 * 24 * 3600.0
@@ -3510,6 +4327,9 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--detach", action="store_true")
             sub.add_argument("--unit", type=unit_name)
             sub.add_argument("--managed-unit", help=argparse.SUPPRESS)
+            sub.add_argument("--shared-tmp", action="store_true",
+                             help="keep the usual temp directory instead of a private one removed at the end")
+            sub.add_argument("--core-dumps", action="store_true", help="allow the job to write core dumps")
             sub.add_argument("command", nargs=argparse.REMAINDER)
     subs.add_parser("status").add_argument("--json", action="store_true")
     poll = subs.add_parser("poll")
@@ -3525,6 +4345,11 @@ def main(argv: list[str] | None = None) -> int:
     history.add_argument("--json", action="store_true")
     history.add_argument("--peaks", nargs="?", const="", metavar="LABEL-PREFIX")
     history.add_argument("--last", type=int, default=10)
+    report = subs.add_parser("report")
+    report.add_argument("--days", type=float, default=30.0)
+    report.add_argument("--by", choices=("label", "as", "repo"), default="label")
+    report.add_argument("--top", type=int, default=30, help="groups shown (0: all)")
+    report.add_argument("--json", action="store_true")
     send = subs.add_parser("send")
     send.add_argument("--to", required=True)
     send.add_argument("text", nargs="+")
@@ -3575,7 +4400,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     return {
         "run": cmd_run, "hold": cmd_hold, "check": cmd_check, "status": cmd_status,
-        "history": cmd_history,
+        "history": cmd_history, "report": cmd_report,
         "poll": cmd_poll, "phase": cmd_phase,
         "send": cmd_send, "inbox": cmd_inbox, "agents": cmd_agents,
         "release": cmd_release, "lock": cmd_lock, "unlock": cmd_unlock,
