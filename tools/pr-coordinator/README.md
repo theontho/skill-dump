@@ -295,7 +295,8 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   gate as a one-shot command; a legacy `--wait` flag is ignored for admission.
   If `drafts.ready_workflow` is set, admissions also wait for the previous
   ready run with `drafts.ready_run_suffix` (default `/ ready`). Drafted,
-  closed, merged, or changed-head PRs no longer hold that slot.
+  closed, merged, changed-head, or conflicting PRs no longer hold that slot
+  (GitHub starts no `pull_request` run for a PR without a merge ref).
   If interrupted after readiness, rerun `finish-draft PR` to recover train
   registration, or use `handoff PR` for an already-ready PR. After fixing the
   cause of a blocked entry, rerun any of those commands or use `train add PR`
