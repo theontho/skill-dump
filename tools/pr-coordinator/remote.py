@@ -791,11 +791,20 @@ def admit_cert_host(
             busy_hosts = list(initial_busy)
             first = False
         else:
-            if not first:
+            retrying = not first
+            if retrying:
+                if time.monotonic() >= deadline:
+                    return None
                 check_cert_plan(pr, sha, base, force)
+                if (stop_event and stop_event.is_set()) or time.monotonic() >= deadline:
+                    return None
             first = False
             busy_hosts = []
             for target, hosts in targets:
+                if (stop_event and stop_event.is_set()) or (
+                    retrying and time.monotonic() >= deadline
+                ):
+                    return None
                 host, busy = _try_admit_cert_host(pr, target, sha, base, hosts, stack)
                 if host is not None:
                     return target, host
@@ -807,6 +816,8 @@ def admit_cert_host(
         now = time.monotonic()
         remaining = deadline - now
         if remaining <= 0:
+            return None
+        if stop_event and stop_event.is_set():
             return None
         if last_log is None or now - last_log >= log_interval:
             print(
@@ -953,6 +964,7 @@ def certify_route(pr, row, requested, slots, force, _stack=None):
                         wt = prepare(pr, row, "cert")
                 except BlockingIOError:
                     wt_blocked = True
+                    stop_event.set()
                 return wt
 
         def run_layer(layer, target, host, layer_stack):

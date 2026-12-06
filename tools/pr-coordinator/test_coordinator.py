@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -2071,6 +2072,142 @@ slots = 1
         self.assertEqual(ran.read_text().splitlines(), ["generic", "linux-x64"])
         plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
         self.assertEqual(plan, {"outcome": "complete", "hosted": []})
+
+    def test_admit_cert_host_does_not_retry_after_deadline_expires(self):
+        import remote
+
+        # Case 1: sleeping the remaining wait budget reaches the deadline;
+        # neither check_cert_plan nor _try_admit_cert_host is called after expiry.
+        now = 100.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(remote, "check_cert_plan") as check_plan,
+            mock.patch.object(
+                remote, "_try_admit_cert_host", return_value=("local", [])
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=30,
+                initial_busy=["local"],
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(10.0)
+        check_plan.assert_not_called()
+        try_admit.assert_not_called()
+
+        # Case 2: first probe is busy when initial_busy is None, then sleeping
+        # the remaining budget expires the deadline before any retry.
+        now = 200.0
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(remote, "check_cert_plan") as check_plan,
+            mock.patch.object(
+                remote,
+                "_try_admit_cert_host",
+                side_effect=[(None, ["local"]), ("local", [])],
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=30,
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(10.0)
+        check_plan.assert_not_called()
+        self.assertEqual(try_admit.call_count, 1)
+
+        # Case 3: deadline is not expired before check_cert_plan, but expires
+        # during check_cert_plan; admission is not retried afterward.
+        now = 300.0
+
+        def slow_check(*_args):
+            nonlocal now
+            now += 6.0
+
+        with (
+            mock.patch.object(remote.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(remote.time, "sleep", side_effect=advance) as sleep,
+            mock.patch.object(
+                remote, "check_cert_plan", side_effect=slow_check
+            ) as check_plan,
+            mock.patch.object(
+                remote, "_try_admit_cert_host", return_value=("local", [])
+            ) as try_admit,
+            ExitStack() as stack,
+        ):
+            admitted = remote.admit_cert_host(
+                7,
+                "generic",
+                [("generic", ["local"])],
+                "a" * 40,
+                "b" * 40,
+                False,
+                stack,
+                wait_seconds=10,
+                poll_seconds=4,
+                initial_busy=["local"],
+            )
+        self.assertIsNone(admitted)
+        sleep.assert_called_once_with(4.0)
+        self.assertEqual(check_plan.call_count, 1)
+        try_admit.assert_not_called()
+
+    def test_routed_cert_cancels_busy_host_waiters_when_worktree_lock_is_blocked(self):
+        head, base, ran = self.setup_routed_cert(
+            layers=("generic", "linux-x64"),
+            extra_cert=(
+                "cert_host_wait = 600\n"
+                "cert_host_poll = 30\n"
+                "[certification.layers]\n"
+                'linux = "platform"\n'
+            ),
+            slots_block='generic = ["local"]\nlinux = ["busy-linux"]\n',
+            extra_hosts=(
+                "[hosts.busy-linux]\n"
+                'platform = "linux-x64"\n'
+                "slots = 1\n"
+            ),
+        )
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (
+            (locks / "cert-host-busy-linux-0.lock").open("a") as host_lock,
+            (locks / "worktree-pr-7.lock").open("a") as wt_lock,
+        ):
+            fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(wt_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            result = self.command("cert-pr", "7", "--head", head, timeout=10)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("hosted fallback for generic, linux-x64", result.stdout)
+        self.assertFalse(ran.exists())
+        self.assertFalse((self.root / "wt-cert7").exists())
+        plan = json.loads((self.data / "cert-plans" / f"7-{head}-{base}.json").read_text())
+        self.assertEqual(plan, {"outcome": "complete", "hosted": ["generic", "linux-x64"]})
 
     def install_flaky_fetch_git(self, fail_count):
         real_git = shutil.which("git")
