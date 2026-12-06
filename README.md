@@ -32,6 +32,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 | `cli-launchers` | Shared mise launchers for agent CLIs and development tools | mise |
 | `hf-op` | Hugging Face token routing through op-session or an existing hf login | bash |
 | [`agent-usage`](tools/agent-usage/README.md) | Counts-only daily agent tokens, API-rate estimates and weekly tokens per merged PR | Python 3.11+, gh for PR counts |
+| [`host-telemetry`](tools/host-telemetry/README.md) | Per-second CPU/memory/PSI/disk/net/temperature/GPU/power samples that survive hard resets, in bounded compressed tiers with summaries and energy cost | Linux or macOS, Python 3.11+; opt-in service |
 
 ### Windows
 
