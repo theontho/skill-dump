@@ -11,6 +11,8 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 
 - links each tool in `tools/` into `~/.local/bin` and installs its systemd user units;
 - links every skill in `skills/` into `~/.agents/skills` and `~/.claude/skills`;
+- links each Pi extension in `pi-extensions/` into `~/.pi/agent/extensions` when Pi is installed
+  (`compact-tool-output.ts`: compact tool rows; Ctrl+O expands them);
 - writes a managed block of usage notes for the installed tools into the agents' global instruction files
   (`~/.copilot/copilot-instructions.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, ... for agents that are present),
   plus `agents/hosts/<hostname>.md` when one exists for that computer;

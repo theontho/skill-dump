@@ -49,7 +49,7 @@ class InstallTests(unittest.TestCase):
             temporary = Path(directory)
             source = temporary / "source"
             source.mkdir()
-            for name in ("bin", "githooks", "tools", "skills", "agents"):
+            for name in ("bin", "githooks", "tools", "skills", "agents", "pi-extensions"):
                 shutil.copytree(ROOT / name, source / name, ignore=shutil.ignore_patterns(
                     "__pycache__", "*.pyc",
                 ))
@@ -126,6 +126,8 @@ class InstallTests(unittest.TestCase):
                     self.assertEqual((root / marker.parent.name).resolve(),
                                      installed / marker.parent.relative_to(source))
             self.assertIn("up to date", run(str(command), "update"))
+            extension = home / ".pi/agent/extensions/compact-tool-output.ts"
+            self.assertEqual(extension.resolve(), installed / "pi-extensions/compact-tool-output.ts")
             for file in (home / ".copilot/copilot-instructions.md", home / ".claude/CLAUDE.md",
                          home / ".codex/AGENTS.md", home / ".gemini/GEMINI.md",
                          home / ".config/opencode/AGENTS.md", home / ".pi/agent/AGENTS.md"):
