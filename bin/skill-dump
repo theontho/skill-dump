@@ -37,6 +37,7 @@ Install sets this checkout's git hooks (core.hooksPath=githooks), so every
 Install options are saved in $CONFIG and reused by those reinstalls.
 Use "--skip ''" or "--only ''" to clear a saved choice. --force replaces
 unmanaged files that are in the way (they are kept as NAME.skill-dump-bak.TIME).
+--no-skills also skips linking pi-extensions/ into Pi.
 
 Installed from: $SD_HOME
 EOF
@@ -482,6 +483,18 @@ install_skills() {
   done
 }
 
+# --- pi extensions ---------------------------------------------------------
+
+install_pi_extensions() { # links pi-extensions/*.ts into Pi's global extensions dir
+  [[ $SKILLS == yes ]] || return 0
+  local pi_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent} file
+  [[ -d $pi_dir ]] || return 0
+  for file in "$SD_HOME"/pi-extensions/*.ts; do
+    [[ -f $file ]] || continue
+    ensure_link "$file" "$pi_dir/extensions/$(basename "$file")"
+  done
+}
+
 # --- agent instructions ----------------------------------------------------
 
 instruction_targets() {
@@ -586,6 +599,7 @@ cmd_install() {
     ensure_link "$SD_HOME/bin/skill-dump" "$BIN_DIR/skill-dump"
   fi
   install_skills
+  install_pi_extensions
   install_git_hooks
   apply_windows_services
   remove_stale
