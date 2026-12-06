@@ -21,18 +21,6 @@
       }
     },
     {
-      "id": "ghostty-theme-tools",
-      "name": "ghostty-theme-tools",
-      "description": "Transform Ghostty theme colors, apply Ghostty/cmux/Terminal.app light/dark themes, and convert Ghostty themes into VS Code/Cursor/VSCodium color customizations. WHEN: Ghostty theme, VS Code theme from Ghostty, terminal theme, cmux theme, Apple Classic Black, red night tint, color palette transform.",
-      "license": "MIT",
-      "path": "skills/ghostty-theme-tools/SKILL.md",
-      "sha256": "dfee965451d3d083b3ce6a798e0366a90f8df66a91b856e37ed069024fbd4286",
-      "metadata": {
-        "author": "theontho",
-        "version": "1.0.0"
-      }
-    },
-    {
       "id": "pr-babysitter",
       "name": "pr-babysitter",
       "description": "Use when asked to babysit, shepherd, or watch a pull request until it merges: monitor CI and review comments on a schedule, fix failures, stack fixes for blockers from main, resolve threads, keep it rebased, and land via auto-merge only when everything is clean.",
@@ -55,25 +43,6 @@
         "author": "theontho",
         "version": "1.0.0"
       }
-    },
-    {
-      "id": "transcript-summarize",
-      "name": "transcript-summarize",
-      "description": "Downloads video transcripts via subtitles using yt-dlp, deduplicates and cleans them into plain-text files, then produces an AI summary of each video. WHEN: \"summarize video\", \"video summary\", \"transcript summary\", \"summarize YouTube\", \"get transcript\", \"video transcript\", \"watch summary\".",
-      "license": "MIT",
-      "path": "skills/transcript-summarize/SKILL.md",
-      "sha256": "af750b2477e7db3914ccb89e1a026b188a8adbb93afd40c585db0cf4a16c73c3",
-      "metadata": {
-        "author": "theontho",
-        "version": "1.0.0"
-      }
-    },
-    {
-      "id": "web-to-markdown",
-      "name": "web-to-markdown",
-      "description": "High-quality conversion of web pages or mirrored HTML sites to clean Markdown. Use when the user wants to preserve document structure like blockquotes and relative links while stripping boilerplate (nav, scripts, styles).",
-      "path": "skills/web-to-markdown/SKILL.md",
-      "sha256": "bc14c22f2054d07124b8525a6fff10a7f314a8eb91ad112fd62204e0f4760b11"
     }
   ]
 }
