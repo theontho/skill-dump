@@ -1,5 +1,0 @@
-transcripts/
-.venv/
-__pycache__/
-*.pyc
-uv.lock
