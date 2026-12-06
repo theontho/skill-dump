@@ -254,8 +254,15 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   review, including for explicit targets; a manual `--force` warns and only
   overrides that review gate. Configure `certification.ready_router` to return
   pinned base/head and eligible layers from the project's ready router.
-  Routed certification uses immediately available native slots. After admission,
-  optional `local_checkout_prepare` and `remote_checkout_prepare` hooks set up
+  Routed certification waits up to `certification.cert_host_wait` seconds
+  (default `2700`, polling every `certification.cert_host_poll` seconds,
+  default `30`) for busy mapped hosts before falling back to hosted CI; layers
+  with no mapped local host (or only offline/reserved hosts) fall back
+  immediately, and head/base changes stop the wait. If the ready router is
+  unavailable after retrying transient git ref-lock fetch failures, `cert-pr`
+  exits non-zero without saving a complete plan so a later run can certify
+  locally. After admission, optional `local_checkout_prepare` and
+  `remote_checkout_prepare` hooks set up
   the exact head, install the locked `{envs}` selected by
   `certification.environments`, and link existing inputs without downloading
   missing test inputs. The selector runs in the controller worktree before its
