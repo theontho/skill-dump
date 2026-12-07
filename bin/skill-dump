@@ -30,6 +30,8 @@ USAGE
   skill-dump update [--no-pull]   Pull the latest commits (fast-forward only), then install.
   skill-dump status               Show the install, its tools and the update schedule.
   skill-dump list                 List the tools in this repository.
+  skill-dump source-hash TOOL     Hash of TOOL's Go build inputs (release binaries).
+  skill-dump release-tag TOOL     Release tag of TOOL's binaries for this checkout.
   skill-dump uninstall            Remove everything skill-dump installed (keeps this checkout).
 
 Install sets this checkout's git hooks (core.hooksPath=githooks), so every
@@ -243,6 +245,7 @@ render() { # render FILE -> stdout with {{PLACEHOLDERS}} filled in
   text=${text//'{{HOME}}'/$HOME}
   text=${text//'{{USER}}'/$(id -un)}
   text=${text//'{{HOST}}'/$(short_host)}
+  text=${text//'{{BIN_DIR}}'/$BIN_DIR}
   printf '%s\n' "$text"
 }
 
@@ -284,7 +287,7 @@ remove_stale() {
       case $path in
         "$UNIT_DIR"/*.slice) ;; # Stopping a slice would kill the sessions in it.
         "$UNIT_DIR"/*) have_systemd_user && systemctl --user disable --now "$(basename "$path")" >/dev/null 2>&1 || true ;;
-        "$LAUNCH_DIR"/*) launchctl bootout "gui/$(id -u)/$(basename "$path" .plist)" >/dev/null 2>&1 || true ;;
+        "$LAUNCH_DIR"/*) "$LAUNCHCTL" bootout "gui/$(id -u)/$(basename "$path" .plist)" >/dev/null 2>&1 || true ;;
       esac
       rm -f "$path"
       log "removed $path"
@@ -302,7 +305,7 @@ tool_dirs() {
 }
 
 load_tool() { # sets tool.conf fields (schedules may be installed without activation)
-  DESCRIPTION="" BINS="" UNITS="" PLISTS="" INSTALL_ONLY=no RESTART_ON_CHANGE="" REQUIRES="" OS="" WINDOWS_SERVICE=""
+  DESCRIPTION="" BINS="" RELEASE_BINS="" UNITS="" PLISTS="" INSTALL_ONLY=no RESTART_ON_CHANGE="" REQUIRES="" OS="" WINDOWS_SERVICE=""
   # shellcheck source=/dev/null
   . "$SD_HOME/tools/$1/tool.conf"
 }
@@ -332,9 +335,188 @@ missing_requirement() { # prints the first unmet requirement of the loaded tool
   done
 }
 
-tool_hash() {
-  (cd "$SD_HOME/tools/$1" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | LC_ALL=C sort |
+tool_hash() { # tool_hash TOOL [--no-go] (--no-go: leave out Go sources and tests)
+  (cd "$SD_HOME/tools/$1" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' |
+    if [[ ${2-} == --no-go ]]; then grep -Ev '\.go$|/go\.(mod|sum)$'; else cat; fi | LC_ALL=C sort |
     while IFS= read -r f; do printf '%s ' "$f"; sha <"$f"; done) | sha
+}
+
+# --- release binaries ------------------------------------------------------
+# A tool's RELEASE_BINS ("NAME=PACKAGE_DIR ...") are Go programs. CI
+# (.github/workflows/release-tools.yml) cross-compiles them into a GitHub
+# release tagged TOOL-<source hash>; install downloads the binary for this
+# platform, checks it against the release's SHA256SUMS and links it. Without
+# a release it builds with a local Go toolchain, else keeps the binary it
+# installed last time.
+
+source_hash() { # source_hash TOOL -> sha256 of its Go build inputs (no tests)
+  [[ -d $SD_HOME/tools/$1 ]] || die "no tool $1"
+  # Carriage returns are dropped so a CRLF checkout (Git for Windows) hashes the same.
+  (cd "$SD_HOME/tools/$1" && find . -type f \( \( -name '*.go' ! -name '*_test.go' \) -o -name go.mod -o -name go.sum \) \
+    ! -path './testdata/*' ! -path '*/testdata/*' | LC_ALL=C sort |
+    while IFS= read -r f; do printf '%s ' "$f"; tr -d '\r' <"$f" | sha; done) | sha
+}
+
+release_tag() { local hash; hash=$(source_hash "$1"); echo "$1-${hash:0:16}"; }
+
+go_platform() { # sets GOOS_NAME and GOARCH_NAME for this computer
+  case $OS_NAME in
+    Darwin) GOOS_NAME=darwin ;;
+    Linux) GOOS_NAME=linux ;;
+    Windows) GOOS_NAME=windows ;;
+    *) return 1 ;;
+  esac
+  case $(uname -m) in
+    x86_64 | amd64) GOARCH_NAME=amd64 ;;
+    arm64 | aarch64) GOARCH_NAME=arm64 ;;
+    *) return 1 ;;
+  esac
+}
+
+release_base() { # URL that release tags are under
+  if [[ -n ${SKILL_DUMP_RELEASE_BASE-} ]]; then
+    echo "${SKILL_DUMP_RELEASE_BASE%/}"
+    return
+  fi
+  local url slug=theontho/skill-dump found
+  url=$(git -C "$SD_HOME" remote get-url origin 2>/dev/null || true)
+  case $url in
+    https://github.com/* | git@github.com:* | ssh://git@github.com/*)
+      found=${url#*github.com[:/]}
+      found=${found%/}
+      found=${found%.git}
+      [[ $found =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && slug=$found ;;
+  esac
+  echo "https://github.com/$slug/releases/download"
+}
+
+fetch() { # fetch URL FILE
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 -o "$2" "$1" 2>/dev/null
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=3 --timeout=30 -O "$2" "$1"
+  else
+    return 1
+  fi
+}
+
+download_release_bin() { # download_release_bin TAG NAME DEST -> exit 0 if DEST is a verified binary
+  local tag=$1 name=$2 dest=$3 asset base tmp want got
+  go_platform || return 1
+  asset=$name-$GOOS_NAME-$GOARCH_NAME
+  [[ $GOOS_NAME != windows ]] || asset+=.exe
+  base=$(release_base)/$tag
+  tmp=$(mktemp -d)
+  if ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || ! fetch "$base/$asset" "$tmp/$asset"; then
+    rm -rf "${tmp:?}"
+    return 1
+  fi
+  want=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1; exit }' "$tmp/SHA256SUMS" | tr 'A-F' 'a-f')
+  got=$(sha <"$tmp/$asset")
+  if [[ -z $want || $want != "$got" ]]; then
+    warn "$asset in release $tag does not match its SHA256SUMS; not installing it"
+    rm -rf "${tmp:?}"
+    return 1
+  fi
+  mkdir -p "$(dirname "$dest")"
+  chmod 755 "$tmp/$asset"
+  mv "$tmp/$asset" "$dest"
+  rm -rf "${tmp:?}"
+  log "downloaded $name from release $tag"
+}
+
+build_release_bin() { # build_release_bin TOOL PACKAGE DEST -> exit 0 if built
+  local dir=$SD_HOME/tools/$1/$2 dest=$3
+  command -v go >/dev/null 2>&1 || return 1
+  mkdir -p "$(dirname "$dest")"
+  if (cd "$dir" && CGO_ENABLED=0 go build -trimpath -o "$dest.tmp" .); then
+    mv "$dest.tmp" "$dest"
+    log "built $(basename "$dest") with $(go version | awk '{ print $3 }') (no release for this source yet)"
+    return 0
+  fi
+  rm -f "$dest.tmp"
+  warn "go build of $1 failed"
+  return 1
+}
+
+link_release_bin() { # link_release_bin BINARY NAME
+  local src=$1 name=$2 dest
+  if [[ $OS_NAME != Windows ]]; then
+    ensure_link "$src" "$BIN_DIR/$name"
+    return
+  fi
+  # A symlinked .exe may not start: copy it (a running copy is renamed aside).
+  dest=$BIN_DIR/$name.exe
+  mkdir -p "$BIN_DIR"
+  if [[ -f $dest ]] && cmp -s "$src" "$dest"; then
+    NEW_MANIFEST+=("$dest")
+    return 0
+  fi
+  make_room "$dest" || return 0
+  [[ ! -e $dest ]] || mv -f "$dest" "$dest.old" 2>/dev/null || rm -f "$dest"
+  rm -f "$dest.old" 2>/dev/null || true
+  cp "$src" "$dest"
+  chmod 755 "$dest"
+  NEW_MANIFEST+=("$dest")
+  log "installed $dest"
+}
+
+prune_release_cache() { # prune_release_cache TOOL KEEP_TAG...
+  local tool=$1 dir
+  shift
+  for dir in "$STATE_DIR/bin/$tool"/*/; do
+    [[ -d $dir ]] || continue
+    in_list "$(basename "$dir")" "$*" && continue
+    rm -rf "${dir:?}"
+  done
+}
+
+keep_previous_install() { # keep_previous_install TOOL: leave its commands, units and hash as they are
+  local tool=$1 pair path
+  INSTALLED_TOOLS+=("$tool")
+  echo "$tool $(stored "$STATE_DIR/hashes" "$tool")" >>"$STATE_DIR/hashes.new"
+  [[ ! -f $STATE_DIR/release-bins ]] || grep "^$tool/" "$STATE_DIR/release-bins" >>"$STATE_DIR/release-bins.new" || true
+  for pair in $RELEASE_BINS $BINS; do
+    for path in "$BIN_DIR/${pair%%=*}" "$BIN_DIR/${pair%%=*}.exe" "$BIN_DIR/${pair%%=*}.cmd"; do
+      if [[ -e $path || -L $path ]] && was_managed "$path"; then NEW_MANIFEST+=("$path"); fi
+    done
+  done
+  for path in $UNITS; do [[ ! -e $UNIT_DIR/$path ]] || NEW_MANIFEST+=("$UNIT_DIR/$path"); done
+  for path in $PLISTS; do [[ ! -e $LAUNCH_DIR/$path ]] || NEW_MANIFEST+=("$LAUNCH_DIR/$path"); done
+  if [[ $OS_NAME == Windows && -n $WINDOWS_SERVICE && $INSTALL_ONLY != yes ]]; then
+    WIN_SERVICES+=("$WINDOWS_SERVICE")
+  fi
+}
+
+RELEASE_TAGS="" RELEASE_REASON="" # set by install_release_bins
+install_release_bins() { # install_release_bins TOOL -> exit 1, RELEASE_REASON set, if one is missing
+  local tool=$1 pair name pkg tag old exe binary
+  RELEASE_TAGS="" RELEASE_REASON=""
+  tag=$(release_tag "$tool")
+  for pair in $RELEASE_BINS; do
+    name=${pair%%=*} pkg=${pair#*=}
+    [[ $pair == *=* ]] || pkg=.
+    exe=$name
+    [[ $OS_NAME != Windows ]] || exe+=.exe
+    binary=$STATE_DIR/bin/$tool/$tag/$exe
+    old=$(stored "$STATE_DIR/release-bins" "$tool/$name")
+    if [[ ! -x $binary ]] && ! download_release_bin "$tag" "$name" "$binary" &&
+      ! build_release_bin "$tool" "$pkg" "$binary"; then
+      if [[ -n $old && -x $STATE_DIR/bin/$tool/$old/$exe ]]; then
+        warn "$name release $tag not published yet; keeping $old"
+        binary=$STATE_DIR/bin/$tool/$old/$exe
+      else
+        RELEASE_REASON="no release binary for $tag and no Go toolchain"
+        return 1
+      fi
+    fi
+    tag=$(basename "$(dirname "$binary")")
+    RELEASE_TAGS+="$name=$tag "
+    echo "$tool/$name $tag" >>"$STATE_DIR/release-bins.new"
+    link_release_bin "$binary" "$name"
+    prune_release_cache "$tool" "$tag" "$old"
+    tag=$(release_tag "$tool")
+  done
 }
 
 stored() { # stored FILE KEY -> value
@@ -351,6 +533,7 @@ WIN_RESTART=()
 install_tools() {
   local tool reason pair name file unit old_hash new_hash
   : >"$STATE_DIR/hashes.new"
+  : >"$STATE_DIR/release-bins.new"
   for tool in $(tool_dirs); do
     load_tool "$tool"
     if [[ -n $ONLY ]] && ! in_list "$tool" "$ONLY"; then
@@ -372,6 +555,15 @@ install_tools() {
         continue
       fi
     fi
+    if [[ -n $RELEASE_BINS ]] && ! install_release_bins "$tool"; then
+      if [[ -n $(stored "$STATE_DIR/hashes" "$tool") ]]; then
+        warn "$tool: $RELEASE_REASON; keeping the existing install"
+        keep_previous_install "$tool"
+      else
+        log "skipping $tool ($RELEASE_REASON)"
+      fi
+      continue
+    fi
     INSTALLED_TOOLS+=("$tool")
     for pair in $BINS; do
       name=${pair%%=*} file=${pair#*=}
@@ -383,7 +575,13 @@ install_tools() {
       fi
     done
     old_hash=$(stored "$STATE_DIR/hashes" "$tool")
-    new_hash=$(tool_hash "$tool")
+    if [[ -n $RELEASE_BINS ]]; then
+      # The binaries actually linked, so a later install that gets a newer
+      # one restarts the service; Go sources and tests alone change nothing.
+      new_hash=$(printf '%s\n' "$(tool_hash "$tool" --no-go)" "$RELEASE_TAGS" | sha)
+    else
+      new_hash=$(tool_hash "$tool")
+    fi
     echo "$tool $new_hash" >>"$STATE_DIR/hashes.new"
     if [[ $OS_NAME == Windows ]]; then # no systemd or launchd units here
       if [[ -n $WINDOWS_SERVICE && $INSTALL_ONLY != yes ]]; then
@@ -403,7 +601,32 @@ install_tools() {
     done
     for file in $PLISTS; do
       write_rendered "$SD_HOME/tools/$tool/$file" "$LAUNCH_DIR/$file" || continue
+      [[ $INSTALL_ONLY != yes ]] || continue
+      if [[ -n $RESTART_ON_CHANGE ]] &&
+        { [[ -n $old_hash && $old_hash != "$new_hash" ]] || in_list "$file" "${CHANGED_UNITS[*]+"${CHANGED_UNITS[*]}"}"; }; then
+        RELOAD_PLISTS+=("$file")
+      fi
     done
+  done
+}
+
+# launchd agents of changed tools: reload them so a new program or plist
+# takes effect (clients retry while the service restarts).
+# SKILL_DUMP_LAUNCHCTL replaces launchctl (tests).
+LAUNCHCTL=${SKILL_DUMP_LAUNCHCTL:-launchctl}
+RELOAD_PLISTS=()
+apply_launchd() {
+  [[ $OS_NAME == Darwin ]] || return 0
+  command -v "$LAUNCHCTL" >/dev/null 2>&1 || return 0
+  local file domain
+  domain=gui/$(id -u)
+  for file in "${RELOAD_PLISTS[@]+"${RELOAD_PLISTS[@]}"}"; do
+    "$LAUNCHCTL" bootout "$domain/${file%.plist}" >/dev/null 2>&1 || true
+    if "$LAUNCHCTL" bootstrap "$domain" "$LAUNCH_DIR/$file" >/dev/null 2>&1; then
+      log "reloaded ${file%.plist}"
+    else
+      warn "could not load $LAUNCH_DIR/$file"
+    fi
   done
 }
 
@@ -417,7 +640,7 @@ apply_windows_services() {
     while IFS= read -r svc; do
       [[ -n $svc ]] || continue
       in_list "$svc" "${WIN_SERVICES[*]-}" && continue
-      if [[ -f $BIN_DIR/$svc ]]; then
+      if [[ -f $BIN_DIR/$svc || -f $BIN_DIR/$svc.exe ]]; then
         "$BIN_DIR/$svc" service uninstall || warn "could not uninstall the $svc service"
       fi
     done <"$list"
@@ -606,10 +829,12 @@ cmd_install() {
   apply_windows_services
   remove_stale
   apply_units
+  apply_launchd
   install_agent_instructions
 
   printf '%s\n' "${NEW_MANIFEST[@]}" | LC_ALL=C sort -u >"$MANIFEST"
   mv "$STATE_DIR/hashes.new" "$STATE_DIR/hashes"
+  mv "$STATE_DIR/release-bins.new" "$STATE_DIR/release-bins"
   { echo "home $SD_HOME"; echo "commit $(git -C "$SD_HOME" rev-parse --short HEAD 2>/dev/null || echo unknown)"; echo "time $(date '+%Y-%m-%dT%H:%M:%S%z')"; } >"$STATE_DIR/installed"
 
   case ":$PATH:" in
@@ -694,7 +919,8 @@ cmd_uninstall() {
   GIT_HOOKS=no
   install_git_hooks
   have_systemd_user && systemctl --user daemon-reload
-  rm -f "$MANIFEST" "$STATE_DIR/windows-services" "$STATE_DIR/hashes" "$STATE_DIR/installed" "$STATE_DIR/last-update"
+  rm -rf "${STATE_DIR:?}/bin"
+  rm -f "$MANIFEST" "$STATE_DIR/release-bins" "$STATE_DIR/windows-services" "$STATE_DIR/hashes" "$STATE_DIR/installed" "$STATE_DIR/last-update"
   log "uninstalled; this checkout ($SD_HOME) and $CONFIG were kept"
 }
 
@@ -703,6 +929,8 @@ case ${1-} in
   update) shift; cmd_update "$@" ;;
   status) cmd_status ;;
   list) cmd_list ;;
+  source-hash) source_hash "${2:?usage: skill-dump source-hash TOOL}" ;;
+  release-tag) release_tag "${2:?usage: skill-dump release-tag TOOL}" ;;
   uninstall) cmd_uninstall ;;
   -h | --help | help | "") usage ;;
   *) usage >&2; exit 2 ;;

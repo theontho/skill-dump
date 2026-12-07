@@ -70,6 +70,9 @@ Work in the dev checkout:
 - New tools: create `tools/<name>/` with the program, `README.md`, `tool.conf` and, if agents should know about
   it, `agents.md`. Services restart on change only if they are listed in `RESTART_ON_CHANGE`. Never restart anything
   whose restart kills user sessions.
+- Go tools (`RELEASE_BINS` in `tool.conf`) need no Go on the computer: install downloads the binary CI
+  published for that exact source (see README "Adding a tool"). When porting a change into one, a host without a
+  release or a Go toolchain keeps its previous binary until CI publishes the new one.
 - Update `README.md` (tool table and requirements) and `AGENTS.md` when behavior or layout changes.
 - Validate:
   - `npm run tools:test`, `npm run tools:lint` and `npm run skills:check` (run `npm run skills:sync` after skill
