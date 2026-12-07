@@ -36,7 +36,10 @@ auth_op() {
     logger=$!
     op "$@" || rc=$?
   } 2> >(tee -a "$STATE_DIR/auth.log" >&2)
-  wait "$logger"
+  # macOS /bin/bash 3.2 cannot wait for a process substitution: poll it instead.
+  if ! wait "$logger" 2>/dev/null; then
+    while kill -0 "$logger" 2>/dev/null; do sleep 0.05; done
+  fi
   return "$rc"
 }
 auth_error() {

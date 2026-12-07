@@ -13,10 +13,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-if not sys.platform.startswith("linux"):
-    raise unittest.SkipTest("the agent-coord service in this checkout requires Linux")
-
 import agent_coord as ac
+
+
+def setUpModule():
+    # In setUpModule, not at import: unittest reports an import-time SkipTest
+    # as an error when the module is named on the command line.
+    if not sys.platform.startswith("linux"):
+        raise unittest.SkipTest("the agent-coord service in this checkout requires Linux")
 
 GIB = 1024**3
 
