@@ -103,14 +103,6 @@ func assertAlmost(t *testing.T, got, want float64, places int) {
 	}
 }
 
-func assertContains(t *testing.T, s any, sub string) {
-	t.Helper()
-	str, _ := s.(string)
-	if !strings.Contains(str, sub) {
-		t.Fatalf("%q does not contain %q", s, sub)
-	}
-}
-
 func state(r reply) string { s, _ := r["state"].(string); return s }
 
 // setConst sets a package variable for the test, restoring it afterwards.

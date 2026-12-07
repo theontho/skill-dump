@@ -34,17 +34,6 @@ func (f *fixture) sampleIO(usage map[int]float64) {
 	f.c.Tick()
 }
 
-// stuckHead is a head that has waited, short of actually available memory.
-func (f *fixture) stuckHead(available int64, mem float64, locks []any, waited float64) reply {
-	f.t.Helper()
-	f.available = available
-	f.c.Tick()
-	head := f.ask(4, m("mem", mem, "agent", "big", "locks", locks))
-	assertEq(f.t, head["state"], any("waiting"))
-	f.c.State.Queue[0].Asked -= waited
-	return head
-}
-
 // sleeper starts a process that sleeps until killed.
 func sleeper(t *testing.T) *exec.Cmd {
 	t.Helper()
