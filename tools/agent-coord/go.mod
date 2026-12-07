@@ -1,8 +1,8 @@
 module github.com/theontho/skill-dump/tools/agent-coord
 
-go 1.27.3
+go 1.26.0
 
 require (
-	github.com/ebitengine/purego v0.11.3 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	github.com/ebitengine/purego v0.11.3
+	golang.org/x/sys v0.50.0
 )
