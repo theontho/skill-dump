@@ -6,10 +6,22 @@ checked out elsewhere, the certification worktree shares that branch (the
 project's certifier requires the branch to be checked out) but never moves it.
 """
 
+import re
 import subprocess
 from pathlib import Path
 
 from runtime import P, load, save
+
+
+def is_cert_tree(path):
+    """True when path matches the configured certification worktree pattern."""
+    try:
+        rel = Path(path).resolve().relative_to(P.worktrees.resolve()).as_posix()
+    except ValueError:
+        return False
+    pattern = Path(P.get("paths", "cert_pattern", "wt-cert{pr}")).as_posix()
+    regex = re.escape(pattern).replace(re.escape("{pr}"), r"\d+")
+    return re.fullmatch(regex, rel) is not None
 
 
 def git(wt, *args):
@@ -91,9 +103,8 @@ def prepare(pr, info, kind):
     if git(P.checkout, "rev-parse", remote_ref) != sha:
         raise ValueError("published head changed while fetching; retry")
     trees = worktree_branches()
-    cert_tree = P.worktree(pr, "cert").resolve()
     if kind == "cert":
-        wt = cert_tree
+        wt = P.worktree(pr, "cert").resolve()
         others = [t for t, ref in trees.items() if ref == branch_ref and t != wt]
         if others and git(P.checkout, "rev-parse", branch_ref) != sha:
             raise ValueError(
@@ -108,16 +119,23 @@ def prepare(pr, info, kind):
         else:
             restore_moved_branch(pr, wt, sha)
     else:
-        # Never train in the certification worktree: a fast-forward in the
-        # implementer's or a training checkout keeps its files in step, and the
+        # Never train in a certification worktree: a fast-forward in the
+        # implementer's or a training checkout keeps its files in step, and a
         # certification worktree catches up when its shared branch moves.
-        holders = [t for t, ref in trees.items() if ref == branch_ref and t != cert_tree]
+        holders = [
+            t for t, ref in trees.items() if ref == branch_ref and not is_cert_tree(t)
+        ]
         if holders:
             wt = holders[0]
         else:
             wt = P.worktree(pr, kind)
             add_worktree(
-                wt, branch, remote_ref, shared=trees.get(cert_tree) == branch_ref
+                wt,
+                branch,
+                remote_ref,
+                shared=any(
+                    is_cert_tree(t) and ref == branch_ref for t, ref in trees.items()
+                ),
             )
             print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
     if wt == P.checkout or git(wt, "status", "--porcelain"):

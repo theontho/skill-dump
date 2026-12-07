@@ -1706,7 +1706,7 @@ generic = ["local"]
         cert = json.loads((self.data / "state.json").read_text())["certs"][0]
         self.assertEqual(cert["status"], "pass")
 
-    def prepare_worktree(self, head, kind="cert"):
+    def prepare_worktree(self, head, kind="cert", pr=7):
         import worktrees
 
         project = Project("gadgets", config_file=self.config, data_dir=self.data)
@@ -1715,7 +1715,7 @@ generic = ["local"]
             mock.patch.object(worktrees, "P", project),
             mock.patch.dict(os.environ, self.env),
         ):
-            return worktrees.prepare(7, info, kind)
+            return worktrees.prepare(pr, info, kind)
 
     def implementer_checkout(self):
         _, head = self.create_git("feature.txt")
@@ -1811,6 +1811,39 @@ generic = ["local"]
         # Certification then catches up with the branch it shares with training.
         self.assertEqual(self.prepare_worktree(pushed), cert)
         self.assertEqual((cert / "feature.txt").read_text(), "second change")
+
+    def test_training_never_uses_another_prs_certification_worktree(self):
+        import worktrees
+
+        implementer, head = self.implementer_checkout()
+        cert = self.prepare_worktree(head, pr=7)
+        self.assertEqual(cert, (self.root / "wt-cert7").resolve())
+        (implementer / "feature.txt").write_text("second change")
+        self.git("commit", "-qam", "pushed", cwd=implementer)
+        self.git("push", "-q", "origin", "feature", cwd=implementer)
+        pushed = self.git("rev-parse", "HEAD", cwd=implementer)
+        self.git("worktree", "remove", str(implementer))
+
+        # PR 8 reuses the same branch while wt-cert7 is its only checkout.
+        train = self.prepare_worktree(pushed, "train", pr=8)
+        self.assertEqual(train, self.root / "wt-pr8")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=train), pushed)
+        self.assertEqual(self.git("status", "--porcelain", cwd=train), "")
+        self.assertEqual((cert / "feature.txt").read_text(), "changed on branch")
+
+        # is_cert_tree respects configured cert_pattern and worktree_root.
+        custom = self.root / "custom.toml"
+        custom.write_text(
+            self.config.read_text().replace(
+                "[paths]\n", '[paths]\ncert_pattern = "cert.pr-{pr}"\n', 1
+            )
+        )
+        project = Project("gadgets", config_file=custom, data_dir=self.data)
+        with mock.patch.object(worktrees, "P", project):
+            self.assertTrue(worktrees.is_cert_tree(self.root / "cert.pr-7"))
+            self.assertFalse(worktrees.is_cert_tree(self.root / "certXpr-7"))
+            self.assertFalse(worktrees.is_cert_tree(self.root / "wt-cert7"))
+            self.assertFalse(worktrees.is_cert_tree(self.root.parent / "cert.pr-7"))
 
     def test_cert_pr_waits_for_an_older_run_to_release_the_cert_worktree(self):
         _, head = self.create_git("feature.txt")
