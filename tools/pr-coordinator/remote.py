@@ -641,6 +641,20 @@ def cert_pr_main():
         except BlockingIOError:
             print(f"PR #{args.pr} head {sha[:9]}: certification already running")
             return 0
+        # Per PR: the certification worktree serves one head at a time, from
+        # preparation through certification and cleanup, so a newer head waits
+        # until an older run (stopped at its next head check) releases it.
+        try:
+            stack.enter_context(
+                locked(f"cert-worktree-pr-{args.pr}.lock", wait=False)
+            )
+        except BlockingIOError:
+            print(
+                f"PR #{args.pr} head {sha[:9]}: waiting for an older certification "
+                "to release the certification worktree",
+                flush=True,
+            )
+            stack.enter_context(locked(f"cert-worktree-pr-{args.pr}.lock"))
         if routed():
             return certify_route(args.pr, pr, args.targets, slots, args.force)
         runnable = []

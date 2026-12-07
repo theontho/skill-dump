@@ -1327,7 +1327,8 @@ else:
         train = self.data / "train.json"
         [waiting] = json.loads(train.read_text())
         self.assertEqual((waiting["stage"], waiting["head"]), ("waiting-capacity", head))
-        self.assertEqual(waiting["worktree"], str(cert))
+        # Training never uses the certification worktree, even as the sole holder.
+        self.assertEqual(waiting["worktree"], str(self.root / "wt-pr7"))
 
         import dashboard
 
@@ -1781,6 +1782,64 @@ generic = ["local"]
         with self.assertRaisesRegex(ValueError, "dirty worktree"):
             self.prepare_worktree(head)
         self.assertEqual((cert / "feature.txt").read_text(), "hand edit")
+
+    def test_cert_worktree_keeps_a_staged_revert_when_the_branch_has_not_moved(self):
+        _, head = self.create_git("feature.txt")
+        self.git("switch", "trunk")
+        cert = self.prepare_worktree(head)
+        # The branch reflog holds the base tree, but the branch never moved.
+        self.git("checkout", "HEAD~1", "--", "feature.txt", cwd=cert)
+        staged = self.git("diff", "--cached", "--name-only", cwd=cert)
+        with self.assertRaisesRegex(ValueError, "dirty worktree"):
+            self.prepare_worktree(head)
+        self.assertEqual(self.git("diff", "--cached", "--name-only", cwd=cert), staged)
+        self.assertEqual((cert / "feature.txt").read_text(), "initial")
+
+    def test_training_never_uses_the_certification_worktree(self):
+        implementer, head = self.implementer_checkout()
+        cert = self.prepare_worktree(head)
+        (implementer / "feature.txt").write_text("second change")
+        self.git("commit", "-qam", "pushed", cwd=implementer)
+        self.git("push", "-q", "origin", "feature", cwd=implementer)
+        pushed = self.git("rev-parse", "HEAD", cwd=implementer)
+        self.git("worktree", "remove", str(implementer))
+        train = self.prepare_worktree(pushed, "train")
+        self.assertEqual(train, self.root / "wt-pr7")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=train), pushed)
+        self.assertEqual(self.git("status", "--porcelain", cwd=train), "")
+        self.assertEqual((cert / "feature.txt").read_text(), "changed on branch")
+        # Certification then catches up with the branch it shares with training.
+        self.assertEqual(self.prepare_worktree(pushed), cert)
+        self.assertEqual((cert / "feature.txt").read_text(), "second change")
+
+    def test_cert_pr_waits_for_an_older_run_to_release_the_cert_worktree(self):
+        _, head = self.create_git("feature.txt")
+        self.git("switch", "trunk")
+        self.fake_draft(head, statuses=[])
+        coord = self.root / "agent-coord"
+        coord.write_text("#!/bin/sh\nprintf '{}\\n'\n")
+        coord.chmod(0o700)
+        with self.config.open("a") as config:
+            config.write(f"""
+[certification]
+default_targets = ["generic"]
+local_command = [{json.dumps(sys.executable)}, "-c", "pass"]
+[certification.slots]
+generic = ["local"]
+[hosts.local]
+""")
+        locks = self.data / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (locks / "cert-worktree-pr-7.lock").open("a") as older_run:
+            fcntl.flock(older_run, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            newer = self.background("cert-pr", "7", "--head", head)
+            time.sleep(1.5)
+            self.assertIsNone(newer.poll())
+            self.assertFalse((self.root / "wt-cert7").exists())
+        stdout, stderr = newer.communicate(timeout=15)
+        self.assertEqual(newer.returncode, 0, stderr)
+        self.assertIn("waiting for an older certification", stdout)
+        self.assertIn("prepared cert worktree", stdout)
 
     def test_1632_pending_or_actionable_review_blocks_certification_until_forced(self):
         _, head = self.create_git("feature.txt")

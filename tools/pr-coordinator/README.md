@@ -252,8 +252,11 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   implementer's checkout. If another worktree has the PR branch checked out,
   the certification worktree shares that branch at the published head but never
   moves it; it declines when that branch is not at the published head, and
-  catches up when the branch moves to a newly published head. It then waits for
-  the configured targets;
+  catches up only when its files still hold the head it last prepared and the
+  branch has moved to a newly published head. One run at a time uses the
+  certification worktree, from preparation through cleanup; a newer head waits
+  for the older run. Training never uses the certification worktree. It then
+  waits for the configured targets;
   run it in a managed background shell if needed. `cert-pr PR --head SHA`
   declines if the published head has changed. `cert-pr` requires a settled
   review, including for explicit targets; a manual `--force` warns and only

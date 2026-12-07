@@ -9,7 +9,7 @@ project's certifier requires the branch to be checked out) but never moves it.
 import subprocess
 from pathlib import Path
 
-from runtime import P
+from runtime import P, load, save
 
 
 def git(wt, *args):
@@ -54,20 +54,32 @@ def add_worktree(wt, branch, remote_ref, *, shared=False):
         )
 
 
-def restore_moved_branch(wt, branch_ref):
-    """Update wt's files when another worktree moved their shared branch.
+def prepared_tip_path(pr):
+    return P.data / "cert-worktrees" / f"{int(pr)}.json"
 
-    Only an unmodified checkout of an earlier branch tip is updated; the branch
-    ref itself is never moved.
+
+def record_prepared_tip(pr, wt, sha):
+    path = prepared_tip_path(pr)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    save(path, {"worktree": str(wt), "tip": sha})
+
+
+def restore_moved_branch(pr, wt, sha):
+    """Update wt's files when another worktree moved their shared branch to sha.
+
+    Only a checkout whose index and files still hold the tip pr-coord last
+    prepared there is updated, and only once the shared branch reached a newly
+    published head; the branch ref itself is never moved.
     """
-    if not git(wt, "status", "--porcelain") or git(
-        wt, "ls-files", "--others", "--exclude-standard"
-    ):
+    prepared = load(prepared_tip_path(pr), {})
+    tip = prepared.get("tip") if prepared.get("worktree") == str(wt) else None
+    if not tip or tip == sha or git(wt, "rev-parse", "HEAD") != sha:
+        return
+    if git(wt, "ls-files", "--others", "--exclude-standard"):
         return
     if subprocess.run(["git", "-C", str(wt), "diff", "--quiet"]).returncode:
         return
-    earlier = git(P.checkout, "log", "-g", "-n", "50", "--format=%T", branch_ref)
-    if git(wt, "write-tree") in earlier.split():
+    if git(wt, "write-tree") == git(wt, "rev-parse", f"{tip}^{{tree}}"):
         git(wt, "reset", "-q", "--hard")
 
 
@@ -83,28 +95,30 @@ def prepare(pr, info, kind):
     if kind == "cert":
         wt = cert_tree
         others = [t for t, ref in trees.items() if ref == branch_ref and t != wt]
+        if others and git(P.checkout, "rev-parse", branch_ref) != sha:
+            raise ValueError(
+                f"{branch} in {others[0]} is not at the published head; "
+                "not certifying"
+            )
         if wt not in trees:
-            if others and git(P.checkout, "rev-parse", branch_ref) != sha:
-                raise ValueError(
-                    f"{branch} in {others[0]} is not at the published head; "
-                    "not certifying"
-                )
             add_worktree(wt, branch, remote_ref, shared=bool(others))
             print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
         elif trees[wt] != branch_ref:
             raise ValueError(f"certification worktree is not on {branch}: {wt}")
         else:
-            restore_moved_branch(wt, branch_ref)
+            restore_moved_branch(pr, wt, sha)
     else:
-        holders = [t for t, ref in trees.items() if ref == branch_ref]
-        # Prefer the implementer's checkout: a fast-forward there keeps its files in
-        # step, and the certification worktree recovers when its branch moves.
-        holders.sort(key=lambda t: t == cert_tree)
+        # Never train in the certification worktree: a fast-forward in the
+        # implementer's or a training checkout keeps its files in step, and the
+        # certification worktree catches up when its shared branch moves.
+        holders = [t for t, ref in trees.items() if ref == branch_ref and t != cert_tree]
         if holders:
             wt = holders[0]
         else:
             wt = P.worktree(pr, kind)
-            add_worktree(wt, branch, remote_ref)
+            add_worktree(
+                wt, branch, remote_ref, shared=trees.get(cert_tree) == branch_ref
+            )
             print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
     if wt == P.checkout or git(wt, "status", "--porcelain"):
         raise ValueError(f"refusing to use primary checkout or dirty worktree: {wt}")
@@ -116,4 +130,6 @@ def prepare(pr, info, kind):
         git(wt, "merge", "--ff-only", sha)
         if git(wt, "rev-parse", "HEAD") != sha:
             raise ValueError(f"worktree contains unpushed commits: {wt}")
+    if kind == "cert":
+        record_prepared_tip(pr, wt, sha)
     return wt
