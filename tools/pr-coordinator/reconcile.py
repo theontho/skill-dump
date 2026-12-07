@@ -50,7 +50,7 @@ def main():
                 for r in statuses
                 if r["context"] == P.cert_prefix + str(layer)
             ),
-            None,
+            "",
         )
         status = {"success": "pass", "failure": "fail"}.get(verdict, "error")
         subprocess.run(

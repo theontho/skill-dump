@@ -5,7 +5,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -80,7 +80,7 @@ def certification(logdir, lo, hi, markers):
 
 
 def queue_metrics(sources, identity, lo, hi):
-    counts = Counter(started=0.0, cancelled=0.0)
+    counts: dict[str, float] = {"started": 0.0, "cancelled": 0.0}
     for rows in sources:
         seen = set()
         for row in rows:
@@ -151,7 +151,9 @@ def poll_kind(tool, args):
 
 
 def session_metrics(paths, supervisors, lo, hi, idle_seconds):
-    metrics = Counter(blocking_question_hours=0.0, polling_hours=0.0)
+    metrics: defaultdict[str, float] = defaultdict(
+        float, blocking_question_hours=0.0, polling_hours=0.0
+    )
     for tool in (
         "read_bash",
         "read_agent",

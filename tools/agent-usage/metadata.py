@@ -2,13 +2,14 @@
 
 import json
 import re
+from typing import Any
 
 TOKEN = re.compile(
     r'\s*("(?:[^"\\]|\\.)*"|[{}\[\]:,]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
 )
 
 
-def project(text, fields):
+def project(text: str, fields: dict[str, Any]) -> dict[str, Any]:
     """Decode only whitelisted paths; skip all other values as opaque tokens."""
     tokens = iter(TOKEN.finditer(text))
 
@@ -26,7 +27,7 @@ def project(text, fields):
             elif token in ("}", "]"):
                 depth -= 1
 
-    def read(token, selected):
+    def read(token, selected) -> Any:
         if selected is True:
             if token in ("{", "["):
                 skip(token)

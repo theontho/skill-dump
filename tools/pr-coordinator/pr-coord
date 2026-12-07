@@ -144,9 +144,9 @@ def migrate(args):
                 skipped += 1
                 continue
             target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            # Stage alongside the target, and publish without replacing an existing dataset.
+            stage = target.with_name(f".migrate-{runtime.uuid4().hex}")
             try:
-                # Stage alongside the target, and publish without replacing an existing dataset.
-                stage = target.with_name(f".migrate-{runtime.uuid4().hex}")
                 with os.fdopen(
                     os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
                 ) as stream:

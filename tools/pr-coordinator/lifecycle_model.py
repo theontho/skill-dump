@@ -16,12 +16,14 @@ ORDER = ("dev", "review", "cert", "lane", "refresh", "checks", "hosted", "queue"
 PRIORITY = ("queue", "hosted", "refresh", "cert", "review", "lane", "checks", "dev")
 
 
-def stamp(value):
-    return (
-        int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
-        if value
-        else None
-    )
+def instant(value: str) -> int:
+    """Epoch seconds of a timestamp GitHub always sets."""
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+def stamp(value: str | None) -> int | None:
+    """Epoch seconds of an optional timestamp, or None when it is unset."""
+    return instant(value) if value else None
 
 
 def review_rounds(events, reviewer_pattern):
@@ -348,10 +350,10 @@ def build(
     number, pr, runs, job_lists, checks, statuses, groups, history, train, holder, now
 ):
     link = f"{WEB}/pull/{number}"
-    created = stamp(pr["createdAt"])
+    created = instant(pr["createdAt"])
     events = pr["events"]
     by_time = sorted(
-        (stamp(e["createdAt"]), i, e)
+        (instant(e["createdAt"]), i, e)
         for i, e in enumerate(events)
         if e.get("createdAt")
     )
@@ -360,11 +362,11 @@ def build(
     )
     finish = merged or now
     pushes = [
-        (stamp(commit["pushedDate"]), "GitHub push timestamp")
+        (instant(commit["pushedDate"]), "GitHub push timestamp")
         for e in events
         if (commit := e.get("commit"))
         and commit.get("pushedDate")
-        and created - 7 * DAY <= stamp(commit["pushedDate"]) <= created
+        and created - 7 * DAY <= instant(commit["pushedDate"]) <= created
     ]
     first, source = min(
         pushes, default=(created, "PR opened (first push not exposed by GitHub)")
@@ -431,7 +433,7 @@ def build(
     ready_start = None if initially_draft else created
     ready, queue = [], []
     requested = entered = None
-    movements = [(stamp(r["created_at"]), r["head_sha"]) for r in runs]
+    movements = [(instant(r["created_at"]), r["head_sha"]) for r in runs]
     for at, _, e in by_time:
         kind = e["__typename"]
         if kind == "ReadyForReviewEvent" and ready_start is None:
@@ -499,7 +501,7 @@ def build(
 
     ready_by_sha = defaultdict(list)
     for run in runs:
-        created_run = stamp(run["created_at"])
+        created_run = instant(run["created_at"])
         suffix = run["name"].lower()
         if created_run < first or created_run > finish or suffix.endswith("/ draft"):
             continue
@@ -510,7 +512,7 @@ def build(
         stop = end or finish
         occupied = []
         for run in groups:
-            at = stamp(run["created_at"])
+            at = instant(run["created_at"])
             if not begin <= at <= stop or run["id"] in queue_ids:
                 continue
             queue_ids.add(run["id"])
@@ -564,7 +566,7 @@ def build(
     for sha, ready_runs in ready_by_sha.items():
         superseded = sha != pr["headRefOid"]
         for run in ready_runs:
-            at, rid, url = stamp(run["created_at"]), run["id"], run["html_url"]
+            at, rid, url = instant(run["created_at"]), run["id"], run["html_url"]
             if rid not in job_lists:
                 continue
             note = f"Head {sha[:9]}" + (" · superseded" if superseded else "")

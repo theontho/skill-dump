@@ -103,6 +103,7 @@ def prepare(pr, info, kind):
     if git(P.checkout, "rev-parse", remote_ref) != sha:
         raise ValueError("published head changed while fetching; retry")
     trees = worktree_branches()
+    others = []
     if kind == "cert":
         wt = P.worktree(pr, "cert").resolve()
         others = [t for t, ref in trees.items() if ref == branch_ref and t != wt]

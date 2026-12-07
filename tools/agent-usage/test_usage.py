@@ -87,9 +87,15 @@ class UsageTests(UsageFixture):
             0,
             100,
         )
-        self.assertAlmostEqual(estimate(call, rates), 1.2015)
+
+        def cost():
+            value = estimate(call, rates)
+            assert value is not None
+            return value
+
+        self.assertAlmostEqual(cost(), 1.2015)
         call["calls"] = 0  # Lifetime totals cannot reveal individual context tiers.
-        self.assertAlmostEqual(estimate(call, rates), 0.601)
+        self.assertAlmostEqual(cost(), 0.601)
         call.update(
             calls=1,
             prompt_uncached=1_000_000,
@@ -98,7 +104,7 @@ class UsageTests(UsageFixture):
             cache_ttl_seconds=3600,
             output=0,
         )
-        self.assertAlmostEqual(estimate(call, rates), 8)
+        self.assertAlmostEqual(cost(), 8)
 
     def test_opencode_wal_counts_are_not_misrepresented_as_api_calls(self):
         connection = sqlite3.connect(self.db)

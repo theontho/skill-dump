@@ -12,6 +12,7 @@ import unittest
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest import mock
 from uuid import uuid4
 
@@ -477,6 +478,7 @@ esac
             stderr=subprocess.PIPE,
         ) as process:
             self.assertNotEqual(process.wait(timeout=5), 0)
+            assert process.stderr is not None
             self.assertIn(b"Broken pipe", process.stderr.read())
 
         result = self.command("events", "1", timeout=5)
@@ -660,7 +662,9 @@ expected_burn_usd_per_day = 10
         with mock.patch.object(
             azure_budget, "azure_request", side_effect=[periods, cost]
         ):
-            azure_budget.refresh(project, azure_budget.settings(project), now)
+            config = azure_budget.settings(project)
+            assert config is not None
+            azure_budget.refresh(project, config, now)
         value = azure_budget.status(project, now=now)
         self.assertAlmostEqual(value["remaining_usd"], 95.88)
         self.assertEqual(value["reset_date"], "2026-12-06")
@@ -789,6 +793,7 @@ expected_burn_usd_per_day = 10
                     **work,
                     "hosts": {"worker": worker, "dedicated": {"reachable": True}},
                 }
+                matches, now = [], 0
                 for minute in range(46):
                     now = minute * 60
                     update_idle(state, project, observed_at=now)
@@ -959,7 +964,7 @@ expected_burn_usd_per_day = 10
             def reachable(self, key):
                 return True
 
-        def fake_run(argv, *, stdout=None, **kwargs):
+        def fake_run(argv, *, stdout, **kwargs):
             calls.append(argv)
             busy = always_busy or len(calls) == 1
             stdout.write("No available certification host\n" if busy else "ok\n")
@@ -1282,7 +1287,9 @@ else:
         self.env["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
         return state
 
-    def draft_config(self, *, review_start_seconds=0.25, poll_seconds=0, spare=True):
+    def draft_config(
+        self, *, review_start_seconds=0.25, poll_seconds: float = 0, spare=True
+    ):
         gate = self.root / "gate.py"
         capacity = self.root / "spare-capacity"
         if spare:
@@ -1888,7 +1895,12 @@ local_command = ["true"]
 generic = ["local"]
 [hosts.local]
 """)
-        for reason in ({"pending": True}, {"unresolved": True}, {"review_head": "b" * 40}):
+        reasons: list[dict[str, Any]] = [
+            {"pending": True},
+            {"unresolved": True},
+            {"review_head": "b" * 40},
+        ]
+        for reason in reasons:
             with self.subTest(reason=reason):
                 self.fake_draft(head, statuses=[], **reason)
                 result = self.command("cert-pr", "7", "generic", check=False)
@@ -2103,6 +2115,7 @@ slots = 1
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            assert proc.stdout is not None
             try:
                 first_line = proc.stdout.readline()
                 self.assertIn("waiting for local", first_line)
@@ -2170,6 +2183,7 @@ slots = 1
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            assert proc.stdout is not None
             try:
                 first_line = proc.stdout.readline()
                 self.assertIn("waiting for local", first_line)
@@ -2838,6 +2852,22 @@ else:
             mock.patch.object(train.time, "sleep"),
         ):
             self.assertEqual(train.settled_head(7, "pushed"), "someone-else")
+
+    def test_train_settled_head_retries_a_failed_pr_read(self):
+        import train
+
+        reported = iter([None, {"headRefOid": "pushed"}])
+        with (
+            mock.patch.object(train, "pr_info", lambda n: next(reported)),
+            mock.patch.object(train.time, "sleep"),
+        ):
+            self.assertEqual(train.settled_head(7, "pushed"), "pushed")
+        with (
+            mock.patch.object(train, "pr_info", lambda n: None),
+            mock.patch.object(train.time, "sleep"),
+            self.assertRaisesRegex(RuntimeError, "could not read PR state"),
+        ):
+            train.settled_head(7, "pushed")
 
     def test_train_stops_after_two_identical_failures_across_handoffs(self):
         import train

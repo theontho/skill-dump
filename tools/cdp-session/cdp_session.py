@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from typing import Any
 
 
 STATE_ROOT = Path(os.environ.get(
@@ -270,7 +271,7 @@ def upstream_url(browser, upstream):
 class Proxy:
     def __init__(self, port, upstream, browser):
         self.port, self.upstream_target, self.browser = port, upstream, browser
-        self.upstream = None
+        self.upstream: WebSocket | None = None
         self.version = {}
         self.next_id = 1
         self.pending = {}          # upstream id -> (client, original id) or Future
@@ -291,17 +292,24 @@ class Proxy:
         self.pending[upstream_id] = owner
         return upstream_id
 
-    async def call(self, method, params=None, wait=True):
+    def connected(self) -> WebSocket:
+        """The browser connection; clients are only served once it is open."""
+        if self.upstream is None:
+            raise RuntimeError("the browser connection is not open")
+        return self.upstream
+
+    async def call(self, method, params=None, wait=True) -> Any:
         future = asyncio.get_running_loop().create_future()
         message = {"id": self.allocate(future), "method": method, "params": params or {}}
-        await self.upstream.send(json.dumps(message))
+        await self.connected().send(json.dumps(message))
         if wait:
             return await asyncio.wait_for(future, 15)
         return None
 
     async def pump_upstream(self):
+        upstream = self.connected()
         while True:
-            raw = await self.upstream.recv()
+            raw = await upstream.recv()
             if raw is None:
                 audit("Browser closed the DevTools connection")
                 self.done.set()
@@ -317,7 +325,7 @@ class Proxy:
                     session = (message.get("result") or {}).get("sessionId")
                     if session:
                         self.owned.add(session)
-                    await self.client.send(json.dumps(message))
+                    await owner[0].send(json.dumps(message))
                 continue
             method, params = message.get("method"), message.get("params") or {}
             session = message.get("sessionId")
@@ -330,6 +338,7 @@ class Proxy:
             await self.client.send(raw)
 
     async def serve_client(self, socket):
+        upstream = self.connected()
         self.client, self.owned = socket, set()
         audit("Client connected")
         try:
@@ -343,11 +352,11 @@ class Proxy:
                         "code": -32000, "message": f"{message['method']} is blocked by cdp-session"}}))
                     continue
                 message["id"] = self.allocate((socket, message.get("id")))
-                await self.upstream.send(json.dumps(message))
+                await upstream.send(json.dumps(message))
         finally:
             self.client = None
             owned, self.owned = self.owned, set()
-            if not self.upstream.closed:
+            if not upstream.closed:
                 for session in owned:
                     await self.call("Target.detachFromTarget", {"sessionId": session}, wait=False)
                 await self.call("Target.setAutoAttach", {
