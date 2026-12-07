@@ -63,9 +63,12 @@ collection with this feature. Detection runs on the collection interval.
 
 The default queue check queries the first 1,000 open issues in `[github] repo`,
 requesting only metadata. It excludes `check-later`, `research-done`,
-`hands-off`, and labels starting with `[labels] machine_prefix` (`machine-`
-by default). Set `[events] queue_search` to an
-additional GitHub issue search to narrow the queue (for example,
+`hands-off`, labels starting with `[labels] machine_prefix` (`machine-`
+by default), and issues labelled with `[labels] creator_only` (`creator-only`
+by default) unless the issue's author matches the signed-in GitHub login
+(`gh api user --jq .login`, cached once per process; if the login cannot be
+determined, `creator-only` issues are skipped). Set `[events] queue_search` to
+an additional GitHub issue search to narrow the queue (for example,
 `'label:efficiency'`). This is a dispatch signal, not proof the real queue is
 empty or permission to take an issue; the supervisor still checks policy.
 A failed GitHub query does not count as evidence of eligible work.

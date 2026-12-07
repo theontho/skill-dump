@@ -1,6 +1,7 @@
 """Wait for a batch of main failures, queue drops, questions, or idle hosts."""
 
 import argparse
+import functools
 import json
 import os
 import subprocess
@@ -176,6 +177,18 @@ def idle_hosts(state, project, *, now):
     return events
 
 
+@functools.lru_cache(maxsize=1)
+def signed_in_login():
+    try:
+        login = gh("api", "user", "--jq", ".login").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"events: viewer login: {exc}", file=sys.stderr, flush=True)
+        return None
+    if not login or login == "null" or any(ch.isspace() for ch in login):
+        return None
+    return login.casefold()
+
+
 def eligible_issue():
     args = [
         "issue",
@@ -187,7 +200,7 @@ def eligible_issue():
         "--limit",
         "1000",
         "--json",
-        "number,state,labels",
+        "number,state,labels,author",
     ]
     if search := P.get("events", "queue_search", ""):
         args += ["--search", search]
@@ -195,14 +208,26 @@ def eligible_issue():
     if not out:
         return None
     machine_prefix = P.get("labels", "machine_prefix", "machine-").casefold()
+    creator_only = P.get("labels", "creator_only", "creator-only").casefold()
     for issue in json.loads(out):
         if issue["state"] != "OPEN":
             continue
         labels = {label["name"].casefold() for label in issue["labels"]}
-        if not labels & PARKED_LABELS and not any(
+        if labels & PARKED_LABELS or any(
             label.startswith(machine_prefix) for label in labels
         ):
-            return issue["number"]
+            continue
+        if creator_only and creator_only in labels:
+            viewer = signed_in_login()
+            author = issue.get("author")
+            author_login = author.get("login") if isinstance(author, dict) else None
+            if (
+                not viewer
+                or not isinstance(author_login, str)
+                or author_login.casefold() != viewer
+            ):
+                continue
+        return issue["number"]
     return None
 
 

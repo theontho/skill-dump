@@ -34,6 +34,7 @@ priority = "priority"
 hands_off = "hands-off"
 land_asap = "land-asap"
 machine_prefix = "machine-"
+creator_only = "creator-only"
 
 [lane]
 generated = ['generated/.*', 'tools/regenerate\.py']
