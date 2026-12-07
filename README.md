@@ -23,7 +23,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 
 | Tool | What it does | Needs |
 | --- | --- | --- |
-| [`agent-coord`](tools/agent-coord/README.md) | Linux agent RAM ceilings, CPU/RAM/disk leases, locks and messages | Python 3.10+ on Linux (systemd), macOS (`psutil`) or Windows |
+| [`agent-coord`](tools/agent-coord/README.md) | Linux agent RAM ceilings, CPU/RAM/disk leases, locks and messages | Linux (systemd), macOS or Windows; a prebuilt Go binary (no Python) |
 | [`agent-wait`](tools/agent-wait/README.md) | One-shot waits with hard expiry and optional inbox notification | Python 3 on Linux, macOS or Windows; agent-coord on Linux |
 | [`pr-coord`](tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
 | [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
@@ -43,9 +43,9 @@ Run the same installer from Git Bash or MSYS2 (Developer Mode on, so `ln -s` mak
 curl -fsSL https://raw.githubusercontent.com/theontho/skill-dump/main/install.sh | bash
 ```
 
-Only tools whose `OS` lists `Windows` install there (today: `agent-coord`). Each command gets a `sh`
-launcher and a `.cmd` launcher in `~/.local/bin` (put it on the user PATH), both naming a real Python 3.10+
-interpreter: `SKILL_DUMP_PYTHON`, else `uv python find`, else `py -3`, else a `python3`/`python` that is not
+Only tools whose `OS` lists `Windows` install there (today: `agent-coord`, installed as the prebuilt
+`~/.local/bin/agent-coord.exe`; put that directory on the user PATH). Each script command gets a `sh`
+launcher and a `.cmd` launcher there, both naming a real Python 3.10+ interpreter: `SKILL_DUMP_PYTHON`, else `uv python find`, else `py -3`, else a `python3`/`python` that is not
 the Microsoft Store stub. There are no systemd units; `agent-coord` starts at logon (an HKCU Run entry) and on
 demand, and is restarted when it changes. Skills are linked and agent instructions written as on Linux.
 
@@ -68,8 +68,8 @@ The credential helpers share one implementation per tool across macOS and Linux:
 pending approval is preserved, and grants default to one hour. Sudo retains
 command streams, working directories and active-session extension; 1Password
 keepalives use the authorized foreground TTY. Run `npm run tools:test:credentials`
-on either platform; the full `npm run tools:test` also needs Linux for agent-coord
-(its own suite, `cd tools/agent-coord && python -m unittest test_agent_coord`, also runs on Windows).
+on either platform; `npm run tools:test` runs agent-coord's Go tests (`go test ./...` in
+`tools/agent-coord`) when Go is installed.
 
 ### Adopting it on a computer that already has these tools
 
@@ -84,16 +84,26 @@ Create `tools/<name>/` with the program, a `README.md`, and a `tool.conf`:
 ```sh
 DESCRIPTION="One line for skill-dump list/status"
 BINS="command-name=file-in-this-dir"   # space-separated; linked into ~/.local/bin
+RELEASE_BINS="command-name=."          # Go programs (package dir); prebuilt by CI, see below
 UNITS="name.service name.slice"        # services enabled and started; slices load on demand
 RESTART_ON_CHANGE="name.service"       # optional; restarted when this tool's files change
 REQUIRES="python3 tmux systemctl"      # commands needed (systemctl = a systemd user session)
 OS="Linux"                             # optional; uname -s values, or Windows (must be listed to install there)
 WINDOWS_SERVICE="command-name"         # optional; on Windows, run "command-name service install|restart|uninstall"
 INSTALL_ONLY=yes                       # optional; install units without enabling/starting them
-PLISTS="com.example.job.plist"          # optional macOS LaunchAgents; installed, never auto-loaded
+PLISTS="com.example.job.plist"          # optional macOS LaunchAgents; with RESTART_ON_CHANGE, (re)loaded when they or the tool change
 ```
 
-Unit files may use `{{SKILL_DUMP_HOME}}`, `{{HOME}}`, `{{USER}}` and `{{HOST}}`. An optional `agents.md`
+Unit files may use `{{SKILL_DUMP_HOME}}`, `{{HOME}}`, `{{USER}}`, `{{HOST}}` and `{{BIN_DIR}}`.
+
+`RELEASE_BINS` tools are Go programs. On every push to `main`, `.github/workflows/release-tools.yml`
+cross-compiles them (Linux/macOS amd64+arm64, Windows amd64) into a GitHub release tagged
+`<tool>-<source hash>` (`skill-dump release-tag TOOL`; the hash covers only `*.go` without tests,
+`go.mod` and `go.sum`). Install downloads the binary for this computer into
+`~/.local/state/skill-dump/bin/<tool>/<tag>/`, checks it against the release's `SHA256SUMS` and links it.
+Without a published release it builds with a local Go toolchain, else keeps the binary it installed last
+(and warns), so a host that pulls right after a merge picks up the new binary on its next update.
+`SKILL_DUMP_RELEASE_BASE` overrides the download location (tests use a `file://` directory). An optional `agents.md`
 is added to the agents' global instructions on computers that install the tool. Run `npm run tools:test` and
 `npm run tools:lint` before pushing.
 

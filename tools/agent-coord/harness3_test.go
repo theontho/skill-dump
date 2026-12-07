@@ -1,0 +1,79 @@
+package main
+
+// Helpers for coordinator3_test.go (the second half of test_agent_coord.py's
+// CoordinatorTest).
+
+import (
+	"os/exec"
+	"testing"
+)
+
+// sampleIO ticks twice four seconds apart with each lease pid using
+// usage[pid] cores, every footprint 1G and the host busy by their sum.
+func (f *fixture) sampleIO(usage map[int]float64) {
+	cpu := map[int]float64{}
+	for pid := range usage {
+		cpu[pid] = 0
+	}
+	f.c.cpuSeconds = func(pid int) (float64, bool) {
+		v, ok := cpu[pid]
+		return v, ok
+	}
+	f.c.footprint = func(int) int64 { return GiB }
+	sum := 0.0
+	for _, v := range usage {
+		sum += v
+	}
+	f.setBusy(sum)
+	f.clock.freezeMono(1000)
+	f.c.Tick()
+	f.clock.advanceMono(4)
+	for pid, cores := range usage {
+		cpu[pid] += cores * 4
+	}
+	f.c.Tick()
+}
+
+// sleeper starts a process that sleeps until killed.
+func sleeper(t *testing.T) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	return cmd
+}
+
+func (f *fixture) inbox(agent string) []*Message {
+	return f.c.Handle(m("op", "inbox", "agent", agent))["messages"].([]*Message)
+}
+
+func (f *fixture) check(req map[string]any) bool {
+	req["op"] = "check"
+	return f.c.Handle(req)["ok"].(bool)
+}
+
+func (f *fixture) status() reply { return f.c.Handle(m("op", "status")) }
+
+func statusLeases(r reply) []map[string]any { return r["leases"].([]map[string]any) }
+
+func assertError(t *testing.T, r reply) {
+	t.Helper()
+	if _, ok := r["error"]; !ok {
+		t.Fatalf("expected an error, got %v", r)
+	}
+}
+
+func historyEvents(f *fixture, event string) []map[string]any {
+	out := []map[string]any{}
+	for _, e := range f.history() {
+		if e["event"] == event {
+			out = append(out, e)
+		}
+	}
+	return out
+}
