@@ -250,7 +250,7 @@ func unitName(name string) (string, error) {
 	if !unitNamePattern.MatchString(name) {
 		return "", errors.New("unit name must contain only letters, digits, '.', '_', '@' or '-'")
 	}
-	if linux && !strings.HasSuffix(name, ".service") {
+	if goos == "linux" && !strings.HasSuffix(name, ".service") {
 		name += ".service"
 	}
 	return name, nil
