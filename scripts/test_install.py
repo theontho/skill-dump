@@ -284,6 +284,19 @@ class ReleaseBinaryTests(unittest.TestCase):
         self.assertNotIn("bootstrap", after[len(before):])
         self.assertNotIn("restart", after[len(before):])
 
+    @unittest.skipUnless(sys.platform == "darwin", "launchd")
+    def test_retries_bootstrap_while_launchd_removes_the_old_job(self):
+        # launchd's bootout returns before the job is gone; bootstrap then fails for a moment.
+        fake = self.tools / "launchctl"
+        fake.write_text("#!/bin/sh\nprintf '%s\\n' \"launchctl $*\" >> \"$HOME/services.log\"\n"
+                        "[ \"$1\" = bootstrap ] || exit 0\n"
+                        "n=$(grep -c bootstrap \"$HOME/services.log\")\n[ \"$n\" -ge 3 ]\n")
+        fake_release(self.base)
+        result = self.install()
+        self.assertIn("reloaded com.theontho.agent-coord", result.stdout + result.stderr)
+        self.assertNotIn("could not load", result.stdout + result.stderr)
+        self.assertEqual((self.home / "services.log").read_text().count("bootstrap"), 3)
+
     def test_without_release_or_previous_binary_the_tool_is_skipped(self):
         result = self.install(self.no_go_path())
         self.assertIn(f"skipping agent-coord (no release binary for {self.tag} and no Go toolchain)", result.stdout)
