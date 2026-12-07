@@ -8,6 +8,11 @@ import (
 )
 
 func (c *Coordinator) admit() bool {
+	if c.hooks.admit != nil {
+		if changed, ok := c.hooks.admit(); ok {
+			return changed
+		}
+	}
 	// Cache only within this pass; new measurements are visible next time.
 	c.footprints = map[int]int64{}
 	defer func() { c.footprints = nil }()
@@ -376,6 +381,11 @@ func (c *Coordinator) projectedFit(head *Lease, ending []*Lease, req *Lease) boo
 }
 
 func (c *Coordinator) projection(head *Lease) (*float64, []*Lease) {
+	if c.hooks.projection != nil {
+		if start, ending, ok := c.hooks.projection(head); ok {
+			return start, ending
+		}
+	}
 	now := c.now()
 	type end struct {
 		at float64
@@ -472,9 +482,6 @@ func (c *Coordinator) easy(req, head *Lease) (bool, string) {
 	return false, fmt.Sprintf("backfill held: would delay %s projected start", head.ID)
 }
 
-// mayPassHook lets tests force mayPass's answer.
-var mayPassHook func(c *Coordinator, req *Lease) (bool, bool)
-
 // backfill starts the requests behind a blocked head that fit and may pass.
 func (c *Coordinator) backfill(head *Lease) bool {
 	started := false
@@ -529,8 +536,8 @@ func (c *Coordinator) backfill(head *Lease) bool {
 //     stop passing BackfillPassWindow after head arrival, except --io ones.
 //   - A stuck request (see stuck) doesn't count as being ahead.
 func (c *Coordinator) mayPass(req *Lease) bool {
-	if mayPassHook != nil {
-		if answer, ok := mayPassHook(c, req); ok {
+	if c.hooks.mayPass != nil {
+		if answer, ok := c.hooks.mayPass(req); ok {
 			return answer
 		}
 	}

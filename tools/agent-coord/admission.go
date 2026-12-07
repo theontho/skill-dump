@@ -451,6 +451,11 @@ func (c *Coordinator) closeExclusive(x *Lease, resources []string, now float64) 
 }
 
 func (c *Coordinator) exclusiveIdle(x *Lease, resource string, now float64) bool {
+	if c.hooks.exclusiveIdle != nil {
+		if idle, ok := c.hooks.exclusiveIdle(x, resource, now); ok {
+			return idle
+		}
+	}
 	u := x.ExclusiveUsage[resource]
 	if u == nil {
 		return false // never sampled: now - (-inf) is not within the window

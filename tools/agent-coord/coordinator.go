@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -131,6 +130,15 @@ type Coordinator struct {
 
 	trackAt           float64
 	exclusiveSampleAt float64
+
+	// Test hooks: when set and they answer ok, they replace the method.
+	hooks struct {
+		admit         func() (changed, ok bool)
+		mayPass       func(req *Lease) (allowed, ok bool)
+		projection    func(head *Lease) (start *float64, ending []*Lease, ok bool)
+		exclusiveIdle func(x *Lease, resource string, now float64) (idle, ok bool)
+		post          func(sender, to, text string) (swallow bool)
+	}
 }
 
 func wallClock() float64 { return float64(time.Now().UnixNano()) / 1e9 }
@@ -1067,6 +1075,9 @@ func (c *Coordinator) seen(agent, cwd string) {
 }
 
 func (c *Coordinator) post(sender, to, text string) {
+	if c.hooks.post != nil && c.hooks.post(sender, to, text) {
+		return
+	}
 	c.State.Messages = append(c.State.Messages, &Message{ID: c.State.Next, Time: c.now(),
 		From: sender, To: to, Text: text})
 	c.State.Next++
@@ -1074,5 +1085,3 @@ func (c *Coordinator) post(sender, to, text string) {
 		c.State.Messages = append([]*Message{}, c.State.Messages[n-MaxMessages:]...)
 	}
 }
-
-var errUnknownOp = errors.New("unknown op")
