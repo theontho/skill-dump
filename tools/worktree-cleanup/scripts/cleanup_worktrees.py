@@ -54,7 +54,7 @@ else:
     )
     git_tools = load_helper(
         "cleanup_worktree_git",
-        "b7fe0ebdfdb67d79af4754ef39522691cb8c6d86a4343a9fe05b4470442c1b1f",
+        "d40dca747c8ea28250c1eda40432b0aeb279557fe7c74c64b5ce96541b342965",
     )
     reference_store_paths = load_helper(
         "reference_store_paths",
@@ -69,7 +69,7 @@ safe_directory = inventory_files.safe_directory
 PROC = Path("/proc")
 INSPECTOR_SOCKET = Path("/run/worktree-activity-inspector.sock")
 INSPECTOR_UID = 0
-INSPECTOR_SHA256 = "8993a612776959341fc0b845d509a2870afbecff7904d8a7406cc171a8f147e9"
+INSPECTOR_SHA256 = "be58b4b104634952f6eaff2177f247178c3b1bbea9021c38fdd0e7a75b1d3b4f"
 MIN_PR_AGE = timedelta(days=1)
 ELIGIBLE = {"eligible", "cache-eligible", "output-eligible"}
 PR_QUERY = """
