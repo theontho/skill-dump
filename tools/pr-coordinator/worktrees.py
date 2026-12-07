@@ -1,4 +1,10 @@
-"""Prepare a local branch checkout without replacing local commits."""
+"""Prepare a local branch checkout without replacing local commits.
+
+Certification always uses pr-coord's own worktree, so preparing environments and
+inputs never touches an implementer's checkout. When the PR branch is already
+checked out elsewhere, the certification worktree shares that branch (the
+project's certifier requires the branch to be checked out) but never moves it.
+"""
 
 import subprocess
 from pathlib import Path
@@ -16,6 +22,55 @@ def git(wt, *args):
     ).stdout.strip("\n")
 
 
+def worktree_branches():
+    """Map each registered worktree to its checked-out branch ref (None if detached)."""
+    trees = {}
+    for entry in git(P.checkout, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = entry.split("\0")
+        if fields[0].startswith("worktree "):
+            branch = next((f[7:] for f in fields if f.startswith("branch ")), None)
+            trees[Path(fields[0].removeprefix("worktree ")).resolve()] = branch
+    return trees
+
+
+def add_worktree(wt, branch, remote_ref, *, shared=False):
+    if wt.exists() or wt.is_symlink():
+        raise ValueError(f"worktree destination already exists: {wt}")
+    if git(P.checkout, "branch", "--list", branch):
+        # --force lets the certification worktree share a branch checked out elsewhere.
+        force = ["--force"] if shared else []
+        git(P.checkout, "worktree", "add", "-q", *force, str(wt), branch)
+    else:
+        git(
+            P.checkout,
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            branch,
+            str(wt),
+            remote_ref,
+        )
+
+
+def restore_moved_branch(wt, branch_ref):
+    """Update wt's files when another worktree moved their shared branch.
+
+    Only an unmodified checkout of an earlier branch tip is updated; the branch
+    ref itself is never moved.
+    """
+    if not git(wt, "status", "--porcelain") or git(
+        wt, "ls-files", "--others", "--exclude-standard"
+    ):
+        return
+    if subprocess.run(["git", "-C", str(wt), "diff", "--quiet"]).returncode:
+        return
+    earlier = git(P.checkout, "log", "-g", "-n", "50", "--format=%T", branch_ref)
+    if git(wt, "write-tree") in earlier.split():
+        git(wt, "reset", "-q", "--hard")
+
+
 def prepare(pr, info, kind):
     sha, branch = info["headRefOid"], info["headRefName"]
     remote_ref = f"refs/remotes/{P.remote}/{branch}"
@@ -23,36 +78,41 @@ def prepare(pr, info, kind):
     git(P.checkout, "fetch", "-q", P.remote, f"+{branch_ref}:{remote_ref}")
     if git(P.checkout, "rev-parse", remote_ref) != sha:
         raise ValueError("published head changed while fetching; retry")
-    destination = P.worktree(pr, kind)
-    for entry in git(P.checkout, "worktree", "list", "--porcelain", "-z").split("\0\0"):
-        fields = entry.split("\0")
-        if fields[0].startswith("worktree ") and f"branch {branch_ref}" in fields:
-            wt = Path(fields[0].removeprefix("worktree ")).resolve()
-            break
-    else:
-        wt = destination
-        if wt.exists() or wt.is_symlink():
-            raise ValueError(f"worktree destination already exists: {wt}")
-        if git(P.checkout, "branch", "--list", branch):
-            git(P.checkout, "worktree", "add", "-q", str(wt), branch)
+    trees = worktree_branches()
+    cert_tree = P.worktree(pr, "cert").resolve()
+    if kind == "cert":
+        wt = cert_tree
+        others = [t for t, ref in trees.items() if ref == branch_ref and t != wt]
+        if wt not in trees:
+            if others and git(P.checkout, "rev-parse", branch_ref) != sha:
+                raise ValueError(
+                    f"{branch} in {others[0]} is not at the published head; "
+                    "not certifying"
+                )
+            add_worktree(wt, branch, remote_ref, shared=bool(others))
+            print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
+        elif trees[wt] != branch_ref:
+            raise ValueError(f"certification worktree is not on {branch}: {wt}")
         else:
-            git(
-                P.checkout,
-                "worktree",
-                "add",
-                "-q",
-                "--track",
-                "-b",
-                branch,
-                str(wt),
-                remote_ref,
-            )
-        print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
+            restore_moved_branch(wt, branch_ref)
+    else:
+        holders = [t for t, ref in trees.items() if ref == branch_ref]
+        # Prefer the implementer's checkout: a fast-forward there keeps its files in
+        # step, and the certification worktree recovers when its branch moves.
+        holders.sort(key=lambda t: t == cert_tree)
+        if holders:
+            wt = holders[0]
+        else:
+            wt = P.worktree(pr, kind)
+            add_worktree(wt, branch, remote_ref)
+            print(f"PR #{pr}: prepared {kind} worktree {wt} at {sha[:9]}", flush=True)
     if wt == P.checkout or git(wt, "status", "--porcelain"):
         raise ValueError(f"refusing to use primary checkout or dirty worktree: {wt}")
     if git(wt, "rev-parse", "HEAD") != sha:
-        if kind == "cert" and wt != destination:
-            raise ValueError(f"existing worktree is not at the published head: {wt}")
+        if kind == "cert" and others:
+            raise ValueError(
+                f"{branch} in {others[0]} is not at the published head; not certifying"
+            )
         git(wt, "merge", "--ff-only", sha)
         if git(wt, "rev-parse", "HEAD") != sha:
             raise ValueError(f"worktree contains unpushed commits: {wt}")

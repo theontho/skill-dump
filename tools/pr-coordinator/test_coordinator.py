@@ -1705,6 +1705,83 @@ generic = ["local"]
         cert = json.loads((self.data / "state.json").read_text())["certs"][0]
         self.assertEqual(cert["status"], "pass")
 
+    def prepare_worktree(self, head, kind="cert"):
+        import worktrees
+
+        project = Project("gadgets", config_file=self.config, data_dir=self.data)
+        info = {"headRefOid": head, "headRefName": "feature"}
+        with (
+            mock.patch.object(worktrees, "P", project),
+            mock.patch.dict(os.environ, self.env),
+        ):
+            return worktrees.prepare(7, info, kind)
+
+    def implementer_checkout(self):
+        _, head = self.create_git("feature.txt")
+        self.git("switch", "trunk")
+        implementer = self.root / "wt-implementer"
+        self.git("worktree", "add", str(implementer), "feature")
+        return implementer, head
+
+    def test_cert_worktree_is_dedicated_even_when_implementer_has_the_branch(self):
+        implementer, head = self.implementer_checkout()
+        (implementer / "notes.txt").write_text("implementer's untracked work")
+        before = sorted(p.name for p in implementer.iterdir())
+        cert = self.prepare_worktree(head)
+        self.assertEqual(cert, (self.root / "wt-cert7").resolve())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=cert), head)
+        self.assertEqual(self.git("branch", "--show-current", cwd=cert), "feature")
+        self.assertEqual(self.git("status", "--porcelain", cwd=cert), "")
+        self.assertEqual(sorted(p.name for p in implementer.iterdir()), before)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=implementer), head)
+        self.assertEqual(
+            self.git("status", "--porcelain", cwd=implementer), "?? notes.txt"
+        )
+        # A second certification of the same head reuses the dedicated worktree.
+        self.assertEqual(self.prepare_worktree(head), cert)
+        # Training still prefers the implementer's checkout over the certification one.
+        (implementer / "notes.txt").unlink()
+        self.assertEqual(self.prepare_worktree(head, "train"), implementer.resolve())
+
+    def test_cert_worktree_follows_a_pushed_branch_but_never_moves_it(self):
+        implementer, head = self.implementer_checkout()
+        cert = self.prepare_worktree(head)
+        self.assertEqual(cert, (self.root / "wt-cert7").resolve())
+        (implementer / "feature.txt").write_text("second change")
+        self.git("commit", "-qam", "unpushed", cwd=implementer)
+        unpushed = self.git("rev-parse", "HEAD", cwd=implementer)
+        with self.assertRaisesRegex(ValueError, "not at the published head"):
+            self.prepare_worktree(head)
+        self.assertEqual(self.git("rev-parse", "refs/heads/feature"), unpushed)
+        self.assertEqual(self.git("status", "--porcelain", cwd=implementer), "")
+
+        self.git("push", "-q", "origin", "feature", cwd=implementer)
+        self.assertEqual(self.prepare_worktree(unpushed), cert)
+        self.assertEqual(self.git("status", "--porcelain", cwd=cert), "")
+        self.assertEqual((cert / "feature.txt").read_text(), "second change")
+
+        # Someone else pushed: the implementer's branch is behind and stays there.
+        other = self.root / "other-clone"
+        remote = str(self.root / "remote.git")
+        self.git("clone", "-q", "-b", "feature", remote, str(other), cwd=self.root)
+        identity = ["-c", "user.email=bot@example.invalid", "-c", "user.name=Bot"]
+        self.git(*identity, "commit", "-q", "--allow-empty", "-m", "bot", cwd=other)
+        self.git("push", "-q", "origin", "feature", cwd=other)
+        published = self.git("rev-parse", "HEAD", cwd=other)
+        with self.assertRaisesRegex(ValueError, "not at the published head"):
+            self.prepare_worktree(published)
+        self.assertEqual(self.git("rev-parse", "refs/heads/feature"), unpushed)
+        self.assertEqual(self.git("status", "--porcelain", cwd=implementer), "")
+
+    def test_cert_worktree_keeps_unexplained_changes(self):
+        _, head = self.create_git("feature.txt")
+        self.git("switch", "trunk")
+        cert = self.prepare_worktree(head)
+        (cert / "feature.txt").write_text("hand edit")
+        with self.assertRaisesRegex(ValueError, "dirty worktree"):
+            self.prepare_worktree(head)
+        self.assertEqual((cert / "feature.txt").read_text(), "hand edit")
+
     def test_1632_pending_or_actionable_review_blocks_certification_until_forced(self):
         _, head = self.create_git("feature.txt")
         self.git("switch", "trunk")

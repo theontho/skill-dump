@@ -247,8 +247,13 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   override `cert_prepare` and `cert_cleanup`; on Windows the
   `["powershell-script", "SCRIPT", "ARG", ...]` form runs the configured code
   with `$args`. Project hooks own lockfile validation, worker input caches,
-  limits and teardown. `cert-pr` uses an existing clean worktree on the PR
-  branch or prepares a dedicated one, then waits for the configured targets;
+  limits and teardown. `cert-pr` always certifies in its own worktree
+  (`paths.cert_pattern`, default `wt-cert{pr}`) so setup never touches an
+  implementer's checkout. If another worktree has the PR branch checked out,
+  the certification worktree shares that branch at the published head but never
+  moves it; it declines when that branch is not at the published head, and
+  catches up when the branch moves to a newly published head. It then waits for
+  the configured targets;
   run it in a managed background shell if needed. `cert-pr PR --head SHA`
   declines if the published head has changed. `cert-pr` requires a settled
   review, including for explicit targets; a manual `--force` warns and only
