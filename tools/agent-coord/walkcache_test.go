@@ -60,3 +60,35 @@ func TestInjectedTreeIsNotCached(t *testing.T) {
 		t.Fatalf("%d calls", calls)
 	}
 }
+
+// Admission between ticks reuses the footprint the last reading measured.
+func TestAdmissionReusesRecentFootprints(t *testing.T) {
+	c := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
+		Measure:  func() Sample { return Sample{Available: 64 * GiB} },
+		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+	})
+	pid := os.Getpid()
+	if _, ok := c.recentFootprint(pid); ok {
+		t.Fatal("footprint before any reading")
+	}
+	v := c.footprint(pid)
+	if got, ok := c.recentFootprint(pid); !ok || got != v {
+		t.Fatalf("recent %d %v, want %d", got, ok, v)
+	}
+	c.walks.mu.Lock()
+	m := c.measured[pid]
+	m.at = m.at.Add(-time.Duration(FootprintReuse * float64(time.Second)))
+	c.measured[pid] = m
+	c.walks.mu.Unlock()
+	if _, ok := c.recentFootprint(pid); ok {
+		t.Fatal("stale footprint reused")
+	}
+	// Fake footprints (tests) are never cached.
+	f := newCoordinator(filepath.Join(t.TempDir(), "state.json"), Options{
+		Footprint: func(int) int64 { return 1 },
+	})
+	f.footprint(pid)
+	if _, ok := f.recentFootprint(pid); ok {
+		t.Fatal("fake footprint cached")
+	}
+}

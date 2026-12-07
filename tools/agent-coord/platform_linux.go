@@ -132,16 +132,36 @@ func footprint(pid int) int64 {
 	if err != nil {
 		return 0
 	}
-	var total int64
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") || strings.HasPrefix(line, "VmSwap:") {
-			if f := strings.Fields(line); len(f) > 1 {
-				v, _ := strconv.ParseInt(f[1], 10, 64)
-				total += v * 1024
+	return statusKB(data, "VmRSS:")*1024 + statusKB(data, "VmSwap:")*1024
+}
+
+// statusKB is the kB value of a /proc/PID/status field such as "VmRSS:", or
+// 0. It scans the bytes rather than splitting them (this runs for every
+// leased process on every tick).
+func statusKB(data []byte, key string) int64 {
+	i := bytes.Index(data, []byte("\n"+key))
+	if i < 0 {
+		if !bytes.HasPrefix(data, []byte(key)) {
+			return 0
+		}
+		i = -1
+	}
+	var v int64
+	digits := false
+	for _, b := range data[i+1+len(key):] {
+		switch {
+		case b >= '0' && b <= '9':
+			v = v*10 + int64(b-'0')
+			digits = true
+		case b == ' ' || b == '\t':
+			if digits {
+				return v
 			}
+		default:
+			return v
 		}
 	}
-	return total
+	return v
 }
 
 func treePIDs(pid int) []int {

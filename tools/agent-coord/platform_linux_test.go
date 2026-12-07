@@ -360,3 +360,23 @@ func TestMeasureVMsScansForNewGuestsOnlyEveryInterval(t *testing.T) {
 		t.Fatalf("interval passed: %q", got)
 	}
 }
+
+func TestStatusKBReadsFieldsWithoutSplitting(t *testing.T) {
+	status := []byte("Name:\tnode\nVmPeak:\t 1234 kB\nVmRSS:\t  204800 kB\nRssAnon:\t 1 kB\nVmSwap:\t    1024 kB\n")
+	if got := statusKB(status, "VmRSS:"); got != 204800 {
+		t.Fatalf("VmRSS %d", got)
+	}
+	if got := statusKB(status, "VmSwap:"); got != 1024 {
+		t.Fatalf("VmSwap %d", got)
+	}
+	if got := statusKB(status, "VmHWM:"); got != 0 {
+		t.Fatalf("missing field %d", got)
+	}
+	if got := statusKB([]byte("VmRSS:\t12 kB\n"), "VmRSS:"); got != 12 {
+		t.Fatalf("first line %d", got)
+	}
+	// A kernel thread has no Vm lines.
+	if got := statusKB([]byte("Name:\tkworker\nState:\tI (idle)\n"), "VmRSS:"); got != 0 {
+		t.Fatalf("kernel thread %d", got)
+	}
+}
