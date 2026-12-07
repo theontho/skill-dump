@@ -856,7 +856,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 	c.mu.Unlock()
 	if c.commandGuard != nil {
 		for _, hit := range c.commandGuard.Sample(runners) {
-			summary := "command RAM ceiling: " + rssOverLimit(hit.RSS, hit.Limit)
+			summary := "command RAM ceiling: " + rssOverLimit(float64(hit.RSS), float64(hit.Limit))
 			c.stderr("agent-coord: %s: %s", hit.Scope, summary)
 			c.mu.Lock()
 			c.appendHistory(map[string]any{"time": round(c.now(), 1), "event": "command-memory-limit",
@@ -932,29 +932,6 @@ func (c *Coordinator) forgetCPU(id string) {
 	if c.peakCPU != nil {
 		delete(c.peakCPU.Secs, id)
 	}
-}
-
-func rssOverLimit(peak, limit int64) string {
-	return fmt.Sprintf("peak %s MiB RSS > %s MiB", thousands(float64(peak)/float64(MiB)),
-		thousands(float64(limit)/float64(MiB)))
-}
-
-// thousands formats like Python's "{:,.0f}".
-func thousands(v float64) string {
-	s := fmt.Sprintf("%.0f", v)
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	var b strings.Builder
-	for i, r := range s {
-		if i > 0 && (len(s)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(r)
-	}
-	if neg {
-		return "-" + b.String()
-	}
-	return b.String()
 }
 
 // pyRepr quotes a string like Python's repr() (single quotes unless the

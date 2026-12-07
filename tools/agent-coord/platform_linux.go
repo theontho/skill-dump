@@ -1017,3 +1017,8 @@ func (g *commandMemoryGuard) Sample(protected map[int]bool) []GuardHit {
 	}
 	return hits
 }
+
+// startCaps is not used on Linux: leases are capped by systemd scopes.
+func startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps {
+	return nil
+}

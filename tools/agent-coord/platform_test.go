@@ -13,6 +13,7 @@ import (
 
 // Helper child processes: the test binary re-run with AGENT_COORD_TEST_CHILD.
 func TestMain(m *testing.M) {
+	cliTestMain()
 	switch os.Getenv("AGENT_COORD_TEST_CHILD") {
 	case "alloc": // hold 64 MiB until stdin closes
 		b := make([]byte, 64*MiB)
