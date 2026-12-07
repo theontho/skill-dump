@@ -175,9 +175,12 @@ func treePIDs(pid int) []int {
 	return out
 }
 
-func treeFootprint(pid int) int64 {
+func treeFootprint(pid int) int64 { return footprintPIDs(treePIDs(pid)) }
+
+// footprintPIDs is the resident plus swapped memory of pids (a walked tree).
+func footprintPIDs(pids []int) int64 {
 	var total int64
-	for _, p := range treePIDs(pid) {
+	for _, p := range pids {
 		total += footprint(p)
 	}
 	return total
@@ -185,8 +188,10 @@ func treeFootprint(pid int) int64 {
 
 // treeCPUSeconds is the CPU time of the live process tree, plus reaped
 // children.
-func treeCPUSeconds(pid int) (float64, bool) {
-	pids := treePIDs(pid)
+func treeCPUSeconds(pid int) (float64, bool) { return cpuSecondsPIDs(treePIDs(pid)) }
+
+// cpuSecondsPIDs is treeCPUSeconds of a walked tree (root first).
+func cpuSecondsPIDs(pids []int) (float64, bool) {
 	root, ok := cpuSeconds(pids[0], true)
 	if !ok {
 		return 0, false
@@ -253,9 +258,12 @@ func isRunScope(group string) bool {
 // page cache and slab (as MemAvailable counts them as available), plus
 // swap. The kernel peak (memory.peak) includes page cache, so it is an
 // upper bound.
-func scopeMemory(pid int) (int64, *int64, bool) {
+func scopeMemory(pid int) (int64, *int64, bool) { return scopeMemoryPIDs(treePIDs(pid)) }
+
+// scopeMemoryPIDs is scopeMemory of a walked tree.
+func scopeMemoryPIDs(pids []int) (int64, *int64, bool) {
 	groups := map[string]bool{}
-	for _, p := range treePIDs(pid) {
+	for _, p := range pids {
 		if g := cgroupOf(p); isRunScope(g) {
 			groups[g] = true
 		}
@@ -500,9 +508,48 @@ func memAvailable() int64 {
 	return v
 }
 
+// VMScanEvery is how often measureVMs looks through every process for new
+// QEMU guests (reading each command line). Known guests are measured every
+// call; until a new guest is found its load counts as unleased host load.
+var VMScanEvery = 30 * time.Second
+
+var vmScan struct {
+	sync.Mutex
+	at     time.Time
+	guests []VM     // pid and name
+	starts []string // processStart of each, to notice an exit or pid reuse
+}
+
 // measureVMs finds running QEMU guests: pid, name, cores in use over sample
 // seconds, and memory (resident plus swapped out).
 func measureVMs(sample float64) []VM {
+	vmScan.Lock()
+	fresh := !vmScan.at.IsZero() && time.Since(vmScan.at) < VMScanEvery
+	for i, g := range vmScan.guests {
+		if fresh && processStart(g.PID) != vmScan.starts[i] {
+			fresh = false
+		}
+	}
+	var guests []VM
+	if fresh {
+		guests = append(guests, vmScan.guests...)
+	} else {
+		guests = findVMs()
+		vmScan.at, vmScan.guests, vmScan.starts = time.Now(), guests, nil
+		for _, g := range guests {
+			vmScan.starts = append(vmScan.starts, processStart(g.PID))
+		}
+		guests = append([]VM(nil), guests...)
+	}
+	vmScan.Unlock()
+	if len(guests) == 0 {
+		return []VM{}
+	}
+	return measureGuests(guests, sample)
+}
+
+// findVMs lists the QEMU guests among all processes: pid and name.
+func findVMs() []VM {
 	entries, _ := os.ReadDir(procRoot)
 	var guests []VM
 	for _, e := range entries {
@@ -528,9 +575,12 @@ func measureVMs(sample float64) []VM {
 		name, _, _ = strings.Cut(name, ",")
 		guests = append(guests, VM{PID: pid, Name: name})
 	}
-	if len(guests) == 0 {
-		return []VM{}
-	}
+	return guests
+}
+
+// measureGuests fills in the cores each guest used over sample seconds and
+// its memory.
+func measureGuests(guests []VM, sample float64) []VM {
 	before := make([]*float64, len(guests))
 	for i, g := range guests {
 		if v, ok := cpuSeconds(g.PID, false); ok {

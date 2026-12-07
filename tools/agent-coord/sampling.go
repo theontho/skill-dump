@@ -406,7 +406,11 @@ func (c *Coordinator) Tick() {
 	if len(pids) > 1 {
 		for pid := range pids {
 			set := map[int]bool{}
-			for _, p := range c.treePIDs(pid) {
+			tree := c.treePIDs
+			if c.realTrees {
+				tree = c.walks.tree
+			}
+			for _, p := range tree(pid) {
 				set[p] = true
 			}
 			trees[pid] = set

@@ -21,6 +21,7 @@ import "os"
 //	treeFootprint(pid int) int64                 // resident + swapped of the tree
 //	treeCPUSeconds(pid int) (float64, bool)      // live tree (plus reaped children on Linux)
 //	scopeMemory(pid int) (use int64, peak *int64, ok bool) // Linux run scopes; ok=false elsewhere
+//	footprintPIDs, cpuSecondsPIDs, scopeMemoryPIDs   // the same, of an already walked tree
 //	cpuPressure() *float64                       // PSI "some" avg10; nil without PSI
 //	leaseCgroups(pid int, managed bool) map[string]bool
 //	cgroupStats(group string) map[string]int64   // nil once the group is gone

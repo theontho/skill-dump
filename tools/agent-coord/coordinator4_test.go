@@ -139,6 +139,7 @@ func TestMeasuredStatusShowsReservedAndMeasured(t *testing.T) {
 func TestMeasuredNestedLeaseIsTakenOutOfTheOuterOne(t *testing.T) {
 	f := newMfix(t)
 	outer, inner := f.pid(0), f.pid(1)
+	f.c.realTrees = false // a fake tree: Tick must not use the real walk cache
 	f.c.treePIDs = func(pid int) []int {
 		if pid == outer {
 			return []int{outer, inner}
