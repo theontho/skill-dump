@@ -622,11 +622,17 @@ apply_launchd() {
   domain=gui/$(id -u)
   for file in "${RELOAD_PLISTS[@]+"${RELOAD_PLISTS[@]}"}"; do
     "$LAUNCHCTL" bootout "$domain/${file%.plist}" >/dev/null 2>&1 || true
-    if "$LAUNCHCTL" bootstrap "$domain" "$LAUNCH_DIR/$file" >/dev/null 2>&1; then
-      log "reloaded ${file%.plist}"
-    else
-      warn "could not load $LAUNCH_DIR/$file"
-    fi
+    # bootout returns before launchd finishes removing the job, and a
+    # bootstrap in that window fails (error 5): retry for a few seconds.
+    local try=0
+    until "$LAUNCHCTL" bootstrap "$domain" "$LAUNCH_DIR/$file" >/dev/null 2>&1; do
+      if (( ++try >= 10 )); then
+        warn "could not load $LAUNCH_DIR/$file"
+        continue 2
+      fi
+      sleep 0.5
+    done
+    log "reloaded ${file%.plist}"
   done
 }
 
