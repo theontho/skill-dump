@@ -265,8 +265,9 @@ def publish(
     )
     destinations = {directory}
     if configured := project.get("efficiency", "repo_report_dir"):
-        dest = (project.checkout / configured).resolve()
-        if not dest.is_relative_to(project.checkout) or dest == project.checkout:
+        checkout = project.checkout.resolve()  # e.g. /var -> /private/var on macOS
+        dest = (checkout / configured).resolve()
+        if not dest.is_relative_to(checkout) or dest == checkout:
             raise ValueError(
                 "efficiency.repo_report_dir must be inside the project checkout"
             )
