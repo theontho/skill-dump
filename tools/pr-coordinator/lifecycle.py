@@ -9,7 +9,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
-from lifecycle_model import build, review_rounds, stamp, summarize, weekly_reviews
+from lifecycle_model import (
+    build,
+    instant,
+    review_rounds,
+    stamp,
+    summarize,
+    weekly_reviews,
+)
 from runtime import P, gh_argv, questions
 
 HERE = P.data
@@ -274,7 +281,7 @@ def collect():
         if pr
         and (
             pr["state"] == "OPEN"
-            or (pr["mergedAt"] and stamp(pr["mergedAt"]) >= now - 2 * DAY)
+            or (pr["mergedAt"] and instant(pr["mergedAt"]) >= now - 2 * DAY)
         )
     }
     since = datetime.fromtimestamp(now - 3 * DAY, timezone.utc).isoformat()
@@ -300,7 +307,7 @@ def collect():
         merged = stamp(pr["mergedAt"])
         settled = merged and now > merged + 600
         stable = 7 * DAY if settled else 240
-        finalized_after = merged + 600 if settled else 0
+        finalized_after = merged + 600 if merged and settled else 0
         runs = cache.get(
             f"branch:{n}:{branch}",
             stable,
@@ -323,15 +330,15 @@ def collect():
         recent = [
             r
             for r in runs
-            if stamp(r["created_at"]) >= now - 2 * DAY
-            and (not merged or stamp(r["created_at"]) <= merged)
+            if instant(r["created_at"]) >= now - 2 * DAY
+            and (not merged or instant(r["created_at"]) <= merged)
         ]
         # Check/status lookup is per observed head, not per constituent commit.
         heads = {r["head_sha"] for r in recent} | {pr["headRefOid"]}
         heads.update(
             c["oid"]
             for e in pr["events"]
-            if e.get("createdAt") and stamp(e["createdAt"]) >= now - 2 * DAY
+            if e.get("createdAt") and instant(e["createdAt"]) >= now - 2 * DAY
             for c in [e.get("afterCommit"), e.get("beforeCommit")]
             if c
         )

@@ -25,6 +25,7 @@ import store
 HERE = Path(__file__).resolve().parent
 _loader = importlib.machinery.SourceFileLoader("host_telemetry_cli", str(HERE / "host-telemetry"))
 _spec = importlib.util.spec_from_loader("host_telemetry_cli", _loader)
+assert _spec is not None
 cli = importlib.util.module_from_spec(_spec)
 _loader.exec_module(cli)
 
@@ -131,6 +132,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(extra, {"processes": 5000, "procs_running": 3, "procs_blocked": 1})
         self.assertEqual(len(cores_a), 2)
         split = lx.cpu_split(total_a, total_b)
+        assert split is not None
         # delta: user 600 nice 0 system 200 idle 100 iowait 100 => total 1000
         self.assertAlmostEqual(split["busy"], 80.0)
         self.assertAlmostEqual(split["usr"], 60.0)
@@ -150,12 +152,16 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(lx.parse_arcstats("name type data\nsize 4 42\n"), 42)
 
     def test_nvidia_line(self):
-        index, values = lx.parse_nvidia_line("0, 325.64, 64, 66, 30, 7016, 1935, 9501, 55, 0x0000000000000004, P2")
+        parsed = lx.parse_nvidia_line("0, 325.64, 64, 66, 30, 7016, 1935, 9501, 55, 0x0000000000000004, P2")
+        assert parsed is not None
+        index, values = parsed
         self.assertEqual(index, 0)
         self.assertEqual(values["pw"], 3256)
         self.assertEqual((values["t"], values["u"], values["mem"], values["sm"]), (64, 66, 7016, 1935))
         self.assertEqual((values["thr"], values["ps"]), (4, 2))
-        _, values = lx.parse_nvidia_line("1, [N/A], 40, 0, 0, 10, 210, 405, [Not Supported], 0x0, P8")
+        parsed = lx.parse_nvidia_line("1, [N/A], 40, 0, 0, 10, 210, 405, [Not Supported], 0x0, P8")
+        assert parsed is not None
+        _, values = parsed
         self.assertIsNone(values["pw"])
         self.assertIsNone(values["fan"])
         self.assertIsNone(lx.parse_nvidia_line("garbage"))
@@ -214,7 +220,7 @@ class PowerTests(unittest.TestCase):
             if os.geteuid() != 0:
                 (base / "class/powercap/intel-rapl:0/energy_uj").chmod(0)
                 blocked = power.Rapl(base)
-                self.assertIn("not readable", blocked.problem)
+                self.assertIn("not readable", blocked.problem or "")
                 self.assertEqual(blocked.sample(1.0), [])
 
     def test_apu_power_and_macos_telemetry(self):
@@ -335,6 +341,17 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(table.rows(), 3)
         self.assertEqual(store.series(table, "cpu"), ([DAY + 10, DAY + 11], [1.0, 2.0]))
         self.assertEqual(store.series(table, "t.cpu"), ([DAY + 13], [70.0]))
+
+    def test_writer_reopens_after_close_on_the_same_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = store.RawWriter(root, {"host": "h", "interval": "1"})
+            writer.write(DAY + 10, ("cpu/10",), [10], None, now=0)
+            writer.close()
+            self.assertIsNone(writer.write(DAY + 11, ("cpu/10",), [20], None, now=1))
+            writer.close()
+            table = store.read_file(root / "raw/2026-12-05.csv")
+        self.assertEqual(store.series(table, "cpu"), ([DAY + 10, DAY + 11], [1.0, 2.0]))
 
     def test_archive_roundtrip_with_gaps(self):
         table = table_from([[DAY, 5, None], [DAY + 1, 7, 3000], [DAY + 2, None, 2990], [DAY + 3, -4, None]])

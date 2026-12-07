@@ -11,6 +11,7 @@ import sys
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Callable, TypeVar
 from uuid import uuid4
 
 CODE = Path(__file__).resolve().parent
@@ -251,7 +252,10 @@ def cli(*args):
     ]
 
 
-def load(path, default):
+T = TypeVar("T")
+
+
+def load(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -283,7 +287,7 @@ def locked(name, *, wait=True, data=None):
         yield
 
 
-def questions(update, *, agent=False):
+def questions(update: Callable[[Any], T], *, agent: bool = False) -> T:
     """Update a question queue under lock; returning None leaves it unchanged."""
     name = "agent_questions.json" if agent else "questions.json"
     with locked(name + ".lock"):

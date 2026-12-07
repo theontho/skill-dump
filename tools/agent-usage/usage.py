@@ -6,6 +6,7 @@ import re
 import subprocess
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 COUNTS = (
     "calls",
@@ -54,7 +55,9 @@ def estimate(record, rates):
 
 
 def summarize(rows):
-    totals = {key: sum(row.get(key, 0) for row in rows) for key in COUNTS}
+    totals: dict[str, Any] = {
+        key: sum(row.get(key, 0) for row in rows) for key in COUNTS
+    }
     sizes: Counter[str] = Counter()
     for row in rows:
         sizes.update(row.get("prompt_histogram", {}))

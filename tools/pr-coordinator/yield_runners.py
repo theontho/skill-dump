@@ -10,6 +10,7 @@ import json
 import subprocess
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from landing import json_gh
 from runtime import P, atomic_text, cli, gh_argv, load, save
@@ -49,7 +50,12 @@ def record_runner_usage(runs_jobs, priority_branches):
     """Store hosted runner usage (running/waiting jobs by OS and by kind) in state.json for the dashboard."""
     import fcntl
 
-    usage = {"running": {}, "waiting": {}, "by_kind": {}, "oldest_wait_min": {}}
+    usage: dict[str, Any] = {
+        "running": {},
+        "waiting": {},
+        "by_kind": {},
+        "oldest_wait_min": {},
+    }
     now = datetime.now(timezone.utc)
     for run, jobs in runs_jobs:
         kind = (

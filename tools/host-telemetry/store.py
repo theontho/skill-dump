@@ -359,14 +359,18 @@ class RawWriter:
             words = " ".join(f"{k}={v}" for k, v in self.header.items())
             stream.write(f"#ht1 {words}\n".encode())
         self.stream, self.day, self.specs, self.meta_json = stream, day, None, None
+        return stream
 
     def write(self, timestamp: int, specs: tuple, values: list, meta: dict | None = None, now=None):
         """Append one sample; returns the previous day when the day rolled over."""
         rolled = None
         day = day_of(timestamp)
+        stream = self.stream
         if day != self.day:
             rolled = self.day
-            self._open(day)
+            stream = self._open(day)
+        elif stream is None:  # written again after close()
+            stream = self._open(day)
         out = []
         if meta is not None:
             encoded = json.dumps(meta, separators=(",", ":"), sort_keys=True)
@@ -377,8 +381,8 @@ class RawWriter:
             out.append("#cols t," + ",".join(specs) + "\n")
             self.specs = specs
         out.append(f"{timestamp}," + ",".join("" if v is None else str(v) for v in values) + "\n")
-        self.stream.write("".join(out).encode())
-        self.stream.flush()  # survives a process crash; fsync below survives a reset
+        stream.write("".join(out).encode())
+        stream.flush()  # survives a process crash; fsync below survives a reset
         now = now if now is not None else timestamp
         if now - self.last_sync >= self.fsync_seconds:
             self.sync(now)

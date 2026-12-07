@@ -96,7 +96,9 @@ class StackLanding(unittest.TestCase):
             if "mergeQueue(branch:" in args[3]:
                 row = {"mergeQueue": {"id": "queue"} if self.queue_configured else None}
             else:
-                n = int(re.search(r"pullRequest\(number:(\d+)\)", args[3])[1])
+                match = re.search(r"pullRequest\(number:(\d+)\)", args[3])
+                assert match is not None
+                n = int(match[1])
                 row = {
                     "pullRequest": self.review(
                         next(

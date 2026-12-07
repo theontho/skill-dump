@@ -333,12 +333,19 @@ def wait_merged_or_removed(n, head, since, active=lambda: True):
 
 def settled_head(n, expected, attempts=5, pause=30):
     """The PR head, giving GitHub time to report our own just-pushed head before calling it foreign."""
-    head = pr_info(n)["headRefOid"]
+
+    def read():
+        info = pr_info(n)
+        return info["headRefOid"] if info else None
+
+    head = read()
     for _ in range(attempts):
         if head == expected:
             break
         time.sleep(pause)
-        head = pr_info(n)["headRefOid"]
+        head = read()
+    if head is None:
+        raise RuntimeError("could not read PR state")
     return head
 
 
@@ -454,7 +461,7 @@ def refresh(n, wt, branch, *, active=lambda: True, draft_head=None):
         )
     gate = P.command("landing", "quick_gate", worktree=wt, pr=n)
     quick = existing_tests(wt)
-    code, out = 0, ""
+    code, out, log = 0, "", ""
     if gate and (quick or not QUICK_TESTS):
         host = P.get("landing", "quick_host")
         if host:

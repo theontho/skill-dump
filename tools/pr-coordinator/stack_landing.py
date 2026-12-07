@@ -18,7 +18,8 @@ class StackError(RuntimeError):
     pass
 
 
-def api(path, *args, timeout=30):
+def api(path, *args, timeout: float = 30):
+    result = None
     try:
         endpoint = f"repos/{P.repo}" + (f"/{path}" if path else "")
         result = gh(
@@ -54,7 +55,7 @@ def api(path, *args, timeout=30):
                 raise
             body = {"message": result.stderr.strip() or f"HTTP {status}"}
     except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
-        diagnostic = result.stderr.strip() if "result" in locals() else str(exc)
+        diagnostic = result.stderr.strip() if result is not None else str(exc)
         raise StackError(f"{path}: {diagnostic or 'invalid HTTP response'}") from exc
     return status, headers, body
 
@@ -174,7 +175,7 @@ def merge(pr, head, stack, action, method, *, preflight):
         "prefix": [row["number"] for row in stack.prefix],
     }
 
-    def record(state, text, uuid=None, not_before=0):
+    def record(state, text, uuid=None, not_before: float = 0):
         save(
             path,
             {

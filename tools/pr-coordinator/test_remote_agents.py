@@ -10,6 +10,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 from uuid import uuid4
 
@@ -450,7 +451,7 @@ class WindowsAgents(unittest.TestCase):
 
     def test_verification_refuses_missing_zero_reused_foreign_or_other_users_pids(self):
         self.assertTrue(win.verified(running()))
-        for bad in (
+        bad_records: tuple[dict[str, Any], ...] = (
             {"pid": 0},
             {"pid": None},
             {"pid": -4},
@@ -462,7 +463,8 @@ class WindowsAgents(unittest.TestCase):
             {"cmdline_match": "true"},
             {"owner_match": False},  # another account's process
             {"owner_match": None},
-        ):
+        )
+        for bad in bad_records:
             self.assertFalse(win.verified(running(**bad)), bad)
         self.assertFalse(win.verified({"name": "a1"}))
 

@@ -886,12 +886,11 @@ def call(host, script, *, passthrough=False, timeout=60, **args):
             continue
         try:
             text = base64.b64decode(payload, validate=True).decode("utf-8")
-            value = json.loads(text) if kind == "PRCOORD-OK" else text
+            if kind == "PRCOORD-OK":
+                return json.loads(text)
         except (ValueError, UnicodeDecodeError) as exc:
             raise WindowsAgentError("unexpected reply from the host") from exc
-        if kind == "PRCOORD-ERROR":
-            raise WindowsAgentError(value)
-        return value
+        raise WindowsAgentError(text)
     raise WindowsAgentError(
         "; ".join(stderr_lines(err)[-3:]) or f"no reply from {host}"
     )

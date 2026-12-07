@@ -22,7 +22,10 @@ from collect_linux import AGENT_NAMES, BUSY_CORE_PERCENT, SLOW_EVERY, agent_kind
 POWER_EVERY = 60
 IF_EVERY = 300
 
-if sys.platform == "darwin":  # the pure parsers below are tested on Linux too
+# The pure parsers below are tested on Linux too. A plain flag rather than a
+# sys.platform test keeps the type checker analysing this module on Linux.
+MACOS = sys.platform == "darwin"
+if MACOS:
     _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     _libc.mach_host_self.restype = ctypes.c_uint
     _libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
@@ -246,6 +249,7 @@ class IostatReader:
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                     text=True, bufsize=1,
                 )
+                assert self.process.stdout is not None  # stdout=PIPE
                 disks: list[str] = []
                 first = True
                 for line in self.process.stdout:
