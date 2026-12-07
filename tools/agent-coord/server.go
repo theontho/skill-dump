@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"sync"
 	"syscall"
@@ -186,7 +187,70 @@ func answer(line []byte, coordinator *Coordinator, token string, shutdown func()
 			reply = map[string]any{"error": fmt.Sprintf("bad request: %v", r)}
 		}
 	}()
+	op := str(req["op"])
+	requests.count(op)
+	if op == "profile" {
+		return profile(coordinator, req)
+	}
 	return coordinator.Handle(req)
+}
+
+// requests counts requests by op, for profile.
+var requests = &opCounter{counts: map[string]int64{}}
+
+type opCounter struct {
+	sync.Mutex
+	counts map[string]int64
+}
+
+func (o *opCounter) count(op string) {
+	o.Lock()
+	o.counts[op]++
+	o.Unlock()
+}
+
+func (o *opCounter) snapshot() map[string]int64 {
+	o.Lock()
+	defer o.Unlock()
+	out := map[string]int64{}
+	for k, v := range o.counts {
+		out[k] = v
+	}
+	return out
+}
+
+// profile writes a CPU profile of the next "seconds" (1-300, default 30) to
+// the state directory and returns its path with the requests by op that
+// arrived meanwhile. It runs outside the coordinator's lock.
+func profile(c *Coordinator, req map[string]any) map[string]any {
+	seconds := 30.0
+	if v, ok := req["seconds"].(float64); ok {
+		seconds = v
+	}
+	if seconds < 1 || seconds > 300 {
+		return map[string]any{"error": "seconds must be 1-300"}
+	}
+	path := filepath.Join(filepath.Dir(c.stateFile), fmt.Sprintf("cpu-%d.pprof", time.Now().Unix()))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return map[string]any{"error": err.Error()}
+	}
+	defer f.Close()
+	if err := pprof.StartCPUProfile(f); err != nil {
+		os.Remove(path)
+		return map[string]any{"error": err.Error()}
+	}
+	before := requests.snapshot()
+	time.Sleep(time.Duration(seconds * float64(time.Second)))
+	pprof.StopCPUProfile()
+	after := requests.snapshot()
+	counts := map[string]any{}
+	for op, n := range after {
+		if d := n - before[op]; d > 0 && op != "profile" {
+			counts[op] = float64(d)
+		}
+	}
+	return map[string]any{"path": path, "seconds": seconds, "requests": counts}
 }
 
 func writeEndpoint(path string, data map[string]any) error {
