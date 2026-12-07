@@ -857,15 +857,6 @@ func (g *commandMemoryGuard) geminiWorkers(cli int, processes map[int]agentProce
 
 func identity(pid int, start string) string { return strconv.Itoa(pid) + ":" + start }
 
-func sortedKeys(set map[int]bool) []int {
-	out := make([]int, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Ints(out)
-	return out
-}
-
 func (g *commandMemoryGuard) Sample(protected map[int]bool) []GuardHit {
 	if g.limit == 0 {
 		return nil
