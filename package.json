@@ -13,7 +13,7 @@
     "skills:install:copilot": "npx skills add . --skill '*' --agent github-copilot --full-depth -y",
     "skills:install:codex": "npx skills add . --skill '*' --agent codex --full-depth -y",
     "skills:install:all": "npx skills add . --skill '*' --agent '*' --full-depth -y",
-    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:telemetry && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && npm run tools:test:go && cd tools/agent-coord && python3 -m unittest -q test_agent_coord test_lease_caps",
+    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:telemetry && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && npm run tools:test:go",
     "tools:test:wait": "cd tools/agent-wait && python3 -m unittest -q test_agent_wait",
     "tools:test:cdp": "cd tools/cdp-session && python3 -m unittest -q test_cdp_session",
     "tools:test:worktree-cleanup": "cd tools/worktree-cleanup && python3 -m pytest -q",

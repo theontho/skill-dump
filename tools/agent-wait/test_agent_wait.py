@@ -13,9 +13,35 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1]
 WAIT = TOOLS / "agent-wait/agent-wait"
-COORD = TOOLS / "agent-coord/agent_coord.py"
+COORD_SRC = TOOLS / "agent-coord"
 LINUX = sys.platform.startswith("linux")
 WINDOWS = sys.platform == "win32"
+
+
+_COORD = None
+
+
+def coord_binary():
+    """Build the Go agent-coord once per test run."""
+    global _COORD
+    if _COORD is None:
+        if not shutil.which("go"):
+            raise unittest.SkipTest("go is needed to build agent-coord")
+        out = Path(tempfile.mkdtemp(prefix="agent-coord-"))
+        _COORD = out / "agent-coord"
+        subprocess.run(
+            ["go", "build", "-o", str(_COORD), "."],
+            cwd=COORD_SRC,
+            env={**os.environ, "CGO_ENABLED": "0"},
+            check=True,
+            timeout=300,
+        )
+    return _COORD
+
+
+def tearDownModule():
+    if _COORD is not None:
+        shutil.rmtree(_COORD.parent, ignore_errors=True)
 
 
 class WaitTest(unittest.TestCase):
@@ -38,10 +64,11 @@ class WaitTest(unittest.TestCase):
             self.env["PATH"] += os.pathsep + str(Path(sys.executable).parent)
             self.env["PYTHONHOME"] = sys.base_prefix
         if LINUX:
-            (self.root / "agent-coord").symlink_to(COORD)
+            coord = coord_binary()
+            (self.root / "agent-coord").symlink_to(coord)
             log = (self.root / "service.log").open("w")
             self.addCleanup(log.close)
-            self.spawn([sys.executable, COORD, "serve"], stdout=log, stderr=log)
+            self.spawn([str(coord), "serve"], stdout=log, stderr=log)
             self.until(lambda: (self.root / "runtime/sock").exists())
 
     def spawn(self, argv, **options):
@@ -83,7 +110,7 @@ class WaitTest(unittest.TestCase):
 
     def coord(self, *args):
         return subprocess.check_output(
-            [sys.executable, COORD, *args],
+            [str(coord_binary()), *args],
             cwd=self.root,
             env=self.env,
             text=True,
