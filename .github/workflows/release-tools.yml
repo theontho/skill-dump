@@ -3,8 +3,9 @@ name: Release tools
 # Cross-compiles each tool's RELEASE_BINS (Go programs) into a GitHub release
 # tagged TOOL-<source hash>, which `skill-dump install` downloads. A release
 # whose tag exists is never rebuilt: the tag names the exact Go sources.
-# Run it by hand (workflow_dispatch) on a branch to publish a release before
-# merging, so hosts that update right after the merge find their binary.
+# To publish a release before merging (so hosts that update right after the
+# merge find their binary), run it by hand on the branch (workflow_dispatch);
+# GitHub allows that only once this file is on the default branch.
 
 on:
   push:
