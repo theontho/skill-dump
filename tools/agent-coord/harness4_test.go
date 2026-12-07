@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"testing"
 )
 
@@ -154,8 +153,6 @@ func (f *mfix) ended(c *Coordinator) []map[string]any {
 	return out
 }
 
-func itoa(n int) string { return strconv.Itoa(n) }
-
 // growthModel is an independent restatement of the growth allowance, for
 // the simulations; expected < 0 means no label ceiling.
 func growthModel(size, use, peak int64, ramping bool, expected int64, hasExpected bool) int64 {
@@ -260,7 +257,7 @@ func counters(usage int64, extra ...map[string]int64) map[string]int64 {
 	return out
 }
 
-func near(t *testing.T, got, want, delta float64, msg ...any) {
+func assertNear(t *testing.T, got, want, delta float64, msg ...any) {
 	t.Helper()
 	if math.Abs(got-want) > delta {
 		t.Fatalf("got %v, want %v ± %v %v", got, want, delta, msg)

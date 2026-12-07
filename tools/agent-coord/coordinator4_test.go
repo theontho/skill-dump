@@ -66,7 +66,7 @@ func TestMeasuredLabelHistoryCountsGrowthToItsPeak(t *testing.T) {
 	// Each may grow to 9G x 1.15 = 10.35G: 2.35G; 21 - 7.05 - 4 - 6.2 = 3.75G,
 	// even though the leases are young.
 	room, _, _ := f.c.memRoom(nil)
-	near(t, float64(room)/float64(GiB), 21-3*2.35-4-6.2, 0.01)
+	assertNear(t, float64(room)/float64(GiB), 21-3*2.35-4-6.2, 0.01)
 	assertEq(t, f.ask(3, 3*GiB, false, nil)["state"], any("granted"))
 	// A lease that goes past its label's peaks loses the history credit.
 	f.use[f.pid(0)] = 11 * GiB
@@ -130,7 +130,7 @@ func TestMeasuredStatusShowsReservedAndMeasured(t *testing.T) {
 	mm := status["measured_mem"].(map[string]any)
 	assertEq(t, mm["used"].(int64), 15*GiB)
 	assertEq(t, mm["growth"].(int64), trunc(16.5*float64(GiB)))
-	near(t, float64(mm["free"].(int64))/float64(GiB), 12.3, 0.01)
+	assertNear(t, float64(mm["free"].(int64))/float64(GiB), 12.3, 0.01)
 	lease := status["leases"].([]map[string]any)[0]
 	assertEq(t, lease["mem_used"].(int64), 5*GiB)
 	assertEq(t, lease["mem_peak"].(int64), 5*GiB)
@@ -560,7 +560,7 @@ func TestJobRecordCarriesCgroupCountersAndWindowPeak(t *testing.T) {
 	assertEq(t, rec["src"], any("cg"))
 	assertEq(t, rec["cu"], any(7.5))
 	assertEq(t, rec["cs"], any(2.5))
-	near(t, rec["ca"].(float64), 1.0, 0.05)
+	assertNear(t, rec["ca"].(float64), 1.0, 0.05)
 	assertEq(t, rec["cp"], any(2.0))
 	got = []any{rec["mp"], rec["ok"], rec["oo"], rec["rb"], rec["wb"]}
 	want = []any{gib(3), 0.0, 0.0, 10.0, 20.0}
@@ -618,7 +618,7 @@ func TestJobHoldFallsBackToTreeCPUTime(t *testing.T) {
 	if !reflect.DeepEqual(got, []any{"tree", 1.0, 12.0, 2.0}) {
 		t.Fatal(got)
 	}
-	near(t, rec["ca"].(float64), 2.0, 0.05)
+	assertNear(t, rec["ca"].(float64), 2.0, 0.05)
 }
 
 func TestJobExitCodesCountAsCrashSignalsOnlyForKnownOnes(t *testing.T) {
@@ -861,7 +861,7 @@ func TestJobLearnedClaimAdmitsALabelThatUsesLessThanItAsks(t *testing.T) {
 	f.setBusy(6)
 	r := f.ask(4, m("label", "build"))
 	assertEq(t, f.poll(r), "granted")
-	near(t, f.c.reservedCPU(f.c.State.Leases), 1.15, 1e-7)
+	assertNear(t, f.c.reservedCPU(f.c.State.Leases), 1.15, 1e-7)
 	assertEq(t, f.ask(4, m("label", "unknown"))["state"], any("waiting"))
 }
 
@@ -886,7 +886,7 @@ func TestJobLearnedClaimNeedsEnoughLongRunsAndSkipsGuaranteedLeases(t *testing.T
 	if !ok {
 		t.Fatal("no learned claim for another agent")
 	}
-	near(t, v, 1.15, 1e-7)
+	assertNear(t, v, 1.15, 1e-7)
 	f.c = f.make(Options{LearnedCPU: ptr(false)})
 	if v, ok := f.c.learnedCores(&Lease{Label: "build", Agent: "a"}); ok {
 		t.Fatal(v)

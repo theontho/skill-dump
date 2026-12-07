@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -275,5 +276,39 @@ func TestProcessStartAndTreeOfThisProcess(t *testing.T) {
 	}
 	if cpuPressure() == nil {
 		t.Log("no PSI on this host")
+	}
+}
+
+func TestScopeMemoryReadsUnreclaimableUse(t *testing.T) {
+	root := t.TempDir()
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proc, cgroups := filepath.Join(root, "proc"), filepath.Join(root, "cgroup")
+	write(filepath.Join(proc, "1", "task", "1", "children"), "2\n")
+	write(filepath.Join(proc, "1", "cgroup"), "0::/user.slice/app.slice/agent-shell.scope\n")
+	write(filepath.Join(proc, "2", "cgroup"), "0::/user.slice/app.slice/agent-coord-L3-99.scope\n")
+	scope := filepath.Join(cgroups, "user.slice", "app.slice", "agent-coord-L3-99.scope")
+	write(filepath.Join(scope, "memory.current"), fmt.Sprintf("%d\n", 10*GiB))
+	write(filepath.Join(scope, "memory.stat"),
+		fmt.Sprintf("anon %d\nfile %d\nshmem %d\nslab_reclaimable %d\n", 6*GiB, 4*GiB, GiB, GiB/2))
+	write(filepath.Join(scope, "memory.swap.current"), "0\n")
+	write(filepath.Join(scope, "memory.peak"), fmt.Sprintf("%d\n", 12*GiB))
+	oldProc, oldCgroup := procRoot, CgroupRoot
+	procRoot, CgroupRoot = proc, cgroups
+	t.Cleanup(func() { procRoot, CgroupRoot = oldProc, oldCgroup })
+
+	use, peak, ok := scopeMemory(1)
+	if !ok || use != 10*GiB-3*GiB-GiB/2 || peak == nil || *peak != 12*GiB {
+		t.Fatalf("use %d, peak %v, ok %v", use, peak, ok)
+	}
+	if _, _, ok := scopeMemory(3); ok {
+		t.Fatal("a pid outside any run scope reported scope memory")
 	}
 }
