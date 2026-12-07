@@ -154,6 +154,11 @@ class Project:
         self.priority = self.get("labels", "priority", "priority")
         self.hands_off = self.get("labels", "hands_off", "hands-off")
         self.land_asap = self.get("labels", "land_asap", "land-asap")
+        self.creator_only = self.get("labels", "creator_only", "creator-only")
+        if not isinstance(self.creator_only, str):
+            raise ValueError(
+                f"invalid labels.creator_only: expected a string, got {type(self.creator_only).__name__}"
+            )
         self.cert_prefix = self.get("certification", "status_prefix", "local-ci/")
 
     def get(self, section, key, default=None):

@@ -7,7 +7,10 @@ infrastructure loss; file a flake issue for any rerun-only pass.
 For explicit multi-machine coordination (landing a PR backlog, then working
 the issue queue across machines), use the `pr-coordinator` skill and
 `pr-coord --project PROJECT status`. After the backlog lands, keep going on the
-issue queue and keep every machine staffed; an empty PR list is not the end. Do not start landing automation
+issue queue and keep every machine staffed; an empty PR list is not the end.
+Skip open issues labelled `creator-only` (configurable via `[labels] creator_only`)
+unless signed in as the issue's author; if the signed-in login cannot be
+determined, skip them. Do not start landing automation
 without owner authorization. Keep checkout, host, and CI policy in the private
 project config; keep snapshots and logs in the separate state directory.
 

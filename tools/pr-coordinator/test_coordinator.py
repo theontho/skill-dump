@@ -603,6 +603,151 @@ fi
         self.age_supervisor_heartbeat(minutes=31)
         self.assertEqual(len(collect_messages()), 2)
 
+    def test_supervisor_idle_skips_foreign_and_unknown_creator_only_issues(self):
+        from runtime import save
+
+        self.idle_project()
+        self.command("agent", "supervisor", "heartbeat")
+        self.age_supervisor_heartbeat(minutes=30)
+        save(
+            self.data / "state.json",
+            {
+                "hosts_observed_at": time.time(),
+                "hosts": {"worker": {"reachable": True}},
+            },
+        )
+        user_calls = self.root / "user-calls"
+
+        def collect_messages():
+            self.command("event-collect", "--once")
+            return [
+                row["message"]
+                for row in json.loads((self.data / "events_journal.json").read_text())[
+                    "events"
+                ]
+            ]
+
+        # Foreign author, missing author, and parked own-author issues are all skipped,
+        # and `gh api user --jq .login` is queried only once per process.
+        self.fake_gh(f"""
+if [ "$1" = issue ]; then
+  case " $* " in
+    *' --json number,state,labels,author '*)
+      printf '[{{"number":1,"state":"OPEN","labels":[{{"name":"creator-only"}}],"author":{{"login":"someone-else"}}}},
+        {{"number":2,"state":"OPEN","labels":[{{"name":"Creator-Only"}}],"author":null}},
+        {{"number":3,"state":"OPEN","labels":[{{"name":"creator-only"}},{{"name":"check-later"}}],"author":{{"login":"me"}}}}]\\n' ;;
+    *) exit 1 ;;
+  esac
+elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
+  printf 'x\\n' >> {json.dumps(str(user_calls))}
+  printf 'me\\n'
+fi
+""")
+        self.assertEqual(collect_messages(), [])
+        self.assertEqual(user_calls.read_text().splitlines(), ["x"])
+
+        # Unknown signed-in login fails safe and skips creator-only issues.
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}}]\\n'
+elif [ "$1" = api ] && [ "$2" = user ]; then
+  exit 1
+fi
+""")
+        self.assertEqual(collect_messages(), [])
+
+        # Unknown login skips creator-only issues without hiding later normal issues.
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":10,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"me"}},
+    {"number":11,"state":"OPEN","labels":[],"author":{"login":"someone-else"}}]\\n'
+elif [ "$1" = api ] && [ "$2" = user ]; then
+  exit 1
+fi
+""")
+        messages = collect_messages()
+        self.assertEqual(len(messages), 1)
+        self.assertIn("#11", messages[0])
+
+        # Own signed-in login (case-insensitive) makes a creator-only issue eligible.
+        self.command("agent", "supervisor", "heartbeat")
+        self.age_supervisor_heartbeat(minutes=31)
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":12,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}},
+    {"number":13,"state":"OPEN","labels":[{"name":"Creator-Only"}],"author":{"login":"Me"}}]\\n'
+elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
+  printf 'me\\n'
+fi
+""")
+        messages = collect_messages()
+        self.assertEqual(len(messages), 2)
+        self.assertIn("#13", messages[1])
+
+    def test_supervisor_idle_respects_configured_creator_only_label(self):
+        from runtime import save
+
+        self.idle_project()
+        with self.config.open("a") as config:
+            config.write('\n[labels]\ncreator_only = "author-only"\n')
+        self.command("agent", "supervisor", "heartbeat")
+        self.age_supervisor_heartbeat(minutes=30)
+        save(
+            self.data / "state.json",
+            {
+                "hosts_observed_at": time.time(),
+                "hosts": {"worker": {"reachable": True}},
+            },
+        )
+
+        def collect_messages():
+            self.command("event-collect", "--once")
+            return [
+                row["message"]
+                for row in json.loads((self.data / "events_journal.json").read_text())[
+                    "events"
+                ]
+            ]
+
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":21,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"other"}}]\\n'
+elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
+  printf 'me\\n'
+fi
+""")
+        self.assertEqual(collect_messages(), [])
+
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":22,"state":"OPEN","labels":[{"name":"author-only"}],"author":{"login":"me"}}]\\n'
+elif [ "$1" = api ] && [ "$2" = user ] && [ "$3" = --jq ] && [ "$4" = .login ]; then
+  printf 'me\\n'
+fi
+""")
+        messages = collect_messages()
+        self.assertEqual(len(messages), 1)
+        self.assertIn("#22", messages[0])
+
+        self.command("agent", "supervisor", "heartbeat")
+        self.age_supervisor_heartbeat(minutes=31)
+        self.fake_gh("""
+if [ "$1" = issue ]; then
+  printf '[{"number":23,"state":"OPEN","labels":[{"name":"creator-only"}],"author":{"login":"other"}}]\\n'
+fi
+""")
+        messages = collect_messages()
+        self.assertEqual(len(messages), 2)
+        self.assertIn("#23", messages[1])
+
+        bad_config = self.root / "bad-creator-only.toml"
+        bad_config.write_text(
+            '[github]\nrepo = "example/gadgets"\nowner = "owner"\n'
+            "[labels]\ncreator_only = 42\n"
+        )
+        with self.assertRaisesRegex(ValueError, "invalid labels.creator_only"):
+            Project("gadgets", config_file=bad_config, data_dir=self.data)
+
     def test_owner_resume_records_long_gap_without_reading_chat(self):
         import dashboard
 
