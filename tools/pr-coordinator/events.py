@@ -1,7 +1,6 @@
 """Wait for a batch of main failures, queue drops, questions, or idle hosts."""
 
 import argparse
-import functools
 import json
 import os
 import subprocess
@@ -177,8 +176,14 @@ def idle_hosts(state, project, *, now):
     return events
 
 
-@functools.lru_cache(maxsize=1)
+_SIGNED_IN_LOGIN = None
+
+
 def signed_in_login():
+    # Cache only a successful lookup so a transient gh failure is retried.
+    global _SIGNED_IN_LOGIN
+    if _SIGNED_IN_LOGIN is not None:
+        return _SIGNED_IN_LOGIN
     try:
         login = gh("api", "user", "--jq", ".login").strip()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -186,7 +191,8 @@ def signed_in_login():
         return None
     if not login or login == "null" or any(ch.isspace() for ch in login):
         return None
-    return login.casefold()
+    _SIGNED_IN_LOGIN = login.casefold()
+    return _SIGNED_IN_LOGIN
 
 
 def eligible_issue():
