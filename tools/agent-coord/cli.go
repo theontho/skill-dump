@@ -22,7 +22,8 @@ QUOTA
       Exit 0 if a lease that size would start now, else 1 with the reason.
   agent-coord run [--io] [--cores N] [--mem SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
-                  [--detach --unit NAME] [--shared-tmp] [--core-dumps] -- CMD ...
+                  [--detach --unit NAME] [--shared-tmp] [--core-dumps]
+                  [--notify-on-fail AGENT|all] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
@@ -33,7 +34,8 @@ QUOTA
       give its tools that many threads. The lease ends when CMD exits.
       CMD gets a private TMPDIR (also TMP, TEMP), removed when the lease ends
       however it ends (--shared-tmp: keep the usual temp directory), and runs
-      without core dumps (--core-dumps: allow them).
+      without core dumps (--core-dumps: allow them). --notify-on-fail sends
+      AGENT (or all) a message when CMD fails or is killed.
   agent-coord hold [--io] [--cores N] [--mem SIZE] --label TEXT
                    [--pid PID] [--pidfile PATH] [--unit NAME] [--exclusive]
       Register a job that is already running (no waiting: it is running),
@@ -197,6 +199,7 @@ type Args struct {
 	Agent, Action string
 
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
+	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
 
 	Cores         *float64
@@ -375,6 +378,7 @@ func optionsFor(action string) ([]option, []string) {
 				strOpt("--managed-unit", func(a *Args) *string { return &a.ManagedUnit }),
 				flagOpt("--shared-tmp", func(a *Args) *bool { return &a.SharedTmp }),
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
+				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
 			)
 		}
 	case "status", "poll":
