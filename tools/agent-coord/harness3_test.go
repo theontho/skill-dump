@@ -5,7 +5,6 @@ package main
 
 import (
 	"os/exec"
-	"strings"
 	"testing"
 )
 
@@ -72,14 +71,6 @@ func (f *fixture) check(req map[string]any) bool {
 func (f *fixture) status() reply { return f.c.Handle(m("op", "status")) }
 
 func statusLeases(r reply) []map[string]any { return r["leases"].([]map[string]any) }
-
-func assertContains(t *testing.T, s any, sub string) {
-	t.Helper()
-	str, _ := s.(string)
-	if !strings.Contains(str, sub) {
-		t.Fatalf("%q does not contain %q", s, sub)
-	}
-}
 
 func assertError(t *testing.T, r reply) {
 	t.Helper()
