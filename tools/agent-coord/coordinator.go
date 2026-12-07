@@ -123,6 +123,10 @@ type Coordinator struct {
 	peakOwn   map[string]float64
 
 	footprints map[int]int64 // per admission pass
+	// Real hooks only: each pid's footprint as the last tick (or the first
+	// pass to need it) read it, so admission after every request reuses the
+	// tick's reading instead of re-reading /proc for every leased process.
+	measured map[int]stampedFootprint
 
 	cpuSample     *cpuSample
 	measuredCores map[string]float64
@@ -213,7 +217,20 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	// thread's children file, and on macOS the whole process table).
 	c.walks = &walkCache{walk: treePIDs}
 	if c.footprint == nil {
-		c.footprint = func(pid int) int64 { return footprintPIDs(c.walks.tree(pid)) }
+		c.measured = map[int]stampedFootprint{}
+		c.footprint = func(pid int) int64 {
+			v := footprintPIDs(c.walks.tree(pid))
+			now := time.Now()
+			c.walks.mu.Lock()
+			for p, m := range c.measured {
+				if now.Sub(m.at).Seconds() >= FootprintReuse {
+					delete(c.measured, p)
+				}
+			}
+			c.measured[pid] = stampedFootprint{now, v}
+			c.walks.mu.Unlock()
+			return v
+		}
 	}
 	if c.cpuSeconds == nil {
 		c.cpuSeconds = func(pid int) (float64, bool) { return cpuSecondsPIDs(c.walks.tree(pid)) }
@@ -1108,4 +1125,29 @@ func (w *walkCache) tree(pid int) []int {
 	}
 	w.trees[pid] = walked{now, pids}
 	return pids
+}
+
+type stampedFootprint struct {
+	at    time.Time
+	bytes int64
+}
+
+// FootprintReuse is how long admission reuses a measured footprint; ticks
+// refresh it well within that.
+const FootprintReuse = 5.0
+
+// recentFootprint is pid's footprint from the last FootprintReuse seconds,
+// if real hooks measured one.
+func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
+	if c.measured == nil {
+		return 0, false
+	}
+	c.walks.mu.Lock()
+	defer c.walks.mu.Unlock()
+	m, ok := c.measured[pid]
+	if !ok || time.Since(m.at).Seconds() >= FootprintReuse {
+		delete(c.measured, pid)
+		return 0, false
+	}
+	return m.bytes, true
 }
