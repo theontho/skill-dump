@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type signalled struct {
@@ -310,5 +311,52 @@ func TestScopeMemoryReadsUnreclaimableUse(t *testing.T) {
 	}
 	if _, _, ok := scopeMemory(3); ok {
 		t.Fatal("a pid outside any run scope reported scope memory")
+	}
+}
+
+// A fake QEMU guest under procRoot, started at start.
+func fakeGuest(t *testing.T, pid, name, start string) {
+	t.Helper()
+	writeFile(t, filepath.Join(procRoot, pid, "cmdline"), "/usr/bin/qemu-system-x86_64\x00-name\x00"+name+",process=x\x00")
+	writeFile(t, filepath.Join(procRoot, pid, "stat"), pid+" (qemu) S 1 "+pid+strings.Repeat(" 0", 16)+" "+start+" 0 0")
+}
+
+func TestMeasureVMsScansForNewGuestsOnlyEveryInterval(t *testing.T) {
+	setConst(t, &procRoot, t.TempDir())
+	setConst(t, &VMScanEvery, time.Hour)
+	t.Cleanup(func() { vmScan.at, vmScan.guests, vmScan.starts = time.Time{}, nil, nil })
+	vmScan.at = time.Time{}
+	names := func(vms []VM) string {
+		out := []string{}
+		for _, v := range vms {
+			out = append(out, v.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	fakeGuest(t, "4242", "win11", "100")
+	writeFile(t, filepath.Join(procRoot, "4300", "cmdline"), "/usr/bin/bash\x00")
+	if got := names(measureVMs(0)); got != "win11" {
+		t.Fatalf("first scan: %q", got)
+	}
+	// A new guest is not looked for until the interval passes...
+	fakeGuest(t, "4343", "ubuntu", "200")
+	if got := names(measureVMs(0)); got != "win11" {
+		t.Fatalf("rescanned early: %q", got)
+	}
+	// ...unless a known guest exits (or its pid is reused): rescan at once.
+	fakeGuest(t, "4242", "win11", "101")
+	if got := names(measureVMs(0)); got != "ubuntu,win11" && got != "win11,ubuntu" {
+		t.Fatalf("after pid reuse: %q", got)
+	}
+	if err := os.RemoveAll(filepath.Join(procRoot, "4343")); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(measureVMs(0)); got != "win11" {
+		t.Fatalf("after exit: %q", got)
+	}
+	fakeGuest(t, "4444", "debian", "300")
+	setConst(t, &VMScanEvery, 0)
+	if got := names(measureVMs(0)); !strings.Contains(got, "debian") {
+		t.Fatalf("interval passed: %q", got)
 	}
 }

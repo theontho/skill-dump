@@ -71,6 +71,8 @@ type Coordinator struct {
 	cgroupStats  func(group string) map[string]int64
 	gpuStats     func() (float64, int64, bool)
 	diskFree     func(mount string) int64
+	walks        *walkCache // shares one tree walk per lease per tick (real hooks only)
+	realTrees    bool       // treePIDs is the platform's: Tick may use walks for it
 
 	// Process hooks (tests replace them).
 	alive         func(pid int) bool
@@ -206,17 +208,22 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	if c.capacity == nil {
 		c.capacity = capacity
 	}
+	// One tick reads each lease's tree for CPU, memory, its run scopes and
+	// nested leases: walk it once and share the walk (a walk reads every
+	// thread's children file, and on macOS the whole process table).
+	c.walks = &walkCache{walk: treePIDs}
 	if c.footprint == nil {
-		c.footprint = treeFootprint
+		c.footprint = func(pid int) int64 { return footprintPIDs(c.walks.tree(pid)) }
 	}
 	if c.cpuSeconds == nil {
-		c.cpuSeconds = treeCPUSeconds
+		c.cpuSeconds = func(pid int) (float64, bool) { return cpuSecondsPIDs(c.walks.tree(pid)) }
 	}
 	if c.treePIDs == nil {
 		c.treePIDs = treePIDs
+		c.realTrees = true
 	}
 	if c.scopeMemory == nil {
-		c.scopeMemory = scopeMemory
+		c.scopeMemory = func(pid int) (int64, *int64, bool) { return scopeMemoryPIDs(c.walks.tree(pid)) }
 	}
 	if c.gpuSample == nil {
 		c.gpuSample = gpuUtilization
@@ -1061,4 +1068,44 @@ func (c *Coordinator) post(sender, to, text string) {
 	if n := len(c.State.Messages); n > MaxMessages {
 		c.State.Messages = append([]*Message{}, c.State.Messages[n-MaxMessages:]...)
 	}
+}
+
+// walkCache keeps each process tree walked in the last WalkReuse seconds, so
+// a tick's several readings of a lease share one walk. Request handling that
+// needs a fresh tree (a nested lease's parent) calls c.treePIDs directly.
+type walkCache struct {
+	mu    sync.Mutex
+	walk  func(pid int) []int // the platform's treePIDs (tests count calls)
+	trees map[int]walked
+}
+
+type walked struct {
+	at   time.Time
+	pids []int
+}
+
+// WalkReuse is how long a walked tree is reused: well under one tick.
+const WalkReuse = 0.5
+
+func (w *walkCache) tree(pid int) []int {
+	now := time.Now()
+	w.mu.Lock()
+	if t, ok := w.trees[pid]; ok && now.Sub(t.at).Seconds() < WalkReuse {
+		w.mu.Unlock()
+		return t.pids
+	}
+	w.mu.Unlock()
+	pids := w.walk(pid)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.trees == nil {
+		w.trees = map[int]walked{}
+	}
+	for p, t := range w.trees {
+		if now.Sub(t.at).Seconds() >= WalkReuse {
+			delete(w.trees, p)
+		}
+	}
+	w.trees[pid] = walked{now, pids}
+	return pids
 }

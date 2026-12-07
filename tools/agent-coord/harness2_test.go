@@ -31,6 +31,7 @@ func (f *fixture) measureLeases(usage map[int]float64, busy *float64, trees map[
 		total += cores
 	}
 	f.c.cpuSeconds = func(pid int) (float64, bool) { v, ok := cpu[pid]; return v, ok }
+	f.c.realTrees = false // a fake tree: Tick must not use the real walk cache
 	f.c.treePIDs = func(pid int) []int {
 		if t, ok := trees[pid]; ok {
 			return t

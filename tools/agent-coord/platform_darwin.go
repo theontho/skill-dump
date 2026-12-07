@@ -173,9 +173,12 @@ func treePIDs(pid int) []int {
 	return append([]int{pid}, descendantsOf(pid, childrenMap(processTable()))...)
 }
 
-func treeFootprint(pid int) int64 {
+func treeFootprint(pid int) int64 { return footprintPIDs(treePIDs(pid)) }
+
+// footprintPIDs is the memory footprint of pids (a walked tree).
+func footprintPIDs(pids []int) int64 {
 	var total int64
-	for _, p := range treePIDs(pid) {
+	for _, p := range pids {
 		total += footprint(p)
 	}
 	return total
@@ -183,8 +186,10 @@ func treeFootprint(pid int) int64 {
 
 // treeCPUSeconds is the CPU time of the live process tree; reaped children
 // are unavailable.
-func treeCPUSeconds(pid int) (float64, bool) {
-	pids := treePIDs(pid)
+func treeCPUSeconds(pid int) (float64, bool) { return cpuSecondsPIDs(treePIDs(pid)) }
+
+// cpuSecondsPIDs is treeCPUSeconds of a walked tree (root first).
+func cpuSecondsPIDs(pids []int) (float64, bool) {
 	root, ok := cpuSeconds(pids[0], true)
 	if !ok {
 		return 0, false
@@ -198,6 +203,7 @@ func treeCPUSeconds(pid int) (float64, bool) {
 }
 
 func scopeMemory(pid int) (int64, *int64, bool)          { return 0, nil, false }
+func scopeMemoryPIDs(pids []int) (int64, *int64, bool)   { return 0, nil, false }
 func cpuPressure() *float64                              { return nil }
 func leaseCgroups(pid int, managed bool) map[string]bool { return map[string]bool{} }
 func cgroupStats(group string) map[string]int64          { return nil }
