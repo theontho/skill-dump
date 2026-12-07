@@ -1,7 +1,7 @@
 package main
 
-// TEMPORARY: stubs of the coordinator and history reader so other parts
-// compile while they are being written. Deleted once they exist.
+// TEMPORARY: stubs of the coordinator so other parts compile while it is
+// being written. Deleted once it exists.
 
 type Coordinator struct{}
 
@@ -11,6 +11,3 @@ func (c *Coordinator) Tick()                                     {}
 func (c *Coordinator) FinishJobs()                               {}
 func (c *Coordinator) Prime(s Sample)                            {}
 func compactJobs(dir, current string, keep int) error            { return nil }
-func readHistory(since float64, path string) []map[string]any    { return nil }
-func historyFiles(path string) []string                          { return nil }
-func main()                                                      {}
