@@ -435,7 +435,9 @@ start_session() {
   if ! has_tmux_session; then
     [[ "$AUTH_MODE" == cli ]] || ensure_op_app
     rm -f "$STATE_DIR/ready" "$STATE_DIR/expires" "$STATE_DIR/auth-status" "$STATE_DIR/extendable"
-    worker_command=$(quote_command env "AGENT_SESSION_OP_AUTH=$AUTH_MODE" \
+    # tmux runs this through the user's shell, whose startup files (zshenv)
+    # may reorder PATH: keep the caller's, so the worker finds the same op.
+    worker_command=$(quote_command env "PATH=$PATH" "AGENT_SESSION_OP_AUTH=$AUTH_MODE" \
       "OP_ACCOUNT=${OP_SESSION_ACCOUNT:-${OP_ACCOUNT:-}}" \
       "$WORKER" "$KIND" "$SESSION" "$STATE_DIR" "$DURATION_SECONDS" "$SOCKET")
     tmux -L "$SOCKET" new-session -d -s "$SESSION" "$worker_command"

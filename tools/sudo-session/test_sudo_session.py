@@ -69,7 +69,8 @@ class SessionTests(unittest.TestCase):
                     if session.ADDRESS.exists():
                         try:
                             session.request({"action": "stop"})
-                        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+                        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError,
+                                BrokenPipeError):  # the broker may be shutting itself down
                             pass
                     thread.join(3)
                     self.assertFalse(thread.is_alive(), "Broker failed to stop")
