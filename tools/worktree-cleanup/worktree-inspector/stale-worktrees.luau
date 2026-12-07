@@ -8,7 +8,7 @@ herdr.every("1d", { name = "stale-worktrees" }, function()
     "import hashlib, sys\nfrom pathlib import Path\n" ..
     "script = Path.home() / \".local/share/skill-dump/tools/worktree-cleanup/scripts/cleanup_worktrees.py\"\n" ..
     "data = script.read_bytes()\n" ..
-    "if hashlib.sha256(data).hexdigest() != \"6bde613811497c868a9dfcc427c8ce56ba1cde58a1b3482dbf9fd161090ad31f\":\n    raise SystemExit(\"Cleanup script changed since approval\")\n" ..
+    "if hashlib.sha256(data).hexdigest() != \"fb759956eee1cd6fc5632c5775e87ed6c378885fc5b256d1633801a2f432b504\":\n    raise SystemExit(\"Cleanup script changed since approval\")\n" ..
     "__file__ = sys.argv[0] = str(script)\nexec(compile(data, __file__, \"exec\"))' " ..
     "--config \"$HOME/.config/worktree-cleanup/config.toml\" --config-sha256 @CONFIG_SHA256@ --github --inspector --trim-caches --apply",
     { check = false, timeout = "28m" }
