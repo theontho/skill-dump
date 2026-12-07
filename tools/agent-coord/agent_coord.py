@@ -31,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import NamedTuple
 
@@ -113,6 +113,29 @@ def _env_float(name: str, default: float) -> float:
     except ValueError:
         return default
 
+
+# macOS lease caps (see LeaseCaps): run's client samples the job's tree each
+# second; 0 turns them off. Memory is stopped at --mem times DARWIN_MEM_KILL,
+# CPU throttled once the tree averages more than --cores times DARWIN_CPU_SLACK.
+DARWIN_CAPS = os.environ.get("AGENT_COORD_DARWIN_CAPS", "1") != "0"
+DARWIN_MEM_KILL = _env_float("AGENT_COORD_DARWIN_MEM_KILL", 1.2)
+DARWIN_CPU_SLACK = _env_float("AGENT_COORD_DARWIN_CPU_SLACK", 1.25)
+
+_libproc = None
+if DARWIN:
+    import ctypes
+
+    class _RusageInfo(ctypes.Structure):
+        """The start of struct rusage_info_v0 (sys/resource.h)."""
+        _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+            "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins",
+            "wired_size", "resident_size", "phys_footprint", "proc_start_abstime",
+            "proc_exit_abstime")]  # fmt: skip
+
+    try:
+        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    except OSError:
+        _libproc = None
 
 # Fraction of physical RAM, read once by the Linux service.
 COMMAND_MEM_FRACTION = _env_float("AGENT_COORD_COMMAND_MEM_FRACTION", 0.20)
@@ -216,7 +239,9 @@ QUOTA
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
-      CMD) at nice 19 and idle IO priority. On Windows CMD runs in a job object
+      CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
+      tree each second: it throttles sustained CPU over N (stop/continue duty
+      cycle) and stops CMD past 1.2x SIZE. On Windows CMD runs in a job object
       (hard CPU rate cap, job memory limit, idle priority; allocations past the
       limit fail). CMD sees COMPUTE_LEASE_CORES=N:
       give its tools that many threads. The lease ends when CMD exits.
@@ -473,6 +498,8 @@ def _cpu_seconds(pid: int, include_children: bool = False) -> float | None:
 def _footprint(pid: int) -> int:
     """Resident plus swapped-out memory: what the process needs back in RAM."""
     if DARWIN:
+        if (footprint := _darwin_footprint(pid)) is not None:
+            return footprint
         try:
             return psutil.Process(pid).memory_info().rss
         except psutil.Error:
@@ -2995,6 +3022,16 @@ class Coordinator:
             self.state[key] = [x for x in self.state[key] if x["id"] != lease_id]
         return {"released": found} if found else {"error": f"no lease {lease_id}"}
 
+    def op_notice(self, req: dict, _agent: str) -> dict:
+        """A run client's report on its own lease (macOS caps acting): to the
+        lease owner's inbox, from agent-coord."""
+        lease_id, text = str(req.get("id")), str(req.get("text", "")).strip()
+        lease = next((x for x in self.state["leases"] if x["id"] == lease_id), None)
+        if lease is None or not text:
+            return {"error": f"no lease {lease_id}" if lease is None else "notice needs text"}
+        self._post("agent-coord", lease["agent"], text)
+        return {"sent": self.state["next"] - 1}
+
     def op_check(self, req: dict, _agent: str) -> dict:
         expect = req.get("expect")
         if expect is not None and (type(expect) not in (int, float) or not math.isfinite(expect) or expect <= 0):
@@ -3598,6 +3635,210 @@ def spawn_limited(cmd: list[str], cores: float, mem: int, env: dict, *,
     return child, job
 
 
+class LeaseCaps:
+    """Sampled caps for a lease's process tree where the kernel offers none
+    (macOS: no cgroups, and setrlimit/taskpolicy -m memory limits are not
+    enforced). Pure policy: feed it samples, apply what it returns.
+
+    Memory: past mem it warns once; past mem * DARWIN_MEM_KILL it sends TERM,
+    then KILL to whatever survives MEM_GRACE seconds.
+    CPU: once the tree has averaged more than cores * DARWIN_CPU_SLACK over
+    CPU_WINDOW seconds, it runs the tree on a duty cycle (stopped for part of
+    each period) sized so the average comes back to cores, and lets go when
+    demand falls to the lease's size."""
+
+    CPU_WINDOW = 10.0
+    MEM_GRACE = 5.0
+    MIN_DUTY = 0.05
+
+    def __init__(self, cores: float, mem: int, total_cores: float | None = None):
+        self.cores = cores
+        self.mem = mem
+        self.kill_at = int(mem * max(DARWIN_MEM_KILL, 1.0))
+        self.cpu_cap = cores < (total_cores or float(os.cpu_count() or 1))
+        self.duty = 1.0
+        self.peak = 0
+        self.warned = False
+        self.killing: float | None = None
+        self.throttled = False
+        self._prev: dict | None = None
+        self._prev_t = 0.0
+        self._window: deque = deque()
+        self._calm = 0
+
+    def step(self, t: float, sample: dict) -> list[tuple[str, str]]:
+        """sample: {process key: (cpu seconds, memory footprint)}. Returns
+        actions: ("warn", text), ("term", text), ("kill", text),
+        ("throttle", text), ("unthrottle", text)."""
+        actions = []
+        mem = sum(m for _, m in sample.values())
+        self.peak = max(self.peak, mem)
+        if self.killing is not None:
+            if t - self.killing >= self.MEM_GRACE and sample:
+                actions.append(("kill", "still running after TERM"))
+            return actions
+        if self.mem < mem <= self.kill_at and not self.warned:
+            self.warned = True
+            actions.append(("warn", f"uses {human(mem)}, over its --mem {human(self.mem)}; "
+                                    f"it is stopped at {human(self.kill_at)}"))  # fmt: skip
+        if mem > self.kill_at:
+            self.killing = t
+            self.duty = 1.0
+            return actions + [("term", f"used {human(mem)}, over {human(self.kill_at)} "
+                                       f"(--mem {human(self.mem)})")]  # fmt: skip
+        prev, prev_t = self._prev, self._prev_t
+        self._prev, self._prev_t = sample, t
+        if prev is None or t <= prev_t or not self.cpu_cap:
+            return actions
+        used = sum(max(cpu - prev[key][0], 0.0) for key, (cpu, _) in sample.items() if key in prev)
+        dt = t - prev_t
+        self._window.append((t, used, dt))
+        while self._window and self._window[0][0] <= t - self.CPU_WINDOW:
+            self._window.popleft()
+        span = sum(d for _, _, d in self._window)
+        if self.duty >= 1.0:
+            rate = sum(u for _, u, _ in self._window) / span if span else 0.0
+            if span >= self.CPU_WINDOW * 0.8 and rate > self.cores * max(DARWIN_CPU_SLACK, 1.0):
+                self.duty = max(self.cores / rate, self.MIN_DUTY)
+                self._calm = 0
+                if not self.throttled:
+                    self.throttled = True
+                    actions.append(("throttle", f"averaged {rate:.1f} cores over "
+                                                f"{span:.0f}s, more than its {self.cores:g}"))  # fmt: skip
+            return actions
+        # Throttled: the tree ran duty of the period, so its demand is rate/duty.
+        demand = used / dt / self.duty
+        target = self.cores / demand if demand > 0 else 1.0
+        if target >= 1.0:
+            self._calm += 1
+            if self._calm >= 5:
+                self.duty, self.throttled = 1.0, False
+                self._window.clear()
+                return actions + [("unthrottle", f"demand fell to {demand:.1f} cores")]
+        else:
+            self._calm = 0
+        self.duty = min(max(0.5 * self.duty + 0.5 * min(target, 1.0), self.MIN_DUTY), 1.0)
+        return actions
+
+
+def _darwin_footprint(pid: int) -> int | None:
+    """The kernel's phys_footprint (Activity Monitor's Memory: resident,
+    compressed and swapped dirty memory), or None where libproc refuses."""
+    if _libproc is None:
+        return None
+    usage = _RusageInfo()
+    if _libproc.proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+        return None
+    return int(usage.phys_footprint)
+
+
+class DarwinCaps:
+    """Apply LeaseCaps to a running macOS process tree from a thread of the
+    run client. Processes stay tracked after they reparent (a daemonizing
+    child), keyed by PID and start time so a reused PID is not signalled."""
+
+    PERIOD = 1.0
+
+    def __init__(self, root: int, cores: float, mem: int, notify=None):
+        self.root = root
+        self.caps = LeaseCaps(cores, mem)
+        self.notify = notify or (lambda kind, text: None)
+        self.procs: dict[tuple[int, float], "psutil.Process"] = {}
+        self.stopped = False
+        self.why: str | None = None
+        self._done = threading.Event()
+        self._lock = threading.RLock()  # resume() may run in a signal handler
+        self._thread = threading.Thread(target=self._loop, name="lease-caps", daemon=True)
+
+    def start(self) -> "DarwinCaps":
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._done.set()
+        self._thread.join(timeout=5)
+        self.resume()
+
+    def resume(self) -> None:
+        """Continue every stopped process (before forwarding a signal, and at
+        the end) so none is left stopped."""
+        with self._lock:
+            self.caps.duty = 1.0
+            if self.stopped:
+                self._signal(signal.SIGCONT)
+                self.stopped = False
+
+    def _signal(self, sig: int) -> None:
+        for proc in list(self.procs.values()):
+            try:
+                proc.send_signal(sig)  # psutil refuses a reused PID
+            except psutil.Error:
+                pass
+
+    def _collect(self) -> dict:
+        found: dict[tuple[int, float], psutil.Process] = {}
+        roots = []
+        try:
+            roots.append(psutil.Process(self.root))
+        except psutil.Error:
+            pass
+        roots.extend(p for p in self.procs.values() if p.is_running())
+        for top in roots:
+            try:
+                tree = [top, *top.children(recursive=True)]
+            except psutil.Error:
+                tree = [top]
+            for proc in tree:
+                try:
+                    found.setdefault((proc.pid, proc.create_time()), proc)
+                except psutil.Error:
+                    pass
+        sample = {}
+        for key, proc in found.items():
+            try:
+                times = proc.cpu_times()
+                mem = _darwin_footprint(proc.pid)
+                sample[key] = (times.user + times.system,
+                               mem if mem is not None else proc.memory_info().rss)
+            except psutil.Error:  # exited (or a zombie) since the listing
+                pass
+        self.procs = {k: found[k] for k in sample}
+        return sample
+
+    def _loop(self) -> None:
+        while not self._done.is_set():
+            with self._lock:
+                sample = self._collect()
+                actions = self.caps.step(time.monotonic(), sample)
+                for kind, text in actions:
+                    if kind == "term":
+                        self.why = "memory-cap"
+                        self._signal(signal.SIGTERM)
+                        self._signal(signal.SIGCONT)
+                        self.stopped = False
+                    elif kind == "kill":
+                        self._signal(signal.SIGKILL)
+                duty = self.caps.duty
+                if duty < 1.0 and self.stopped:
+                    self._signal(signal.SIGCONT)
+                    self.stopped = False
+            for kind, text in actions:
+                try:
+                    self.notify(kind, text)
+                except Exception:  # noqa: BLE001 - a lost notice must not stop the caps
+                    pass
+            if duty >= 1.0:
+                self._done.wait(self.PERIOD)
+                continue
+            if self._done.wait(self.PERIOD * duty):
+                return
+            with self._lock:
+                if self.caps.duty < 1.0 and not self._done.is_set():
+                    self._signal(signal.SIGSTOP)
+                    self.stopped = True
+            self._done.wait(self.PERIOD * (1.0 - duty))
+
+
 def parse_disk(text: str) -> tuple[str, int]:
     path, sep, size = text.rpartition(":")
     if not sep or not path:
@@ -3700,6 +3941,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                   "private_tmp": PRIVATE_TMP and not args.shared_tmp})
     lease_id = reply["id"]
     child = None
+    caps: DarwinCaps | None = None
     end: dict = {}
     stopping_unit = False
 
@@ -3707,6 +3949,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         nonlocal stopping_unit
         stopping_unit = bool(args.managed_unit and signum == signal.SIGTERM)
         if child is not None and child.poll() is None:
+            if caps is not None:
+                caps.resume()  # a stopped job cannot act on the signal
             if not WINDOWS:
                 child.send_signal(signum)
             elif signum == signal.SIGTERM:
@@ -3742,8 +3986,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             child, _job = spawn_limited(command, args.cores, args.mem, env,
                                         unit=f"{SCOPE_PREFIX}{lease_id}-{pid}")
-        code = child.wait()
-        if code == -getattr(signal, "SIGKILL", 9):
+        if DARWIN and DARWIN_CAPS:
+            caps = DarwinCaps(child.pid, args.cores, args.mem,
+                              notify=_caps_notice(args, lease_id)).start()
+        try:
+            code = child.wait()
+        finally:
+            if caps is not None:
+                caps.close()
+        if caps is not None and caps.why:
+            end["why"] = caps.why
+            print(f"agent-coord: {lease_id} was stopped for using more than --mem "
+                  f"{human(args.mem)} (peak {human(caps.caps.peak)}); lease more",
+                  file=sys.stderr)  # fmt: skip
+        elif code == -getattr(signal, "SIGKILL", 9):
             print(f"agent-coord: {lease_id} was killed; if it used more than "
                   f"--mem {human(args.mem)}, lease more", file=sys.stderr)  # fmt: skip
         if code < 0:
@@ -3759,6 +4015,23 @@ def cmd_run(args: argparse.Namespace) -> int:
                 call({"op": "release", "id": lease_id, **end}, retry=120)
             except SystemExit:
                 pass
+
+
+def _caps_notice(args: argparse.Namespace, lease_id: str):
+    """Report a cap acting on stderr and in the running agent's inbox."""
+    verbs = {"warn": "warning", "term": "stopping", "kill": "killing",
+             "throttle": "throttling", "unthrottle": "no longer throttling"}
+
+    def notify(kind: str, text: str) -> None:
+        line = f"agent-coord: {verbs.get(kind, kind)} {lease_id} ({args.label}): {text}"
+        print(line, file=sys.stderr, flush=True)
+        if kind in ("warn", "term", "throttle"):
+            try:
+                call({"op": "notice", "id": lease_id, "text": line[len("agent-coord: "):]})
+            except SystemExit:
+                pass
+
+    return notify
 
 
 def no_core_dumps() -> None:

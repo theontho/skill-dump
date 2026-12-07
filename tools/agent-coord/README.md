@@ -24,8 +24,29 @@ again or load the installed plist:
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.theontho.agent-coord.plist
 ```
 
-macOS applies scheduling reservations and low priority, not Linux-style hard
-CPU and RAM caps.
+## Sampled caps (macOS)
+
+macOS has no cgroups, and it does not enforce `setrlimit` or `taskpolicy -m`
+memory limits, so `run` caps the job from its own client instead. Every second
+it samples the job's process tree, including children that reparent, keyed by
+PID and start time:
+
+- **Memory**: the kernel's footprint (Activity Monitor's Memory, which includes
+  compressed and swapped memory), summed over the tree. Past `--mem` it warns
+  once; past `--mem` times `AGENT_COORD_DARWIN_MEM_KILL` (default 1.2) it sends
+  TERM, then KILL to survivors after 5 seconds, and the lease ends with
+  `why: memory-cap`.
+- **CPU**: once the tree averages more than `--cores` times
+  `AGENT_COORD_DARWIN_CPU_SLACK` (default 1.25) over 10 seconds, it stops
+  and continues the tree on a one-second duty cycle sized to bring it back to
+  `--cores`, and stops throttling when demand falls to the lease's size.
+  A lease of every core is never throttled. The job also runs at nice 19.
+
+Warnings, stops and throttling go to stderr and the agent's inbox. These are
+sampled caps, not kernel limits: a fast allocation can overshoot between
+samples, and a tree left stopped if the client itself is SIGKILLed mid-cycle
+needs `kill -CONT`. Set `AGENT_COORD_DARWIN_CAPS=0` in the client's environment
+to turn them off.
 
 On macOS and Windows, CPU accounting uses the live process tree. Time from
 children that exit between samples may not be attributed to the lease. Linux
