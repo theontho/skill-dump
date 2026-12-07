@@ -85,7 +85,14 @@ class InstallTests(unittest.TestCase):
             for name in (".copilot", ".claude", ".codex", ".gemini", ".config/opencode",
                          ".pi/agent"):
                 (home / name).mkdir(parents=True)
-            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+            # op-session needs the 1Password CLI only to run, not to install
+            # or show help: a stub stands in where it is missing (CI).
+            fake_bin = temporary / "fake-bin"
+            fake_bin.mkdir()
+            (fake_bin / "op").write_text("#!/bin/sh\nexit 0\n")
+            (fake_bin / "op").chmod(0o755)
+            env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                       HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                        XDG_DATA_HOME=str(home / ".local/share"),
                        XDG_STATE_HOME=str(home / ".local/state"),
                        SKILL_DUMP_HOME=str(home / ".local/share/skill-dump"),
