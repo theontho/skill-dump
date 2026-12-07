@@ -6,7 +6,7 @@ agent slice and each tool command; check `agent-coord inbox` if a command is
 stopped. These ceilings are not available on macOS or Windows.
 
 - **Lease only heavy jobs** (more than 2 cores or 2 GB for more than a few minutes), timing/exclusive work, GPU/VM use and disk reservations. Use `agent-coord run --cores N --mem SIZE --label "what" -- COMMAND`.
-  - It waits its turn, then caps the command at N cores and SIZE of RAM on Linux and Windows. On macOS these are scheduling reservations, not hard caps.
+  - It waits its turn, then caps the command at N cores and SIZE of RAM on Linux and Windows. On macOS it samples the job each second instead: it throttles sustained CPU over N and stops the job past 1.2× SIZE.
   - Give the command's tools N threads.
   - Add `--expect 10m` when you know the run time; otherwise it learns from completed runs for your agent/label (30m initially). Jobs may pass a capacity-blocked head only if they finish before its projected start or leave its capacity free. Overruns that delay the head pause new backfill and notify their agent; estimates do not kill jobs.
 - `agent-coord check --cores N --mem SIZE` says whether a job that size may start now. `agent-coord status` shows who holds what.
