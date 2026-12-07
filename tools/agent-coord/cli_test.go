@@ -205,13 +205,13 @@ func TestDetachedRunKeepsPriorityAndOptOuts(t *testing.T) {
 	captureOutput(t)
 	runs := fakeDetach(t, nil)
 	code := run([]string{"--as", "a", "run", "--priority=ship", "--cores=1", "--mem=1G", "--label=x", "--shared-tmp",
-		"--core-dumps", "--detach", "--unit=bench", "--", "true"})
+		"--core-dumps", "--notify-on-fail=boss", "--detach", "--unit=bench", "--", "true"})
 	if code != 0 || len(*runs) != 1 {
 		t.Fatalf("exit %d, runs %v", code, *runs)
 	}
 	argv := strings.Join((*runs)[0], " ")
 	for _, want := range []string{"systemd-run --user --collect --unit=bench", "--expand-environment=no",
-		"--priority=ship", "--shared-tmp", "--core-dumps", "--managed-unit=bench", "-- true"} {
+		"--priority=ship", "--shared-tmp", "--core-dumps", "--notify-on-fail=boss", "--managed-unit=bench", "-- true"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %s", want, argv)
 		}
@@ -589,3 +589,27 @@ func TestServiceRunForwardsSignals(t *testing.T) {
 }
 
 func itoa(n int) string { return strings.TrimSpace(g(float64(n))) }
+
+func TestServiceRunNotifiesOnFailure(t *testing.T) {
+	dir := startTestService(t)
+	if !spawnWorks() {
+		t.Skip("spawnLimited not implemented yet (stub)")
+	}
+	_, errs, code := cliProcess(t, dir, "--as", "worker", "run", "--cores", "1", "--mem", "64M",
+		"--label", "long job", "--notify-on-fail", "boss", "--", "sh", "-c", "exit 3")
+	if code != 3 {
+		t.Fatalf("exit %d, stderr %s", code, errs)
+	}
+	inbox, _, _ := cliProcess(t, dir, "--as", "boss", "inbox")
+	if !strings.Contains(inbox, "FAILED: long job") || !strings.Contains(inbox, "exit 3") {
+		t.Fatalf("inbox: %q", inbox)
+	}
+	_, errs, code = cliProcess(t, dir, "--as", "worker", "run", "--cores", "1", "--mem", "64M",
+		"--label", "ok job", "--notify-on-fail", "boss", "--", "true")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %s", code, errs)
+	}
+	if inbox, _, _ := cliProcess(t, dir, "--as", "boss", "inbox"); strings.Contains(inbox, "FAILED") {
+		t.Fatalf("success sent a notice: %q", inbox)
+	}
+}

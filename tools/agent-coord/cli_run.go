@@ -287,19 +287,41 @@ func cmdRun(a *Args) (int, error) {
 	if caps != nil {
 		caps.Close()
 	}
+	why := ""
 	if caps != nil && caps.Why() != "" {
 		end["why"] = caps.Why()
+		why = fmt.Sprintf("stopped over --mem %s", human(float64(a.mem())))
 		errln("agent-coord: %s was stopped for using more than --mem %s (peak %s); lease more",
 			leaseID, human(float64(a.mem())), human(float64(caps.Peak())))
 	} else if code == -9 {
+		why = fmt.Sprintf("killed (memory over --mem %s?)", human(float64(a.mem())))
 		errln("agent-coord: %s was killed; if it used more than --mem %s, lease more", leaseID, human(float64(a.mem())))
 	}
 	if code < 0 {
 		end["signal"] = -code
+		if why == "" {
+			why = fmt.Sprintf("signal %d", -code)
+		}
 		code = 128 - code
 	}
 	end["code"] = code
+	if code != 0 && a.NotifyOnFail != "" {
+		if why == "" {
+			why = fmt.Sprintf("exit %d", code)
+		}
+		notifyFailure(a, leaseID, why)
+	}
 	return code, nil
+}
+
+// notifyFailure tells --notify-on-fail's recipients that the command failed,
+// so an unattended job's failure doesn't sit unnoticed in a log.
+func notifyFailure(a *Args, leaseID, why string) {
+	text := fmt.Sprintf("FAILED: %s (%s, %s) in %s", a.Label, leaseID, why, cwd())
+	if _, err := request(map[string]any{"op": "send", "agent": a.Agent, "cwd": cwd(), "to": a.NotifyOnFail,
+		"text": text}); err != nil {
+		errln("agent-coord: could not send the failure notice: %s", text)
+	}
 }
 
 // capsNotice reports a cap acting on stderr and in the running agent's inbox.
@@ -355,6 +377,9 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.Priority != "" {
 		worker = append(worker, "--priority="+a.Priority)
+	}
+	if a.NotifyOnFail != "" {
+		worker = append(worker, "--notify-on-fail="+a.NotifyOnFail)
 	}
 	for _, name := range a.Lock {
 		worker = append(worker, "--lock="+name)
