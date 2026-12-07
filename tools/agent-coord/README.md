@@ -15,10 +15,11 @@ lines on `$XDG_RUNTIME_DIR/agent-coord/sock`. On macOS the LaunchAgent
 background process using an authenticated loopback endpoint. The state survives restarts: held
 leases and waiting requests are kept, and waiting `run` clients retry their
 polls for two minutes while the service restarts. The CLI
-is the same file, installed as `~/.local/bin/agent-coord` by `skill-dump install`.
-
-On macOS, give the LaunchAgent's Python 3 interpreter `psutil`, then log in
-again or load the installed plist:
+is the same program, a single Go binary with no runtime dependencies. `skill-dump install`
+downloads the build CI published for this source (see the repository README,
+"Adding a tool"), checks its SHA256 and links it as `~/.local/bin/agent-coord`;
+the service units run that binary. On macOS install loads the LaunchAgent and
+reloads it when the binary changes; to load it by hand:
 
 ```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.theontho.agent-coord.plist
@@ -511,11 +512,11 @@ user session it still runs, uncapped, at nice 19 / idle IO.
 
 ## Windows
 
-The same file runs on Windows (Python 3.10+, standard library only). Leasing,
+The same program runs on Windows (`agent-coord.exe`). Leasing,
 admission, backfill, locks, messages and history behave as on Linux; only the
 platform layer differs:
 
-- **Service**: a background `pythonw` process, not a systemd unit. It listens
+- **Service**: a background `agent-coord serve` process, not a systemd unit. It listens
   on a random loopback TCP port and writes the port and a random token to
   `%LOCALAPPDATA%\agent-coord\endpoint.json` (your profile, so only you can
   read it); requests without the token are refused. A lock file allows one
@@ -550,7 +551,7 @@ sessions share a folder, since they would otherwise share a name and its inbox.
 ```sh
 systemctl --user status agent-coord
 journalctl --user -u agent-coord
-python3 -m unittest -v test_agent_coord     # in tools/agent-coord
+go test ./...                               # in tools/agent-coord
 agent-coord service status                  # Windows
 ```
 

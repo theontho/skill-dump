@@ -13,7 +13,7 @@
     "skills:install:copilot": "npx skills add . --skill '*' --agent github-copilot --full-depth -y",
     "skills:install:codex": "npx skills add . --skill '*' --agent codex --full-depth -y",
     "skills:install:all": "npx skills add . --skill '*' --agent '*' --full-depth -y",
-    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:telemetry && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && cd tools/agent-coord && python3 -m unittest -q test_agent_coord test_lease_caps",
+    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:telemetry && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && npm run tools:test:go && cd tools/agent-coord && python3 -m unittest -q test_agent_coord test_lease_caps",
     "tools:test:wait": "cd tools/agent-wait && python3 -m unittest -q test_agent_wait",
     "tools:test:cdp": "cd tools/cdp-session && python3 -m unittest -q test_cdp_session",
     "tools:test:worktree-cleanup": "cd tools/worktree-cleanup && python3 -m pytest -q",
@@ -23,6 +23,7 @@
     "tools:test:install": "python3 -m unittest -q scripts/test_install.py scripts/test_usage_install.py",
     "tools:lint": "shellcheck bin/skill-dump install.sh githooks/* tools/op-session/op-session tools/op-session/session-helper tools/op-session/session-worker tools/cli-launchers/launcher tools/hf-op/hf-op && python3 -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py tools/agent-wait/agent-wait tools/agent-wait/*.py tools/worktree-cleanup/scripts/*.py tools/host-telemetry/host-telemetry tools/host-telemetry/*.py",
     "tools:test:coordinator": "cd tools/pr-coordinator && python3 -m unittest discover -q",
-    "tools:test:telemetry": "cd tools/host-telemetry && python3 -m unittest -q test_host_telemetry"
+    "tools:test:telemetry": "cd tools/host-telemetry && python3 -m unittest -q test_host_telemetry",
+    "tools:test:go": "if command -v go >/dev/null 2>&1; then cd tools/agent-coord && go vet ./... && go test ./...; else echo 'skipping Go tests (no go on PATH)'; fi"
   }
 }

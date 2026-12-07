@@ -1,0 +1,92 @@
+name: Release tools
+
+# Cross-compiles each tool's RELEASE_BINS (Go programs) into a GitHub release
+# tagged TOOL-<source hash>, which `skill-dump install` downloads. A release
+# whose tag exists is never rebuilt: the tag names the exact Go sources.
+# Run it by hand (workflow_dispatch) on a branch to publish a release before
+# merging, so hosts that update right after the merge find their binary.
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/**", "bin/skill-dump", ".github/workflows/release-tools.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tools-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tools: ${{ steps.plan.outputs.tools }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools=()
+          for conf in tools/*/tool.conf; do
+            tool=$(basename "$(dirname "$conf")")
+            grep -q '^RELEASE_BINS=' "$conf" || continue
+            tag=$(bin/skill-dump release-tag "$tool")
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$tag is already released"
+            else
+              echo "$tag needs a release"
+              tools+=("$tool")
+            fi
+          done
+          printf 'tools=%s\n' "$(printf '%s\n' "${tools[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" >>"$GITHUB_OUTPUT"
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.tools != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        tool: ${{ fromJSON(needs.plan.outputs.tools) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/${{ matrix.tool }}/go.mod
+          cache-dependency-path: tools/${{ matrix.tool }}/go.mod
+      - name: Test
+        working-directory: tools/${{ matrix.tool }}
+        run: go vet ./... && go test ./...
+      - name: Build
+        env:
+          TOOL: ${{ matrix.tool }}
+        run: |
+          tag=$(bin/skill-dump release-tag "$TOOL")
+          echo "TAG=$tag" >>"$GITHUB_ENV"
+          out=$PWD/dist
+          mkdir -p "$out"
+          # shellcheck source=/dev/null
+          RELEASE_BINS=$(. "tools/$TOOL/tool.conf" && echo "$RELEASE_BINS")
+          for pair in $RELEASE_BINS; do
+            name=${pair%%=*} pkg=${pair#*=}
+            [[ $pair == *=* ]] || pkg=.
+            for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+              os=${target%/*} arch=${target#*/}
+              asset=$name-$os-$arch
+              [[ $os != windows ]] || asset+=.exe
+              (cd "tools/$TOOL/$pkg" && CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
+                go build -trimpath -ldflags "-s -w" -o "$out/$asset" .)
+            done
+          done
+          (cd "$out" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes "Built from $GITHUB_SHA by ${{ github.workflow }}." --latest=false

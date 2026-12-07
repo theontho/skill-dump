@@ -5,7 +5,7 @@
   <!-- Managed by skill-dump; edits are overwritten. -->
   <key>Label</key><string>com.theontho.agent-coord</string>
   <key>ProgramArguments</key>
-  <array><string>{{SKILL_DUMP_HOME}}/tools/agent-coord/agent_coord.py</string><string>serve</string></array>
+  <array><string>{{BIN_DIR}}/agent-coord</string><string>serve</string></array>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
   <key>RunAtLoad</key><true/>
