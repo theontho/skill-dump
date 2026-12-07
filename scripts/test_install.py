@@ -160,6 +160,12 @@ class InstallTests(unittest.TestCase):
                     self.assertEqual((root / marker.parent.name).resolve(),
                                      installed / marker.parent.relative_to(source))
             self.assertIn("up to date", run(str(command), "update"))
+            # A hook firing in another clone leaves the install where it is.
+            other = temporary / "other-clone"
+            run("git", "clone", "-q", env["SKILL_DUMP_REPO"], str(other))
+            run(str(other / "bin/skill-dump"), "install", "--from-git-hook", cwd=other)
+            self.assertIn(f"home {installed}", (home / ".local/state/skill-dump/installed").read_text())
+            self.assertEqual(command.resolve(), installed / "bin/skill-dump")
             extension = home / ".pi/agent/extensions/compact-tool-output.ts"
             self.assertEqual(extension.resolve(), installed / "pi-extensions/compact-tool-output.ts")
             for file in (home / ".copilot/copilot-instructions.md", home / ".claude/CLAUDE.md",
