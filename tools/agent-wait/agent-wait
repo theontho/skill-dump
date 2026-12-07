@@ -395,7 +395,8 @@ class Waiter:
                     else (0, "stopped")
                 )
         elif kind in ("pid", "pidfile"):
-            if self.pid is None:
+            pid = self.pid
+            if pid is None:
                 if kind == "pidfile":
                     try:
                         text = Path(target).read_text().strip()
@@ -403,15 +404,13 @@ class Waiter:
                         return None
                     if not text:
                         return None
-                    self.pid = pid_number(text)
+                    pid = pid_number(text)
                 else:
-                    self.pid = target
-                self.target_start = process_start(self.pid)
-            if (
-                self.target_start is None
-                or process_start(self.pid) != self.target_start
-            ):
-                return 0, f"exited pid={self.pid}"
+                    pid = target
+                self.pid = pid
+                self.target_start = process_start(pid)
+            if self.target_start is None or process_start(pid) != self.target_start:
+                return 0, f"exited pid={pid}"
         elif kind == "file":
             if Path(target).exists():
                 return 0, "appeared"

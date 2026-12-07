@@ -45,7 +45,10 @@ def worktrees(root: Path) -> list[Worktree]:
     for record in git(root, "worktree", "list", "--porcelain", "-z").split("\0\0"):
         if not record:
             continue
-        entries = dict(line.partition(" ")[::2] for line in record.split("\0"))
+        entries = {
+            key: value
+            for key, _, value in (line.partition(" ") for line in record.split("\0"))
+        }
         path = entries["worktree"]
         if not Path(path).is_absolute():
             raise CleanupError("Git reported a non-absolute worktree path")
@@ -324,7 +327,7 @@ def detached_block(path: Path, head: str, branch: str) -> str:
 def preserve_detached_head(
     root: Path, head: str, recovery: str | None, *, from_main: bool
 ) -> bool:
-    if recovery != detached_ref(head):
+    if recovery is None or recovery != detached_ref(head):
         raise CleanupError("No recovery ref verified for detached HEAD")
     if from_main and not on_main(root, head, origin_main(root)):
         return False

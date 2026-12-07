@@ -1,0 +1,27 @@
+{
+  // Tools that run on the installer's minimum Python (3.10). Tools with a
+  // different target have their own pyrightconfig.json and are excluded here;
+  // scripts/typecheck.sh runs every pass for Linux and macOS.
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.10",
+  "reportPossiblyUnboundVariable": "error",
+  "include": ["tools"],
+  "exclude": [
+    "tools/agent-coord",
+    "tools/agent-usage",
+    "tools/host-telemetry",
+    "tools/pr-coordinator",
+    "tools/worktree-cleanup",
+    "**/__pycache__",
+    "**/node_modules"
+  ],
+  // Each tool imports its sibling modules from its own directory.
+  "executionEnvironments": [
+    {"root": "tools/agent-wait"},
+    {"root": "tools/cdp-session"},
+    {"root": "tools/cli-launchers"},
+    {"root": "tools/hf-op"},
+    {"root": "tools/op-session"},
+    {"root": "tools/sudo-session"}
+  ]
+}

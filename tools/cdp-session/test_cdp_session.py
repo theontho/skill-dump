@@ -73,7 +73,11 @@ async def exchange(port, messages, expect):
     ws = await cs.ws_connect(f"ws://127.0.0.1:{port}/devtools/browser/cdp-session")
     for message in messages:
         await ws.send(json.dumps(message))
-    received = [json.loads(await asyncio.wait_for(ws.recv(), 5)) for _ in range(expect)]
+    received = []
+    for _ in range(expect):
+        raw = await asyncio.wait_for(ws.recv(), 5)
+        assert raw is not None, "the proxy closed the connection"
+        received.append(json.loads(raw))
     ws.close()
     return received
 

@@ -144,13 +144,15 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.terminal = terminal
 
     def finish_start(self, expected_status=0):
+        terminal, pid = self.terminal, self.started_pid
+        assert terminal is not None and pid is not None, "begin_start() first"
         output = bytearray()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if not select.select([self.terminal], [], [], 0.1)[0]:
+            if not select.select([terminal], [], [], 0.1)[0]:
                 continue
             try:
-                data = os.read(self.terminal, 65536)
+                data = os.read(terminal, 65536)
             except OSError as error:
                 if error.errno != errno.EIO:
                     raise
@@ -160,21 +162,23 @@ time.sleep(0.2 if seconds==45 else seconds)
             output.extend(data)
         else:
             self.fail("Interactive worker startup timed out")
-        _, status = os.waitpid(self.started_pid, 0)
+        _, status = os.waitpid(pid, 0)
         self.started_pid = None
         self.assertEqual(os.waitstatus_to_exitcode(status), expected_status,
                          output.decode(errors="replace"))
         return output.decode(errors="replace")
 
     def answer_prompt(self, prompt, answer):
+        terminal = self.terminal
+        assert terminal is not None, "begin_start() first"
         output = bytearray()
         deadline = time.monotonic() + 8
         while prompt.encode() not in output:
             if time.monotonic() >= deadline:
                 self.fail(f"Prompt {prompt!r} did not appear: {output!r}")
-            if select.select([self.terminal], [], [], 0.1)[0]:
-                output.extend(os.read(self.terminal, 65536))
-        os.write(self.terminal, answer.encode() + b"\n")
+            if select.select([terminal], [], [], 0.1)[0]:
+                output.extend(os.read(terminal, 65536))
+        os.write(terminal, answer.encode() + b"\n")
 
     def calls(self):
         if not self.log.exists():

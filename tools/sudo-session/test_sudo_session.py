@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import sudo_session as session
 
@@ -19,7 +19,7 @@ REAL_POPEN = subprocess.Popen
 
 class SessionTests(unittest.TestCase):
     @contextlib.contextmanager
-    def broker(self, duration=60):
+    def broker(self, duration: float = 60):
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             runtime = Path(directory).resolve() / "runtime"
             errors = []
@@ -120,7 +120,7 @@ class SessionTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(session.ADDRESS.exists())
             self.assertIn(
-                unittest.mock.call([session.SUDO, "-k"], check=True),
+                call([session.SUDO, "-k"], check=True),
                 session.subprocess.run.call_args_list,
             )
             with self.assertRaises(FileNotFoundError):
@@ -346,12 +346,14 @@ class SessionTests(unittest.TestCase):
                         "cwd": os.getcwd(),
                     }, [stream.fileno()] * 3))
 
+                popen = session.subprocess.Popen
+                assert isinstance(popen, Mock)
                 client = threading.Thread(target=run)
                 client.start()
                 deadline = time.monotonic() + 3
-                while not session.subprocess.Popen.called and time.monotonic() < deadline:
+                while not popen.called and time.monotonic() < deadline:
                     time.sleep(0.01)
-                self.assertTrue(session.subprocess.Popen.called)
+                self.assertTrue(popen.called)
                 self.assertEqual(session.request({"action": "status"})["code"], 0)
                 self.assertEqual(session.request({"action": "stop"})["code"], 0)
                 self.assertTrue(client.is_alive())
@@ -366,16 +368,16 @@ class SessionTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0)
             session.remove_legacy_grant()
             self.assertEqual(run.call_args_list, [
-                unittest.mock.call([
+                call([
                     "systemctl", "is-active", "--quiet",
                     f"sudo-session-expire-{os.getuid()}.timer",
                 ]),
-                unittest.mock.call([
+                call([
                     session.SUDO, "-n", "--", "/usr/bin/rm", "-f",
                     f"/etc/sudoers.d/90-sudo-session-{os.getuid()}",
                 ], check=True),
-                unittest.mock.call([session.SUDO, "-k"], check=True),
-                unittest.mock.call([session.SUDO, "-v"]),
+                call([session.SUDO, "-k"], check=True),
+                call([session.SUDO, "-v"]),
             ])
 
 

@@ -268,6 +268,7 @@ def check_view(
         backing = host.backing / path.relative_to(host.point)
         visible: Mount | None = None
         visible_identity = None
+        own_path: Path | None = None
         if path.is_relative_to(base):
             own_path = Path("/") / path.relative_to(base)
             canonical_id, visible_identity = visible_mount(root, own_path)
@@ -295,6 +296,7 @@ def check_view(
         if visible_identity != expected:
             if (
                 visible is not None
+                and own_path is not None
                 and visible.device == host.device
                 and visible.backing / own_path.relative_to(visible.point) == backing
             ):

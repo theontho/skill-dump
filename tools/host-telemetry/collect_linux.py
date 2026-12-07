@@ -324,6 +324,7 @@ class NvidiaReader:
                     bufsize=1,
                     preexec_fn=_die_with_parent,  # noqa: PLW1509 -- no threads touch the child
                 )
+                assert self.process.stdout is not None  # stdout=PIPE
                 for line in self.process.stdout:
                     parsed = parse_nvidia_line(line, self.fields)
                     if parsed:
@@ -369,7 +370,9 @@ class LinuxCollector:
 
     default_interval = 1.0
 
-    def __init__(self, interval=1.0, proc="/proc", sys="/sys", gpu=True, config=None):
+    def __init__(
+        self, interval=1.0, proc: str | Path = "/proc", sys: str | Path = "/sys", gpu=True, config=None
+    ):
         self.interval = interval
         self.proc = Path(proc)
         self.sys = Path(sys)
@@ -409,7 +412,7 @@ class LinuxCollector:
 
     def _processes(self):
         total = 0
-        agents = dict.fromkeys(AGENT_NAMES, 0)
+        agents: dict[str, int] = dict.fromkeys(AGENT_NAMES, 0)
         base = str(self.proc)
         try:
             names = os.listdir(base)
@@ -532,9 +535,12 @@ class LinuxCollector:
                 continue
             cur[f"n.{name}"] = nets[name]
             p = prev.get(f"n.{name}")
-            ok = dt and p and nets[name][0] >= p[0] and nets[name][1] >= p[1]
-            add((f"n.{name}.rx", sig((nets[name][0] - p[0]) / 1024 / dt) if ok else None))
-            add((f"n.{name}.tx", sig((nets[name][1] - p[1]) / 1024 / dt) if ok else None))
+            if dt and p and nets[name][0] >= p[0] and nets[name][1] >= p[1]:
+                add((f"n.{name}.rx", sig((nets[name][0] - p[0]) / 1024 / dt)))
+                add((f"n.{name}.tx", sig((nets[name][1] - p[1]) / 1024 / dt)))
+            else:
+                add((f"n.{name}.rx", None))
+                add((f"n.{name}.tx", None))
 
         for key, path in self.temps.items():
             text = read(path)
