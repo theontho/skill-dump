@@ -42,7 +42,9 @@ func startHint() string {
 var callFn = call
 
 // call sends request; it retries for up to retry seconds while the service
-// restarts. On Windows the default service is started on demand.
+// restarts. On Windows the default service is started on demand (never a
+// private instance named by AGENT_COORD_RUNTIME_DIR: tests and trials start
+// their own, and one started here would outlive them).
 func call(request map[string]any, socketPath string, retry float64, autostart bool) (map[string]any, error) {
 	deadline := time.Now().Add(time.Duration(retry * float64(time.Second)))
 	started := false
@@ -58,7 +60,8 @@ func call(request map[string]any, socketPath string, retry float64, autostart bo
 		if e, ok := err.(*exitError); ok && e.service {
 			return nil, err
 		}
-		if windows && autostart && !started && socketPath == "" && SocketPath == defaultSocket {
+		if windows && autostart && !started && socketPath == "" && SocketPath == defaultSocket &&
+			os.Getenv("AGENT_COORD_RUNTIME_DIR") == "" {
 			started = true
 			startService()
 			if d := time.Now().Add(20 * time.Second); d.After(deadline) {

@@ -1,0 +1,78 @@
+name: agent-coord
+
+# agent-coord's Go tests on every platform it ships for, and an end-to-end
+# test of elastic lease resizing in a real systemd user session (Linux).
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/agent-coord/**", ".github/workflows/agent-coord.yml"]
+  pull_request:
+    paths: ["tools/agent-coord/**", ".github/workflows/agent-coord.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-coord-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: tools/agent-coord
+
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Keep LF line endings (gofmt)
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/agent-coord/go.mod
+          cache-dependency-path: tools/agent-coord/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        timeout-minutes: 10
+        run: go test -count=1 ./...
+
+  e2e-elastic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/agent-coord/go.mod
+          cache-dependency-path: tools/agent-coord/go.sum
+      - name: Start a systemd user session
+        run: |
+          uid=$(id -u)
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 60); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 0.5
+          done
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >>"$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >>"$GITHUB_ENV"
+          export XDG_RUNTIME_DIR=/run/user/$uid
+          systemctl --user show -p Version
+          systemctl show "user@$uid.service" -p Delegate -p DelegateControllers
+          cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
+          nproc
+      - name: Elastic lease end-to-end
+        timeout-minutes: 5
+        run: ./e2e_elastic.sh
