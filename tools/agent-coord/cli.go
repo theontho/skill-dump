@@ -189,7 +189,7 @@ func errln(format string, args ...any) {
 
 var (
 	sizePattern     = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)([KMGT]?)i?B?$`)
-	durationPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)([smh]?)$`)
+	durationPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)([smhd]?)$`)
 	negativeNumber  = regexp.MustCompile(`^-\d+$|^-\d*\.\d+$`)
 )
 
@@ -206,10 +206,10 @@ func parseSize(text string) (int64, error) {
 func parseDuration(text string) (float64, error) {
 	m := durationPattern.FindStringSubmatch(strings.TrimSpace(text))
 	if m == nil {
-		return 0, fmt.Errorf("not a duration: %s (e.g. 30m, 2h)", text)
+		return 0, fmt.Errorf("not a duration: %s (e.g. 30m, 2h, 7d)", text)
 	}
 	value, _ := strconv.ParseFloat(m[1], 64)
-	return value * map[string]float64{"": 1, "s": 1, "m": 60, "h": 3600}[m[2]], nil
+	return value * map[string]float64{"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]], nil
 }
 
 var coresPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)(?::(\d+(?:\.\d+)?))?$`)

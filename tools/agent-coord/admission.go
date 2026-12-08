@@ -80,6 +80,14 @@ func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 		samples = c.coresSamples[anyKey(x.Label)]
 	}
 	if len(samples) < CPULearnRuns {
+		// A new label: its project's recent runs, given more of them.
+		if project := c.project(x); project != "default" {
+			if all := c.coresSamples[projectKey(project)]; len(all) >= CPULearnProjectRuns {
+				samples = all
+			}
+		}
+	}
+	if len(samples) < CPULearnRuns {
 		return 0, false
 	}
 	sorted := append([]float64{}, samples...)

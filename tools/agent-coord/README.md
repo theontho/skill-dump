@@ -233,7 +233,9 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
     agent's, else any agent's), a request with that label is admitted, and
     counted while it warms up, at the 90th percentile of its last 20 runs'
     peak cores plus 15% (`AGENT_COORD_CPU_LEARN_MARGIN`, at least 1 core),
-    when that is less than `--cores`. The scope keeps its `CPUQuota` at
+    when that is less than `--cores`. A label with fewer runs (most labels
+    are new) uses its project's last 20 runs across all labels instead, once
+    the project has 10. The scope keeps its `CPUQuota` at
     `--cores`, so a run that needs more than its label's history only runs a
     little slower beside the others; once it ramps up, its measured use counts.
     `--exclusive`, `--exclusive-lock`, `--headroom`, `--reserve` and `--io`
