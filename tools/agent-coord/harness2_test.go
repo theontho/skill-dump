@@ -1,7 +1,6 @@
 package main
 
-// Helpers for coordinator2_test.go (test_agent_coord.py CoordinatorTest,
-// from stuck_head through test_history_rotates_by_size).
+// Helpers for coordinator2_test.go.
 
 import (
 	"math"

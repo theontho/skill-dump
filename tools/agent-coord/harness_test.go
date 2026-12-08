@@ -1,7 +1,7 @@
 package main
 
-// Shared helpers for the coordinator tests: the Go counterparts of
-// test_agent_coord.py's CoordinatorTest setUp/ask/poll/release/age/configure.
+// Shared helpers for the coordinator tests: a fixture, ask, poll, release,
+// age and configure.
 
 import (
 	"os"
@@ -99,7 +99,7 @@ func (f *fixture) ask(cores float64, extra ...map[string]any) reply {
 		}
 	}
 	if _, ok := req["label"]; !ok {
-		req["label"] = pyStr(req["agent"]) + " job"
+		req["label"] = valueText(req["agent"]) + " job"
 	}
 	return f.c.Handle(req)
 }

@@ -1,7 +1,6 @@
 package main
 
-// Ported from test_agent_coord.py CoordinatorTest (first part: through
-// test_head_waiting_for_capacity_with_a_free_lock_is_not_overtaken).
+// Coordinator tests, part 1: admission, the line, locks and backfill.
 
 import (
 	"fmt"

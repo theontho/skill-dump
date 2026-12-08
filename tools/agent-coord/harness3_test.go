@@ -1,7 +1,6 @@
 package main
 
-// Helpers for coordinator3_test.go (the second half of test_agent_coord.py's
-// CoordinatorTest).
+// Helpers for coordinator3_test.go.
 
 import (
 	"os/exec"

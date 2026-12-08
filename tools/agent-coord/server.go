@@ -49,7 +49,7 @@ func serve(socketPath, stateFile string, opts Options) error {
 //
 // Requests are one JSON object per connection and line. They are decoded
 // into map[string]any, so every number reaches Coordinator.Handle as a
-// float64 (as Python's json would give int or float, Handle converts).
+// float64 (Handle converts where an integer is meant).
 func serveContext(ctx context.Context, socketPath, stateFile string, opts Options, ready chan<- struct{}) error {
 	if socketPath == "" {
 		socketPath = SocketPath

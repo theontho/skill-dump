@@ -268,7 +268,7 @@ func parseDisk(text string) (diskSpec, error) {
 	return diskSpec{text[:i], size}, nil
 }
 
-// Args holds every subcommand's options (argparse's Namespace).
+// Args holds every subcommand's options.
 type Args struct {
 	Agent, Action string
 
@@ -320,8 +320,8 @@ func (a *Args) mem() int64     { return *a.Mem }
 
 type option struct {
 	name     string
-	flag     bool // store_true
-	optional bool // nargs="?" with const "" (history --peaks)
+	flag     bool // takes no value
+	optional bool // the value may be left out: "" (history --peaks)
 	set      func(a *Args, v string) error
 }
 
@@ -523,8 +523,8 @@ func looksLikeOption(arg string) bool {
 	return strings.HasPrefix(arg, "-") && len(arg) > 1 && !negativeNumber.MatchString(arg)
 }
 
-// parseArgs is the argparse surface of the Python CLI. A *usageError means
-// exit 2; errHelp means the help was printed.
+// parseArgs parses the command line. A *usageError means exit 2; errHelp
+// means the help was asked for.
 var errHelp = errors.New("help")
 
 func parseArgs(argv []string) (*Args, error) {
@@ -900,7 +900,7 @@ func warnSize(reply map[string]any) {
 	}
 }
 
-// gv formats a decoded number like Python's "{:g}".
+// gv formats a decoded number like g.
 func gv(v any) string {
 	f, ok := num(v)
 	if !ok {

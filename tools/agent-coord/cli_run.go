@@ -95,7 +95,7 @@ var (
 
 var errInterrupted = errors.New("interrupted")
 
-// waitFor polls the lease until it is granted (_wait_for).
+// waitFor polls the lease until it is granted.
 func waitFor(leaseID string, reply map[string]any, maxWait *float64, interrupted <-chan struct{}) (map[string]any, error) {
 	var deadline time.Time
 	if maxWait != nil {
@@ -297,7 +297,7 @@ func cmdRun(a *Args) (int, error) {
 	if scope := str(granted["scope"]); scope != "" {
 		// The service names the scope (and resizes it by that name).
 		if !anyScope.MatchString(scope) {
-			return 0, fail("agent-coord: bad scope name %s", pyRepr(scope))
+			return 0, fail("agent-coord: bad scope name %s", quoteText(scope))
 		}
 		opts.Unit = strings.TrimSuffix(scope, ".scope")
 	}

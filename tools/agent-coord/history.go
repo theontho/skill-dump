@@ -17,9 +17,9 @@ import (
 )
 
 // Records here are JSON objects decoded into map[string]any: numbers are
-// float64, so Python's `type(x) is int` checks become "an integral number".
+// float64, so "is an integer" means "an integral number".
 
-// numOr is m[key] as a number, else def (dict.get(key, def) for numbers).
+// numOr is m[key] as a number, else def.
 func numOr(m map[string]any, key string, def float64) float64 {
 	if f, ok := num(m[key]); ok {
 		return f
@@ -213,8 +213,8 @@ func readJobFile(path string, since float64) []map[string]any {
 	return records
 }
 
-// orderedTotals sums values per key, remembering first-seen order (Python
-// dicts) so max-by-value picks the first of equal totals.
+// orderedTotals sums values per key, remembering first-seen order so
+// max-by-value picks the first of equal totals.
 type orderedTotals struct {
 	keys   []string
 	values map[string]float64
@@ -346,7 +346,7 @@ func roundUp(value, step float64) float64 {
 	return math.Ceil(value/step-1e-9) * step
 }
 
-// optional is a nullable number in a report row (Python None).
+// optional is a nullable number in a report row (JSON null).
 func optional(v float64, ok bool) any {
 	if !ok {
 		return nil
@@ -524,7 +524,7 @@ func minutes(v any) string {
 	return fmt.Sprintf("%.1fm", f/60)
 }
 
-// commas formats like Python's "{:,.0f}".
+// commas formats v rounded to a whole number with thousands separators (1,234).
 func commas(v float64) string {
 	s := strconv.FormatFloat(math.Abs(v), 'f', 0, 64)
 	var b strings.Builder

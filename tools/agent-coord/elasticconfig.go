@@ -66,11 +66,11 @@ func configNumber(v any, s configSetting) (float64, bool) {
 func configRepr(v any) string {
 	switch x := v.(type) {
 	case string:
-		return pyRepr(x)
+		return quoteText(x)
 	case float64:
 		return g(x)
 	case bool:
-		return pyStr(x)
+		return valueText(x)
 	case map[string]any:
 		return "a table"
 	}

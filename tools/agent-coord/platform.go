@@ -264,8 +264,8 @@ func expandUser(path string) string {
 	return path
 }
 
-// realpath resolves symlinks as far as the path exists (like Python's
-// os.path.realpath), and makes it absolute.
+// realpath resolves symlinks as far as the path exists, and makes it
+// absolute.
 func realpath(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {

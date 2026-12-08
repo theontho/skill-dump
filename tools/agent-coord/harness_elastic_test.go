@@ -1,9 +1,8 @@
 package main
 
-// Helpers for elastic_test.go: the Go counterparts of test_agent_coord.py's
-// ElasticTest setUp (an in-process coordinator with injected clocks,
+// Helpers for elastic_test.go: an in-process coordinator with injected clocks,
 // measurements and scope resizing; nothing reaches systemd and nothing is
-// signalled).
+// signalled.
 
 import (
 	"math"

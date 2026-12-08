@@ -991,7 +991,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 			c.mu.Lock()
 			c.appendHistory(map[string]any{"time": round(c.now(), 1), "event": "command-memory-limit",
 				"agent": hit.Owner, "scope": hit.Scope, "mem_peak": hit.RSS, "mem_limit": hit.Limit})
-			c.post("agent-coord", hit.Owner, fmt.Sprintf("%s; stopping %s in %s", summary, hit.Command, pyRepr(hit.Cwd)))
+			c.post("agent-coord", hit.Owner, fmt.Sprintf("%s; stopping %s in %s", summary, hit.Command, quoteText(hit.Cwd)))
 			c.save()
 			c.mu.Unlock()
 		}
@@ -1066,9 +1066,10 @@ func (c *Coordinator) forgetCPU(id string) {
 	}
 }
 
-// pyRepr quotes a string like Python's repr() (single quotes unless the
-// string contains one and no double quote).
-func pyRepr(s string) string {
+// quoteText quotes s for a message: in single quotes, or double quotes if s
+// has a single quote and no double quote; backslashes, the quote,
+// tabs, newlines and other control characters are escaped.
+func quoteText(s string) string {
 	quote := byte('\'')
 	if strings.Contains(s, "'") && !strings.Contains(s, "\"") {
 		quote = '"'

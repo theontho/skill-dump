@@ -8,7 +8,7 @@ import (
 )
 
 // Requests arrive as decoded JSON objects (numbers are float64). These
-// helpers give them Python's dict.get semantics.
+// helpers read their fields with defaults.
 
 // badRequest is raised (panicked) by request accessors when a required field
 // is missing or has the wrong type; Handle turns it into an error reply.
@@ -35,7 +35,7 @@ func num(v any) (float64, bool) {
 	return 0, false
 }
 
-// isInt reports whether v is an integral number (Python's int after JSON).
+// isInt reports whether v is an integral number (not a bool).
 func isInt(v any) bool {
 	f, ok := num(v)
 	if _, isBool := v.(bool); isBool {
@@ -44,7 +44,7 @@ func isInt(v any) bool {
 	return ok && f == math.Trunc(f) && !math.IsInf(f, 0)
 }
 
-// isNumber is Python's type(v) in (int, float) (bool excluded).
+// isNumber reports whether v is a number (not a bool).
 func isNumber(v any) bool {
 	_, ok := num(v)
 	return ok
@@ -71,8 +71,10 @@ func truthy(v any) bool {
 	return true
 }
 
-// pyStr is Python's str() for JSON values.
-func pyStr(v any) string {
+// valueText is a request value as text: strings as they are, None, True
+// and False, whole floats with ".0" (2.0), other numbers as the shortest
+// form, anything else as JSON. Replies and logs depend on this exact text.
+func valueText(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "None"
@@ -100,7 +102,7 @@ func getStr(req map[string]any, key, def string) string {
 	if !ok {
 		return def
 	}
-	return pyStr(v)
+	return valueText(v)
 }
 
 func getFloat(req map[string]any, key string, def float64) float64 {
@@ -133,7 +135,7 @@ func strList(v any) []string {
 	switch x := v.(type) {
 	case []any:
 		for _, n := range x {
-			out = append(out, pyStr(n))
+			out = append(out, valueText(n))
 		}
 	case []string:
 		out = append(out, x...)

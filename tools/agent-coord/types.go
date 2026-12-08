@@ -208,16 +208,12 @@ func lastN[T any](list []T, n int) []T {
 
 func human(size float64) string { return fmt.Sprintf("%.1fG", size/float64(GiB)) }
 
-// g formats a number like Python's "{:g}".
+// g formats v: whole numbers below 1e15 as integers, others as %.6g.
 func g(v float64) string {
 	if v == math.Trunc(v) && math.Abs(v) < 1e15 {
 		return fmt.Sprintf("%d", int64(v))
 	}
-	s := fmt.Sprintf("%.6g", v)
-	if strings.Contains(s, "e") {
-		return s
-	}
-	return s
+	return fmt.Sprintf("%.6g", v)
 }
 
 func round(v float64, places int) float64 {

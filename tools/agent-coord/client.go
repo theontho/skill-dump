@@ -13,8 +13,7 @@ import (
 )
 
 // exitError ends the CLI: msg (if any) goes to stderr and the process exits
-// with code. It is Python's SystemExit: SystemExit("text") exits 1 after
-// printing, SystemExit(75) exits 75 silently.
+// with code (a message alone exits 1; a code alone exits silently).
 type exitError struct {
 	msg     string
 	code    int

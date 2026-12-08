@@ -1,7 +1,6 @@
 package main
 
-// Ports of test_agent_coord.py CoordinatorTest, from
-// test_memory_is_a_limit_too to test_state_survives_a_restart.
+// Coordinator tests, part 3: memory limits, exclusive leases, VMs and restarts.
 
 import (
 	"os"
@@ -541,7 +540,3 @@ func TestStateSurvivesARestart(t *testing.T) {
 	assertEq(t, f.poll(held), "granted")
 	assertEq(t, len(f.inbox("b")), 1)
 }
-
-// SameAsMainWithoutExclusiveLeasesTest compared the Python branch against
-// main's Python agent_coord.py on random workloads; there is no Go baseline
-// on main to compare with, so it is not ported.

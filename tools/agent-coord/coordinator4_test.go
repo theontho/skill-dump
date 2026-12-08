@@ -1,8 +1,7 @@
 package main
 
-// Ports of test_agent_coord.py's MeasuredMemoryTest, the coordinator side
-// of CommandMemoryTest, JobTelemetryTest, and test_lease_caps.py's
-// NoticeOpTest.
+// Measured-memory admission, the coordinator side of the command memory
+// guard, job telemetry, and the notice op.
 
 import (
 	"encoding/json"
@@ -20,7 +19,7 @@ import (
 	"time"
 )
 
-// -------------------------------------------------- MeasuredMemoryTest
+// -------------------------------------------------- measured memory
 
 func TestMeasuredSettledOversizedLeasesLetMoreStart(t *testing.T) {
 	f := newMfix(t)
@@ -271,9 +270,9 @@ type simJob struct {
 // further is held there and counted as clipped, a misprediction). The
 // bounds are checked at every admission and step.
 //
-// The random stream is Go's PCG seeded with the seed, not Python's Mersenne
-// Twister: the assertions compare totals across many seeds (measured vs
-// reservation-only, the floor), never exact values, so any fixed stream does.
+// The random stream is PCG seeded with the seed: the assertions compare
+// totals across many seeds (measured vs reservation-only, the floor), never
+// exact values, so any fixed stream does.
 func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 	t := f.t
 	const steps, step = 480, 30.0
@@ -282,13 +281,13 @@ func simulate(f *mfix, seed uint64, measured, inModel bool) simStats {
 	uniform := func(a, b float64) float64 { return a + (b-a)*rng.Float64() }
 	f.now, f.mono, f.use = 100000, 1000, map[int]int64{}
 	f.base = []int64{4, 6, 8, 10, 12}[rng.IntN(5)] * GiB
-	c := f.make(measured, "sim-"+itoa(int(seed))+"-"+pyStr(measured)+"-"+pyStr(inModel)+".json")
+	c := f.make(measured, "sim-"+itoa(int(seed))+"-"+valueText(measured)+"-"+valueText(inModel)+".json")
 	freePIDs := make([]int, len(f.procs))
 	for i := range freePIDs {
 		freePIDs[i] = i
 	}
 	jobs := map[int]*simJob{}
-	order := []int{} // jobs' pids in arrival order (Python's dict order)
+	order := []int{} // jobs' pids in arrival order
 	stats := simStats{minFree: simRAM}
 	ceiling := map[string]int64{}
 	usedNow := func() int64 {
@@ -473,7 +472,7 @@ func TestMeasuredRandomWorkloadsBeyondTheModel(t *testing.T) {
 	}
 }
 
-// -------------------------------------------------- CommandMemoryTest (coordinator side)
+// -------------------------------------------------- command memory guard (coordinator side)
 
 func TestCommandMemoryGuardHitReachesOwnerHistoryAndJournal(t *testing.T) {
 	f := newFixture(t)
@@ -537,7 +536,7 @@ func TestCommandMemoryGuardSparesLeaseRunners(t *testing.T) {
 	}
 }
 
-// -------------------------------------------------- JobTelemetryTest
+// -------------------------------------------------- job telemetry
 
 func TestJobRecordCarriesCgroupCountersAndWindowPeak(t *testing.T) {
 	f := newJfix(t)
@@ -952,7 +951,7 @@ func TestJobWarmingLeaseCountsOnce(t *testing.T) {
 	assertEq(t, f.ask(4, m("label", "next"))["state"], any("waiting"))
 }
 
-// -------------------------------------------------- NoticeOpTest (test_lease_caps.py)
+// -------------------------------------------------- notice op
 
 func TestNoticeReachesTheLeaseOwnerFromAgentCoord(t *testing.T) {
 	f := newFixture(t)

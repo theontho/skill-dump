@@ -450,8 +450,7 @@ func TestNestedAndSmoothedLeaseMeasurements(t *testing.T) {
 	free := f.c.Handle(m("op", "status"))["free"].(map[string]any)["cores"].(float64)
 	// 6 reserved; the tree's 4 counted once (not 4 + 2). Of the 3 busy cores
 	// outside every lease, up to the timing runs' unused 2 count as theirs
-	// (as on main): 12 - 6 - (7 - 4 - 2) = 5. (The Python branch, without that
-	// rule, says 3.)
+	// (as on main): 12 - 6 - (7 - 4 - 2) = 5. (Without that rule: 3.)
 	assertAlmost(t, free, 5.0, 1)
 }
 

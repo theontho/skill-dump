@@ -1,7 +1,6 @@
 package main
 
-// Ports of test_agent_coord.py CoordinatorTest, from stuck_head through
-// test_history_rotates_by_size.
+// Coordinator tests, part 2: a stuck head through history rotation.
 
 import (
 	"encoding/json"
