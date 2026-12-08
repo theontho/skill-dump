@@ -103,18 +103,34 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 			changed = true
 		}
 	}
+	// still marks an active alert as still due, without composing it again.
+	still := func(kind, subject string) bool {
+		if c.findAlert(kind, subject) < 0 {
+			return false
+		}
+		active[[2]string{kind, subject}] = true
+		return true
+	}
+	// since is when an active alert's condition began (a restarted service
+	// carries on from its state), else now.
+	since := func(kind, subject string) float64 {
+		if i := c.findAlert(kind, subject); i >= 0 {
+			return c.State.Alerts[i].Since
+		}
+		return now
+	}
 
 	// idle-with-queue
 	cores, _ := c.capacity()
 	if len(c.State.Queue) > 0 && c.busy < AlertIdleBusy*cores {
 		if c.idleQueueSince == nil {
-			c.idleQueueSince = ptr(now)
+			c.idleQueueSince = ptr(since(alertIdleQueue, "host"))
 		}
-		since := math.Max(*c.idleQueueSince, c.lastStart)
-		if now-since >= AlertIdleQueueAfter {
-			raise(&Alert{Kind: alertIdleQueue, Subject: "host", Since: since, Detail: fmt.Sprintf(
+		from := math.Max(*c.idleQueueSince, c.lastStart)
+		if now-from >= AlertIdleQueueAfter && !still(alertIdleQueue, "host") {
+			raise(&Alert{Kind: alertIdleQueue, Subject: "host", Since: from, Detail: fmt.Sprintf(
 				"%d request(s) waiting, %.1f of %s cores busy, nothing started for %.0f min (head %s: %s)",
-				len(c.State.Queue), c.busy, g(cores), (now-since)/60, c.State.Queue[0].ID,
+				len(c.State.Queue), c.busy, g(cores), (now-from)/60, c.State.Queue[0].ID,
 				c.queueReason(c.State.Queue[0]))}, "")
 		}
 	} else {
@@ -123,7 +139,7 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 
 	// long-wait
 	for _, q := range c.State.Queue {
-		if waited := now - q.Asked; waited >= AlertLongWait {
+		if waited := now - q.Asked; waited >= AlertLongWait && !still(alertLongWait, q.ID) {
 			detail := fmt.Sprintf("%s (%s) has waited %.0f min: %s", q.ID, q.Label, waited/60, c.queueReason(q))
 			raise(&Alert{Kind: alertLongWait, Subject: q.ID, Since: q.Asked, Agent: q.Agent, Lease: q.ID,
 				Detail: detail}, detail+". See agent-coord status; release it if no longer needed.")
@@ -139,14 +155,14 @@ func (c *Coordinator) checkAlerts(cpu map[string]float64) bool {
 		}
 		mark, seen := c.stall[x.ID]
 		if !seen {
-			mark = stallMark{now, secs}
+			mark = stallMark{since(alertStalled, x.ID), secs}
 		} else if secs < mark.Secs {
 			mark.Secs = secs // a child left the tree: rebase
 		} else if secs-mark.Secs >= AlertStalledCPU {
 			mark = stallMark{now, secs}
 		}
 		marks[x.ID] = mark
-		if quiet := now - mark.At; quiet >= AlertStalledAfter {
+		if quiet := now - mark.At; quiet >= AlertStalledAfter && !still(alertStalled, x.ID) {
 			detail := fmt.Sprintf("%s (%s) has used %.0f CPU seconds in %.0f min held", x.ID, x.Label,
 				secs-mark.Secs, quiet/60)
 			raise(&Alert{Kind: alertStalled, Subject: x.ID, Since: mark.At, Agent: x.Agent, Lease: x.ID,

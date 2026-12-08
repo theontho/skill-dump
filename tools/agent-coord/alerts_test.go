@@ -124,6 +124,16 @@ func TestStalledLeaseAlert(t *testing.T) {
 	}
 	assertEq(t, messagesTo(f, "worker", "release "+str(r["id"])), 1)
 
+	// A restarted service carries the alert on instead of clearing and
+	// raising it again.
+	f.c.Flush()
+	f.c = f.make(Options{CPUSeconds: func(int) (float64, bool) { return secs, true }})
+	f.c.Tick()
+	f.c.Tick()
+	assertEq(t, len(activeAlerts(f, alertStalled)), 1)
+	assertEq(t, len(alertEvents(f, "alert-cleared", alertStalled)), 0)
+	assertEq(t, len(alertEvents(f, "alert", alertStalled)), 1)
+
 	secs += 10 * AlertStalledCPU // it got going again
 	f.c.Tick()
 	assertEq(t, len(alertEvents(f, "alert-cleared", alertStalled)), 1)
