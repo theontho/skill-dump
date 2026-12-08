@@ -659,6 +659,32 @@ A job measured elsewhere (another host, a cloud run) can pass `--peak SIZE`:
 admission then counts that peak plus 15% instead of `--mem`, while `--mem`
 stays the job's hard cap. `--peak` must not exceed `--mem`.
 
+### Alerts
+
+The service records stalls it can see from what it already measures, so
+they don't wait for someone to notice (#20). Alerts are only recorded: in the
+history, in `status` (text and `--json`, under `alerts`) and, where an agent
+is affected, once in its inbox. Nothing is pushed or leaves the machine.
+
+| Kind | Raised when | Told to |
+| --- | --- | --- |
+| `idle-with-queue` | requests wait, under a quarter of the cores are busy (measured) and nothing has started for 15 min | nobody (subject `host`) |
+| `long-wait` | a request has waited 30 min | the waiting agent |
+| `failing-unattended` | an unattended run (`run --unit`, `hold --unit` or `--pidfile`) ended with a non-zero exit or a signal twice in a row within a day (subject `unit NAME`, or `label LABEL` for PID files) | the lease's agent |
+| `stalled-lease` | a lease's process tree used under 30 CPU seconds in 30 min held (not `--reserve`, `--io` or exclusive leases, which have their own warnings) | the lease's agent |
+
+Each is raised once per kind and subject (`host`, a lease id, a unit or
+label) as an `alert` history event (`kind`, `subject`, `detail`, `since`),
+and logged as `alert-cleared` when its condition ends: the line moves or the
+machine gets busy, the request starts or leaves, the lease uses CPU again or
+ends, or the unattended run succeeds (or a day passes after its last
+failure). Thresholds are constants in `config.go`.
+
+```sh
+agent-coord alerts                  # raised and cleared in the last 24 h
+agent-coord alerts --since 7d --json
+```
+
 ### What the service keeps
 
 What the service learns from finished runs (run times and memory and CPU peaks
@@ -669,8 +695,8 @@ missing, unreadable or behind the history (a crash before its last save), so
 learning outlives rotated history files. Labels with no run in the 90 days
 before the newest run are dropped.
 
-`state.json` holds only the leases, the line, locks, watchers and inbox
-positions, and is rewritten on each change. Messages are appended to
+`state.json` holds only the leases, the line, locks, watchers, inbox
+positions, active alerts and unattended runs' recent failures, and is rewritten on each change. Messages are appended to
 `messages.jsonl`, which is compacted once trimming leaves it half again as
 long as what is kept. The agents seen go in `agents.json`, written when one
 appears or changes directory, and last-seen times at most once a minute.
