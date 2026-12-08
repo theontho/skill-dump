@@ -13,7 +13,7 @@
     "skills:install:copilot": "npx skills add . --skill '*' --agent github-copilot --full-depth -y",
     "skills:install:codex": "npx skills add . --skill '*' --agent codex --full-depth -y",
     "skills:install:all": "npx skills add . --skill '*' --agent '*' --full-depth -y",
-    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:telemetry && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && npm run tools:test:go",
+    "tools:test": "npm run tools:test:credentials && npm run tools:test:launchers && npm run tools:test:usage && npm run tools:test:coordinator && npm run tools:test:wait && npm run tools:test:cdp && npm run tools:test:go",
     "tools:test:wait": "cd tools/agent-wait && python3 -m unittest -q test_agent_wait",
     "tools:test:cdp": "cd tools/cdp-session && python3 -m unittest -q test_cdp_session",
     "tools:test:worktree-cleanup": "cd tools/worktree-cleanup && python3 -m pytest -q",
@@ -21,10 +21,9 @@
     "tools:test:launchers": "cd tools/cli-launchers && python3 -m unittest -q test_launcher && cd ../hf-op && python3 -m unittest -q test_hf_op",
     "tools:test:credentials": "cd tools/sudo-session && python3 -m unittest -q test_sudo_session && cd ../op-session && python3 -m unittest -q test_session_worker",
     "tools:test:install": "python3 -m unittest -q scripts/test_install.py scripts/test_usage_install.py",
-    "tools:lint": "shellcheck bin/skill-dump install.sh scripts/typecheck.sh githooks/* tools/op-session/op-session tools/op-session/session-helper tools/op-session/session-worker tools/cli-launchers/launcher tools/hf-op/hf-op tools/agent-coord/e2e_elastic.sh && python3 -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py tools/agent-wait/agent-wait tools/agent-wait/*.py tools/worktree-cleanup/scripts/*.py tools/host-telemetry/host-telemetry tools/host-telemetry/*.py",
+    "tools:lint": "shellcheck bin/skill-dump install.sh scripts/typecheck.sh githooks/* tools/op-session/op-session tools/op-session/session-helper tools/op-session/session-worker tools/cli-launchers/launcher tools/hf-op/hf-op tools/agent-coord/e2e_elastic.sh && python3 -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py tools/agent-wait/agent-wait tools/agent-wait/*.py tools/worktree-cleanup/scripts/*.py",
     "tools:typecheck": "scripts/typecheck.sh",
     "tools:test:coordinator": "cd tools/pr-coordinator && python3 -m unittest discover -q",
-    "tools:test:telemetry": "cd tools/host-telemetry && python3 -m unittest -q test_host_telemetry",
     "tools:test:go": "if command -v go >/dev/null 2>&1; then cd tools/agent-coord && go vet ./... && go test ./...; else echo 'skipping Go tests (no go on PATH)'; fi"
   },
   "devDependencies": {
