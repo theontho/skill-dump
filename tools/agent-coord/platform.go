@@ -338,13 +338,6 @@ func archiveWrites(cmd []string, cwd string, mounts []string) []string {
 	return found
 }
 
-func lowPriority(cmd []string) []string {
-	if darwin {
-		return append([]string{"nice", "-n", "19"}, cmd...)
-	}
-	return append([]string{"nice", "-n", "19", "ionice", "-c", "3"}, cmd...)
-}
-
 func systemdLimits(cores float64, mem int64) []string {
 	return []string{"-p", cpuQuota(cores), "-p", fmt.Sprintf("MemoryMax=%d", mem),
 		"-p", "MemorySwapMax=0"}

@@ -22,10 +22,10 @@ import "os"
 //	treePIDs(pid int) []int                      // pid first, then descendants
 //	treeFootprint(pid int) int64                 // resident + swapped of the tree
 //	treeCPUSeconds(pid int) (float64, bool)      // live tree (plus reaped children on Linux)
-//	scopeMemory(pid int) (use int64, peak *int64, ok bool) // Linux run scopes; ok=false elsewhere
-//	footprintPIDs, cpuSecondsPIDs, scopeMemoryPIDs   // the same, of an already walked tree
+//	footprintPIDs, cpuSecondsPIDs                // the same, of an already walked tree
+//	scopeMemoryPIDs(pids []int) (use int64, peak *int64, ok bool) // Linux run scopes; ok=false elsewhere
 //	cpuPressure() *float64                       // PSI "some" avg10; nil without PSI
-//	leaseCgroups(pid int, managed bool) map[string]bool
+//	leaseCgroupsPIDs(pids []int, managed bool) map[string]bool
 //	cgroupStats(group string) map[string]int64   // nil once the group is gone
 //	measure(sample float64) Sample
 //	loadAverage() []float64                      // nil where unknown
@@ -42,7 +42,7 @@ import "os"
 //	noCoreDumps()
 //	newCommandGuard() CommandGuard               // nil where unsupported (non-Linux)
 //	spawnLimited(cmd []string, cores float64, mem int64, env []string, opts SpawnOptions) (*os.Process, func(), error)
-//	lowPriority(cmd []string) []string
+//	lowPriority(cmd []string) []string           // POSIX only
 //	systemdLimits(cores float64, mem int64) []string
 //	startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps // nil off macOS / disabled
 //	spawnBackground(cmd []string, cwd string, log *os.File) error // Windows detached start

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,8 @@ import (
 
 // procRoot is /proc (tests point it at a fake tree).
 var procRoot = "/proc"
+
+var agentScopePattern = regexp.MustCompile(`^agent-([a-z][a-z-]*)-([1-9]\d*)\.scope$`)
 
 var (
 	clkTckOnce sync.Once
@@ -356,17 +359,9 @@ func cpuPressureAt(path string) *float64 {
 	return nil
 }
 
-// leaseCgroups are the cgroups (v2, paths below the cgroup root) a lease's
-// job runs in: the agent-coord run scopes in pid's process tree, and for a
-// detached run (managed) the service the runner itself is in.
-func leaseCgroups(pid int, managed bool) map[string]bool {
-	if pid <= 0 {
-		return map[string]bool{}
-	}
-	return leaseCgroupsPIDs(treePIDs(pid), managed)
-}
-
-// leaseCgroupsPIDs is leaseCgroups of a walked tree (root first).
+// leaseCgroupsPIDs are the cgroups (v2, paths below the cgroup root) a
+// lease's job runs in: the agent-coord run scopes in a walked tree (root
+// first), and for a detached run (managed) the service the runner itself is in.
 func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {
 	groups := map[string]bool{}
 	if managed {

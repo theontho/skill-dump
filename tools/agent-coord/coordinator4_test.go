@@ -256,12 +256,11 @@ type simStats struct {
 }
 
 type simJob struct {
-	n                int
-	size, peak       int64
-	ramp, run        float64
-	label            string
-	pid              int
-	leaseID, removed string
+	n          int
+	size, peak int64
+	ramp, run  float64
+	label      string
+	pid        int
 }
 
 // simulate runs a random stream of jobs on the 62 GB machine. Each job's
