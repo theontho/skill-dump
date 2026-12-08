@@ -621,6 +621,75 @@ def refresh_to_draft(n, wt, branch, head, *, active):
         )
 
 
+FAILED = {"failure", "timed_out"}
+
+
+def main_conclusions(tip, names, *, stop=None):
+    """Latest completed conclusion of each named check on main's first-parent history from tip."""
+    limit = int(P.get("landing", "main_history_commits", 10))
+    span = [tip, f"^{stop}"] if stop else [tip]
+    commits = git_step(
+        MAIN, "rev-list", "--first-parent", f"--max-count={limit}", *span
+    ).split()
+    found = {}
+    for sha in commits:
+        pages = gh_json(
+            [
+                "api",
+                f"repos/{P.repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                "--paginate",
+                "--slurp",
+            ]
+        )
+        if pages is None:
+            return found  # unknown history: never guess
+        for page in pages if isinstance(pages, list) else [pages]:
+            for run in (page or {}).get("check_runs", []):
+                name = run.get("name")
+                if name in names and name not in found and run.get("status") == "completed":
+                    found[name] = run.get("conclusion")
+        if set(names) <= set(found):
+            break
+    return found
+
+
+def fixed_on_main(head, rows):
+    """Failing checks that main already failed at or before the PR's merge-base and has since fixed.
+
+    Empty unless every non-passing check qualifies, so a real PR failure is never refreshed away.
+    """
+    bad = [row for row in rows if row.get("bucket") not in {"pass", "skipping"}]
+    names = {row.get("name") for row in bad}
+    if not bad or None in names or any(row.get("bucket") != "fail" for row in bad):
+        return set()
+    tip = git_step(MAIN, "rev-parse", P.base_ref).strip()
+    fork = git_step(MAIN, "merge-base", P.base_ref, head).strip()
+    if fork == tip:
+        return set()
+    before = main_conclusions(fork, names)
+    after = main_conclusions(tip, names, stop=fork)
+    if all(before.get(name) in FAILED and after.get(name) == "success" for name in names):
+        return names
+    return set()
+
+
+def refresh_if_main_fixed(n, wt, branch, head, rows, *, stacked, active):
+    """Refresh a PR whose checks failed only because it is built on a red main that is green again."""
+    if stacked:
+        return False
+    fixed = fixed_on_main(head, rows)
+    if not fixed:
+        return False
+    status(
+        n,
+        "fixing",
+        f"checks {sorted(fixed)} failed on main at this PR's base and pass on main now; "
+        "refreshing with main",
+    )
+    refresh_to_draft(n, wt, branch, head, active=active)
+    return True
+
+
 def existing_tests(wt):
     return [test for test in QUICK_TESTS if (Path(wt) / test).is_file()]
 
@@ -850,6 +919,16 @@ def land(entry):
                     status(n, "waiting", "reran cancelled jobs; waiting for PR checks")
                     time.sleep(180)
                     continue
+                if refresh_if_main_fixed(
+                    n,
+                    wt,
+                    info["headRefName"],
+                    head,
+                    rows,
+                    stacked=stack is not None or stacks.membership(n) is not None,
+                    active=active,
+                ):
+                    return
                 why = f"#{n}: PR checks failed on the current head; see `gh pr checks {n}`."
                 log = checks_action.failed("failed-checks", why)
                 need_agent(n, f"{why} Log: {log}")

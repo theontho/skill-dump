@@ -58,6 +58,9 @@ yield_grace_minutes = 3
 # One check per attempt: exit 0 admits, exit 3 asks the train to try later.
 # ci_capacity = ["python3", "scripts/ci_capacity.py"]
 enqueue_retry_seconds = 15
+# First-parent main commits searched for a failing check's history before
+# refreshing a PR built on a red main that is green again.
+# main_history_commits = 10
 quick_tests = ["tests/test_interface.py"]
 quick_gate = ["python3", "-m", "pytest", "-q"]
 # quick_host = "worker"

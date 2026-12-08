@@ -2652,6 +2652,85 @@ for base in sys.argv[2:4]:
             [[[], []], [[], ["generated.txt"]]],
         )
 
+    def test_issue_43_retry_refreshes_only_when_main_fixed_the_failure(self):
+        self.create_git()
+        self.git("switch", "trunk")
+        fork = self.git("merge-base", "trunk", "feature")
+        first = self.git("rev-parse", "trunk")  # main after the fork, before the fix
+        self.git("commit", "--allow-empty", "-m", "fix the red test on main")
+        self.git("push", "origin", "trunk")
+        tip = self.git("rev-parse", "HEAD")
+        head = self.git("rev-parse", "feature")
+        source = """import json, sys, runtime
+runtime.P = runtime.Project('gadgets', config_file=sys.argv[1])
+import train
+calls = []
+train.status = lambda *a: calls.append(['status', a[1]])
+train.refresh_to_draft = lambda n, wt, branch, head, active: calls.append(
+    ['refresh', n, branch, head])
+handled = train.refresh_if_main_fixed(
+    7, 'wt', 'feature', sys.argv[2], json.loads(sys.argv[3]),
+    stacked=sys.argv[4] == 'stacked', active=lambda: True)
+print(json.dumps([handled, calls]))
+"""
+        history_file = self.root / "main-history.json"
+        gh = self.root / "gh"
+        gh.write_text(
+            f"#!{sys.executable}\nimport json, re, sys\n"
+            f"history = json.load(open({str(history_file)!r}))\n"
+            "path = next((a for a in sys.argv if '/check-runs' in a), '')\n"
+            "sha = re.search(r'commits/([0-9a-f]+)/check-runs', path)\n"
+            "if not sha or sha[1] not in history:\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps([{'check_runs': history[sha[1]]}]))\n"
+        )
+        gh.chmod(0o755)
+        self.env["PATH"] = f"{self.root}{os.pathsep}{self.env['PATH']}"
+        rows = [
+            {"name": "required", "bucket": "fail"},
+            {"name": "unit", "bucket": "fail"},
+            {"name": "lint", "bucket": "pass"},
+        ]
+
+        def run(history, rows=rows, stacked=""):
+            history_file.write_text(json.dumps(history))
+            out = subprocess.run(
+                [sys.executable, "-c", source, str(self.config), head,
+                 json.dumps(rows), stacked],
+                cwd=TOOL, env=self.env, text=True, capture_output=True, check=True,
+            )
+            return json.loads(out.stdout)
+
+        def runs(conclusion, *names, status="completed"):
+            return [
+                {"name": name, "status": status, "conclusion": conclusion}
+                for name in names
+            ]
+
+        red = runs("failure", "required", "unit")
+        green = runs("success", "required", "unit")
+        # Main was red at the PR's merge-base and is green now: refresh with main.
+        handled, calls = run({fork: red, first: red, tip: green})
+        self.assertTrue(handled)
+        self.assertEqual(calls[0][:2], ["status", "fixing"])
+        self.assertEqual(calls[-1], ["refresh", 7, "feature", head])
+        # A pending main tip falls back to the latest completed main commit.
+        pending = runs(None, "required", "unit", status="in_progress")
+        handled, calls = run({fork: red, first: green, tip: pending})
+        self.assertTrue(handled)
+        # Stacked PRs are never refreshed by the train.
+        self.assertEqual(run({fork: red, tip: green}, stacked="stacked"), [False, []])
+        # The checks passed on main at the merge-base: a real PR failure, recheck.
+        self.assertEqual(run({fork: green, tip: green}), [False, []])
+        # Main is still red for one of the checks: recheck, do not refresh.
+        still_red = runs("success", "required") + runs("failure", "unit")
+        self.assertEqual(run({fork: red, tip: still_red}), [False, []])
+        # A failing check main never ran is not main's failure.
+        extra = [*rows, {"name": "extra", "bucket": "fail"}]
+        self.assertEqual(run({fork: red, tip: green}, extra), [False, []])
+        # Unreadable main history never refreshes.
+        self.assertEqual(run({tip: green}), [False, []])
+
     def git(self, *args, cwd=None):
         return subprocess.run(
             ["git", *args],
