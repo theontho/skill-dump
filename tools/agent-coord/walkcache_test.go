@@ -93,3 +93,17 @@ func TestAdmissionReusesRecentFootprints(t *testing.T) {
 		t.Fatal("fake footprint cached")
 	}
 }
+
+func TestTreeCPUTelemetryNeverGoesBackWhenAChildLeavesTheTree(t *testing.T) {
+	f := newFixture(t)
+	f.c.leaseCgroups = func(int, bool) map[string]bool { return map[string]bool{} }
+	r := f.ask(1)
+	id := f.lease(r).ID
+	// The tree's CPU time: up 2 s, down when a child leaves, then up 2 s.
+	for i, seconds := range []float64{10, 12, 11, 13} {
+		f.c.sampleTelemetry(float64(i), map[string]float64{id: seconds})
+	}
+	if got := *f.c.tel[id].CPU; got != 4 {
+		t.Fatalf("job CPU %v, want 4", got)
+	}
+}

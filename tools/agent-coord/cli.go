@@ -1434,5 +1434,40 @@ func cmdReport(a *Args) error {
 		"percentile of peak; memory: requested / 95th percentile / largest measured peak (GiB); "+
 		"EFF: CPU time used over cores reserved x run time (peak over request without cgroup data); "+
 		"SUGGEST: p90 peak cores + 15%, p95 memory peak x 1.25 (at least largest + 15%).")
+	longestWaits(records, 5)
 	return nil
+}
+
+// longestWaits prints the n jobs that waited longest and what held them up.
+func longestWaits(records []map[string]any, n int) {
+	waited := []map[string]any{}
+	for _, r := range records {
+		if numOr(r, "w", 0) >= 60 {
+			waited = append(waited, r)
+		}
+	}
+	if len(waited) == 0 {
+		return
+	}
+	sort.SliceStable(waited, func(i, j int) bool { return numOr(waited[i], "w", 0) > numOr(waited[j], "w", 0) })
+	if len(waited) > n {
+		waited = waited[:n]
+	}
+	out("")
+	out("LONGEST WAITS")
+	for _, r := range waited {
+		why := str(r["wk"])
+		if wq, ok := r["wq"].(map[string]any); ok {
+			parts := []string{}
+			for _, k := range sortedKeys(wq) {
+				parts = append(parts, fmt.Sprintf("%s %.0fm", k, fv(wq[k])/60))
+			}
+			why = strings.Join(parts, ", ")
+		}
+		if why == "" || why == "None" {
+			why = "-"
+		}
+		out("  %6.1fm  %-8s %-28s %-16s %s", numOr(r, "w", 0)/60, str(r["id"]), truncateRunes(str(r["lb"]), 28),
+			truncateRunes(str(r["as"]), 16), why)
+	}
 }

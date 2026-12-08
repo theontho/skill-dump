@@ -257,3 +257,19 @@ func TestPeaksSuggestsMemoryPerLabel(t *testing.T) {
 		t.Fatalf("last: %v", got)
 	}
 }
+
+func TestReportListsTheLongestWaitsAndWhatHeldThemUp(t *testing.T) {
+	stdoutBuf, _ := captureOutput(t)
+	longestWaits([]map[string]any{
+		{"id": "L1", "lb": "short", "as": "a", "w": 30.0},
+		{"id": "L2", "lb": "gate", "as": "ship", "w": 1800.0, "wk": "exclusive",
+			"wq": map[string]any{"exclusive": 1500.0, "cores": 300.0}},
+		{"id": "L3", "lb": "build", "as": "b", "w": 600.0, "wk": "mem"},
+	}, 5)
+	got := stdoutBuf.String()
+	if !strings.Contains(got, "LONGEST WAITS") || strings.Contains(got, "L1 ") ||
+		!strings.Contains(got, "cores 5m, exclusive 25m") ||
+		strings.Index(got, "L2") > strings.Index(got, "L3") {
+		t.Fatalf("report:\n%s", got)
+	}
+}

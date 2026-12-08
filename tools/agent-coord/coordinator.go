@@ -31,7 +31,7 @@ type telemetry struct {
 	Groups map[string]map[string]int64
 	Peak   float64
 	CPU    *float64
-	CPU0   *float64
+	CPU0   *float64 // the tree's CPU time at the last sample (without cgroups)
 	Window *[2]float64 // (mono, cpu) at the window's start
 	GPU    *[4]float64 // samples, utilization sum, peak utilization, peak memory
 }

@@ -557,7 +557,12 @@ and a suggested reservation once a label has 3 successful measured runs:
 at its cap cannot show it needs more), `--mem` as the larger of the
 95th-percentile peak times 1.25 and the largest peak plus 15%, and never
 less than 1.25 times the request after a kill. Leases that ended before job
-telemetry are rebuilt from the history (no cgroup counters).
+telemetry are rebuilt from the history (no cgroup counters). Below the table,
+`LONGEST WAITS` lists the five jobs that waited longest and what held them up
+(minutes per reason: `cores`, `mem`, `exclusive`, `lock:NAME`, `line`, ...).
+Without cgroups (macOS, or no systemd scope) a job's CPU time is its process
+tree's, counting only increases, so a child leaving the tree never makes it
+negative.
 
 On Linux, `run` enforces the lease in a systemd user scope (a service when
 detached) with
