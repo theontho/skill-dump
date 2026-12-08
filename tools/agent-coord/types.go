@@ -198,6 +198,14 @@ type Sample struct {
 
 func ptr[T any](v T) *T { return &v }
 
+// lastN is the last n items of list (all of them when n <= 0 or there are fewer).
+func lastN[T any](list []T, n int) []T {
+	if n > 0 && len(list) > n {
+		return list[len(list)-n:]
+	}
+	return list
+}
+
 func human(size float64) string { return fmt.Sprintf("%.1fG", size/float64(GiB)) }
 
 // g formats a number like Python's "{:g}".
