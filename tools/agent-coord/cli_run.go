@@ -385,6 +385,9 @@ func detachedRun(a *Args, command []string) error {
 	if a.Peak != nil {
 		worker = append(worker, fmt.Sprintf("--peak=%d", *a.Peak))
 	}
+	if a.FromReservation != "" {
+		worker = append(worker, "--from-reservation="+a.FromReservation)
+	}
 	for _, name := range a.Lock {
 		worker = append(worker, "--lock="+name)
 	}

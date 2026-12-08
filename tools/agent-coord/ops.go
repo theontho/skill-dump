@@ -213,6 +213,9 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		}
 	}
 	c.State.Next++
+	if truthy(req["from_reservation"]) {
+		return c.fromReservation(lease, pyStr(req["from_reservation"]), running)
+	}
 	tooBig := c.tooBig(lease)
 	if tooBig != "" && !running {
 		return errorReply("asks for %s", tooBig)
