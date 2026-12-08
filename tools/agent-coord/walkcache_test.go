@@ -20,6 +20,7 @@ func TestRealHooksShareOneTreeWalk(t *testing.T) {
 	c.footprint(pid)
 	c.cpuSeconds(pid)
 	c.scopeMemory(pid)
+	c.leaseCgroups(pid, true)
 	if !c.realTrees {
 		t.Fatal("platform treePIDs not marked real")
 	}

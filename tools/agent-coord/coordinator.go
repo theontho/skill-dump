@@ -246,7 +246,12 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		c.gpuSample = gpuUtilization
 	}
 	if c.leaseCgroups == nil {
-		c.leaseCgroups = leaseCgroups
+		c.leaseCgroups = func(pid int, managed bool) map[string]bool {
+			if pid <= 0 {
+				return map[string]bool{}
+			}
+			return leaseCgroupsPIDs(c.walks.tree(pid), managed)
+		}
 	}
 	if c.cgroupStats == nil {
 		c.cgroupStats = cgroupStats
