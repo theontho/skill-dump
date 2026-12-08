@@ -119,7 +119,10 @@ func TestTreeCPUCountsLiveChildrenAndReapedChildrenWhereSupported(t *testing.T) 
 	child := startHelper(t, "spin")
 	active, _ := treeCPUSeconds(pid)
 	child.stop()
-	reaped, _ := treeCPUSeconds(pid)
+	reaped, ok := treeCPUSeconds(pid)
+	if !ok {
+		t.Fatalf("could not read the test's own CPU time after reaping (active %v)", active)
+	}
 	if active-before <= 0.07 {
 		t.Fatalf("active %v before %v", active, before)
 	}
