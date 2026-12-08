@@ -206,10 +206,13 @@ func scopeMemory(pid int) (int64, *int64, bool)          { return 0, nil, false 
 func scopeMemoryPIDs(pids []int) (int64, *int64, bool)   { return 0, nil, false }
 func cpuPressure() *float64                              { return nil }
 func leaseCgroups(pid int, managed bool) map[string]bool { return map[string]bool{} }
-func cgroupStats(group string) map[string]int64          { return nil }
-func newCommandGuard() CommandGuard                      { return nil }
-func measureVMs(sample float64) []VM                     { return nil } // host-wide samples already count unleased VM load
-func diskFreeStatfs(st *unix.Statfs_t) int64             { return int64(st.Bavail) * int64(st.Bsize) }
+func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {
+	return map[string]bool{}
+}
+func cgroupStats(group string) map[string]int64 { return nil }
+func newCommandGuard() CommandGuard             { return nil }
+func measureVMs(sample float64) []VM            { return nil } // host-wide samples already count unleased VM load
+func diskFreeStatfs(st *unix.Statfs_t) int64    { return int64(st.Bavail) * int64(st.Bsize) }
 func diskFree(mount string) int64 {
 	var st unix.Statfs_t
 	if unix.Statfs(mount, &st) != nil {

@@ -690,6 +690,9 @@ func (c *Coordinator) footprintOf(pid int) int64 {
 		return 0
 	}
 	if c.footprints == nil {
+		if v, ok := c.recentFootprint(pid); ok {
+			return v
+		}
 		return c.footprint(pid)
 	}
 	v, ok := c.footprints[pid]

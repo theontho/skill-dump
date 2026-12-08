@@ -352,16 +352,21 @@ func cpuPressureAt(path string) *float64 {
 // job runs in: the agent-coord run scopes in pid's process tree, and for a
 // detached run (managed) the service the runner itself is in.
 func leaseCgroups(pid int, managed bool) map[string]bool {
-	groups := map[string]bool{}
 	if pid <= 0 {
-		return groups
+		return map[string]bool{}
 	}
+	return leaseCgroupsPIDs(treePIDs(pid), managed)
+}
+
+// leaseCgroupsPIDs is leaseCgroups of a walked tree (root first).
+func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {
+	groups := map[string]bool{}
 	if managed {
-		if own := cgroupOf(pid); own != "" && strings.HasSuffix(own, ".service") {
+		if own := cgroupOf(pids[0]); own != "" && strings.HasSuffix(own, ".service") {
 			groups[own] = true
 		}
 	}
-	for _, p := range treePIDs(pid) {
+	for _, p := range pids {
 		if g := cgroupOf(p); isRunScope(g) {
 			groups[g] = true
 		}
