@@ -9,7 +9,6 @@
   "exclude": [
     "tools/agent-coord",
     "tools/agent-usage",
-    "tools/host-telemetry",
     "tools/pr-coordinator",
     "tools/worktree-cleanup",
     "**/__pycache__",
