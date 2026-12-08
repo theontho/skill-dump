@@ -798,6 +798,7 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"service":        serviceMemory(),
 		"projects":       projectRows,
 		"config_errors":  orEmpty(c.config.Errors),
+		"alerts":         append([]*Alert{}, c.State.Alerts...),
 	}
 }
 
