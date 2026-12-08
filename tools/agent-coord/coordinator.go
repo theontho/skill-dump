@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -110,9 +111,14 @@ type Coordinator struct {
 	pending   []pendingJob
 	jobsMonth string
 
-	samples      map[runKey][]float64 // nil until the history is loaded
+	samples      map[runKey][]float64 // nil until loaded (learned.go)
 	peakSamples  map[runKey][]int64
 	coresSamples map[runKey][]float64
+	lastRun      map[runKey]float64 // time of each key's newest run
+	learnedFile  string             // the saved summary (learned.json)
+	learnedTo    float64            // newest history event folded in
+	learnedDirty bool
+	learnedAt    time.Time // last saved
 
 	memUse    map[string]int64
 	memPeak   map[string]int64
@@ -123,6 +129,8 @@ type Coordinator struct {
 	peakOwn   map[string]float64
 
 	footprints map[int]int64 // per admission pass
+	encoded    encodedState  // reused parts of the saved state (save)
+	staleAt    float64       // last forgetStale
 	// Real hooks only: each pid's footprint as the last tick (or the first
 	// pass to need it) read it, so admission after every request reuses the
 	// tick's reading instead of re-reading /proc for every leased process.
@@ -337,8 +345,8 @@ func (c *Coordinator) Prime(s Sample) {
 // -- persistence and housekeeping
 
 func (c *Coordinator) save() {
-	serialized, err := json.Marshal(c.State)
-	if err != nil || string(serialized) == string(c.saved) {
+	serialized, err := c.encodeState()
+	if err != nil || bytes.Equal(serialized, c.saved) {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(c.stateFile), 0o700); err != nil {
@@ -415,6 +423,7 @@ func (c *Coordinator) log(event string, x *Lease, extra map[string]any) {
 func (c *Coordinator) record(e map[string]any) {
 	if c.samples != nil {
 		c.remember(e)
+		c.learnedTo = math.Max(c.learnedTo, numOr(e, "time", 0))
 	}
 	c.appendHistory(e)
 }
@@ -821,6 +830,51 @@ func (c *Coordinator) prune() bool {
 			changed = true
 		}
 	}
+	if now-c.staleAt >= StaleEvery {
+		c.staleAt = now
+		changed = c.forgetStale(now) || changed
+	}
+	return changed
+}
+
+// forgetStale drops what nobody will need again, so the state stays bounded
+// however long the service runs: agents unseen for AgentForget that hold
+// nothing, messages older than MessageForget, and the inbox positions of
+// forgotten agents. Every message left is newer than a returning agent's
+// last visit, so it sees none twice.
+func (c *Coordinator) forgetStale(now float64) bool {
+	changed := false
+	busy := map[string]bool{}
+	for _, x := range append(append([]*Lease{}, c.State.Leases...), c.State.Queue...) {
+		busy[x.Agent] = true
+	}
+	for _, l := range c.State.Locks {
+		busy[l.Agent] = true
+	}
+	for _, w := range c.State.Watchers {
+		busy[w.Agent] = true
+	}
+	for name, a := range c.State.Agents {
+		if !busy[name] && now-a.LastSeen > AgentForget {
+			delete(c.State.Agents, name)
+			c.encoded.agentsAt = time.Time{}
+			changed = true
+		}
+	}
+	for name := range c.State.Read {
+		if _, ok := c.State.Agents[name]; !ok && !busy[name] {
+			delete(c.State.Read, name)
+			changed = true
+		}
+	}
+	keep := 0
+	for keep < len(c.State.Messages) && now-c.State.Messages[keep].Time > MessageForget {
+		keep++
+	}
+	if keep > 0 {
+		c.State.Messages = append([]*Message{}, c.State.Messages[keep:]...)
+		changed = true
+	}
 	return changed
 }
 
@@ -1073,10 +1127,12 @@ func (c *Coordinator) seen(agent, cwd string) {
 	if !ok {
 		entry = &AgentSeen{}
 		c.State.Agents[agent] = entry
+		c.encoded.agentsAt = time.Time{} // a new agent is saved at once
 	}
 	entry.LastSeen = c.now()
-	if cwd != "" {
+	if cwd != "" && cwd != entry.Cwd {
 		entry.Cwd = cwd
+		c.encoded.agentsAt = time.Time{}
 	}
 }
 
@@ -1155,4 +1211,83 @@ func (c *Coordinator) recentFootprint(pid int) (int64, bool) {
 		return 0, false
 	}
 	return m.bytes, true
+}
+
+// Flush saves everything still pending (the state, including agents' last
+// seen times, and what was learned); the service calls it on the way out.
+func (c *Coordinator) Flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.encoded.agentsAt = time.Time{}
+	c.save()
+	c.saveLearned(true)
+}
+
+// AgentsSaveEvery is how stale agents' last-seen times may be in the saved
+// state: they change on every request, and rewriting the whole state for
+// them alone wore the disk (megabytes a minute on a busy host). A new agent
+// or a changed directory is saved at once.
+const AgentsSaveEvery = 60 * time.Second
+
+// encodedState holds the encodings save reuses: the agents (refreshed every
+// AgentsSaveEvery) and the messages (only appended to and trimmed, so
+// unchanged while their count and first and last IDs are).
+type encodedState struct {
+	agents   []byte
+	agentsAt time.Time
+	messages []byte
+	msgKey   [3]int
+}
+
+// encodeState is json.Marshal(c.State), byte for byte, reusing the parts
+// that rarely change.
+func (c *Coordinator) encodeState() ([]byte, error) {
+	s, e := c.State, &c.encoded
+	if e.agents == nil || time.Since(e.agentsAt) >= AgentsSaveEvery {
+		data, err := json.Marshal(s.Agents)
+		if err != nil {
+			return nil, err
+		}
+		e.agents, e.agentsAt = data, time.Now()
+	}
+	key := [3]int{len(s.Messages), -1, -1}
+	if n := len(s.Messages); n > 0 {
+		key[1], key[2] = s.Messages[0].ID, s.Messages[n-1].ID
+	}
+	if e.messages == nil || key != e.msgKey {
+		data, err := json.Marshal(s.Messages)
+		if err != nil {
+			return nil, err
+		}
+		e.messages, e.msgKey = data, key
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(e.agents) + len(e.messages) + 16*1024)
+	part := func(name string, v any, raw []byte) error {
+		if buf.Len() == 0 {
+			buf.WriteString(`{"`)
+		} else {
+			buf.WriteString(`,"`)
+		}
+		buf.WriteString(name)
+		buf.WriteString(`":`)
+		if raw != nil {
+			buf.Write(raw)
+			return nil
+		}
+		data, err := json.Marshal(v)
+		buf.Write(data)
+		return err
+	}
+	for _, err := range []error{
+		part("leases", s.Leases, nil), part("queue", s.Queue, nil), part("messages", nil, e.messages),
+		part("read", s.Read, nil), part("agents", nil, e.agents), part("locks", s.Locks, nil),
+		part("watchers", s.Watchers, nil), part("next", s.Next, nil),
+	} {
+		if err != nil {
+			return nil, err
+		}
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }

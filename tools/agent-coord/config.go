@@ -176,8 +176,15 @@ var (
 	// brief dips.
 	StuckAfter = 120.0
 	// Kept free on every disk beyond all reservations.
-	DiskMargin          = 20 * GiB
-	MaxMessages         = 1000
+	DiskMargin    = 20 * GiB
+	MaxMessages   = 1000
+	StaleEvery    = 3600.0      // how often prune forgets stale agents and messages
+	AgentForget   = 7 * 86400.0 // unseen this long (holding nothing): forgotten
+	MessageForget = 7 * 86400.0 // messages older than this are dropped
+	// ServiceMemoryLimit is the Go runtime's soft memory limit for serve:
+	// above it the collector works harder and returns memory to the system.
+	// Several times the service's working set, so it never thrashes.
+	ServiceMemoryLimit  = int64(128 * MiB)
 	RestartGrace        = 120.0
 	TrackInterval       = 5.0
 	ExclusiveIdleAfter  = 15 * 60.0

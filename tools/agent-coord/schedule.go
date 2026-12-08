@@ -185,7 +185,10 @@ func (c *Coordinator) remember(e map[string]any) {
 	}
 	label, _ := e["label"].(string)
 	agent, _ := e["agent"].(string)
+	at := numOr(e, "time", 0)
+	c.learnedDirty = true
 	for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
+		c.lastRun[key] = math.Max(c.lastRun[key], at)
 		samples := append(c.samples[key], run)
 		if len(samples) > RunsKept {
 			samples = samples[len(samples)-RunsKept:]
@@ -212,18 +215,6 @@ func (c *Coordinator) remember(e map[string]any) {
 			}
 			c.coresSamples[key] = list
 		}
-	}
-}
-
-func (c *Coordinator) loadSamples() {
-	if c.samples != nil {
-		return
-	}
-	c.samples = map[runKey][]float64{}
-	c.peakSamples = map[runKey][]int64{}
-	c.coresSamples = map[runKey][]float64{}
-	for _, e := range readHistory(0, c.historyFile) {
-		c.remember(e)
 	}
 }
 

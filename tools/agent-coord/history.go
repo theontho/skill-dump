@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -65,22 +66,35 @@ func historyFiles(path string) []string {
 // readHistory returns the events at or after since, oldest first.
 func readHistory(since float64, path string) []map[string]any {
 	var events []map[string]any
-	for _, f := range historyFiles(path) {
-		data, err := os.ReadFile(f)
+	eachHistory(since, path, func(e map[string]any) { events = append(events, e) })
+	return events
+}
+
+// eachHistory calls fn with each event at or after since, oldest first,
+// reading one line at a time: the service rebuilds what it learned from the
+// whole history without holding it in memory. Lines that do not parse are
+// skipped.
+func eachHistory(since float64, path string, fn func(map[string]any)) {
+	for _, name := range historyFiles(path) {
+		f, err := os.Open(name)
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			var event map[string]any
-			if json.Unmarshal([]byte(line), &event) != nil || event == nil {
-				continue
+		r := bufio.NewReaderSize(f, 64*1024)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(bytes.TrimSpace(line)) > 0 {
+				var event map[string]any
+				if json.Unmarshal(line, &event) == nil && event != nil && numOr(event, "time", 0) >= since {
+					fn(event)
+				}
 			}
-			if numOr(event, "time", 0) >= since {
-				events = append(events, event)
+			if err != nil {
+				break
 			}
 		}
+		f.Close()
 	}
-	return events
 }
 
 // peaks: per label starting with prefix, the measured peaks of its last runs
