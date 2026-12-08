@@ -133,13 +133,14 @@ type AgentSeen struct {
 	Cwd      string  `json:"cwd,omitempty"`
 }
 
-// State is everything the service keeps in state.json.
+// State is everything the service keeps: state.json, plus messages.jsonl
+// and agents.json for its two bulky parts (sidefiles.go).
 type State struct {
 	Leases   []*Lease              `json:"leases"`
 	Queue    []*Lease              `json:"queue"`
-	Messages []*Message            `json:"messages"`
+	Messages []*Message            `json:"messages,omitempty"` // messages.jsonl (read from older state files)
 	Read     map[string]int        `json:"read"`
-	Agents   map[string]*AgentSeen `json:"agents"`
+	Agents   map[string]*AgentSeen `json:"agents,omitempty"` // agents.json (read from older state files)
 	Locks    map[string]*Lock      `json:"locks"`
 	Watchers []*Watcher            `json:"watchers"`
 	Next     int                   `json:"next"`

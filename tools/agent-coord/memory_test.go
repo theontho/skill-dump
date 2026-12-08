@@ -33,47 +33,113 @@ func appendLines(t *testing.T, path string, lines ...[]byte) {
 	}
 }
 
-func TestEncodeStateMatchesMarshalAndSkipsLastSeenOnlyChanges(t *testing.T) {
+func readLines(t *testing.T, path string) int {
+	t.Helper()
+	data, _ := os.ReadFile(path)
+	return bytes.Count(data, []byte("\n"))
+}
+
+func TestMessagesAndAgentsLiveInTheirOwnFiles(t *testing.T) {
 	f := newFixture(t)
 	wall := wallClock()
 	f.clock.wall = &wall
 	f.ask(1, m("agent", "a"))
 	f.c.post("a", "b", "hello")
 	f.c.seen("b", "/w/b")
-	f.c.encoded = encodedState{}
-	got, err := f.c.encodeState()
-	want, _ := json.Marshal(f.c.State)
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("encodeState differs from json.Marshal:\n%s\n%s", got, want)
-	}
 	f.c.save()
-	saved, _ := os.ReadFile(f.state)
-	// Only a last-seen time moved: not rewritten until AgentsSaveEvery.
+	state, _ := os.ReadFile(f.state)
+	var keys map[string]any
+	if json.Unmarshal(state, &keys) != nil || keys["messages"] != nil || keys["agents"] != nil {
+		t.Fatalf("state.json still carries messages or agents: %s", state)
+	}
+	messages, agents := filepath.Join(f.dir, "messages.jsonl"), filepath.Join(f.dir, "agents.json")
+	if readLines(t, messages) != 1 {
+		t.Fatal("message not appended")
+	}
+	saved, _ := os.ReadFile(agents)
+	// A last-seen time alone is not written until AgentsSaveEvery...
 	wall += 5
 	f.c.seen("b", "/w/b")
 	f.c.save()
-	if now, _ := os.ReadFile(f.state); !bytes.Equal(now, saved) {
-		t.Fatal("rewrote the state for a last-seen time alone")
+	if now, _ := os.ReadFile(agents); !bytes.Equal(now, saved) {
+		t.Fatal("rewrote agents.json for a last-seen time alone")
 	}
-	// A new agent, a new directory and a message are saved at once.
-	for _, change := range []func(){
-		func() { f.c.seen("c", "") },
-		func() { f.c.seen("b", "/w/elsewhere") },
-		func() { f.c.post("c", "a", "hi") },
-	} {
+	// ...a new agent or directory is.
+	for _, change := range []func(){func() { f.c.seen("c", "") }, func() { f.c.seen("b", "/w/elsewhere") }} {
 		change()
 		f.c.save()
-		now, _ := os.ReadFile(f.state)
+		now, _ := os.ReadFile(agents)
 		if bytes.Equal(now, saved) {
-			t.Fatal("change not saved")
+			t.Fatal("agent change not saved")
 		}
 		saved = now
 	}
-	f.c.Flush() // and the shutdown flush includes the newest last-seen times
-	var disk State
-	data, _ := os.ReadFile(f.state)
-	if json.Unmarshal(data, &disk) != nil || disk.Agents["b"].LastSeen != f.c.State.Agents["b"].LastSeen {
-		t.Fatal("flush did not save last-seen times")
+	f.c.post("c", "a", "hi")
+	if readLines(t, messages) != 2 {
+		t.Fatal("second message not appended")
+	}
+	f.c.Flush() // the shutdown flush writes the newest last-seen times
+	c2 := f.make(Options{})
+	if len(c2.State.Messages) != 2 || c2.State.Messages[1].Text != "hi" ||
+		c2.State.Agents["b"].LastSeen != f.c.State.Agents["b"].LastSeen {
+		t.Fatalf("reload: %v %v", c2.State.Messages, c2.State.Agents)
+	}
+}
+
+func TestOlderStateFilesMoveMessagesAndAgentsOut(t *testing.T) {
+	f := newFixture(t)
+	now := wallClock()
+	old := map[string]any{"leases": []any{}, "queue": []any{}, "read": map[string]any{"a": 1}, "locks": map[string]any{},
+		"watchers": []any{}, "next": 3,
+		"messages": []any{map[string]any{"id": 1, "time": now - 60, "from": "x", "to": "a", "text": "one"},
+			map[string]any{"id": 2, "time": now - 30, "from": "x", "to": "a", "text": "two"}},
+		"agents": map[string]any{"a": map[string]any{"last_seen": now - 10, "cwd": "/w/a"}}}
+	data, _ := json.Marshal(old)
+	if err := os.WriteFile(f.state, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := f.make(Options{})
+	if len(c.State.Messages) != 2 || c.State.Agents["a"] == nil {
+		t.Fatalf("older state not read: %v %v", c.State.Messages, c.State.Agents)
+	}
+	c.save()
+	if readLines(t, filepath.Join(f.dir, "messages.jsonl")) != 2 {
+		t.Fatal("messages not moved to messages.jsonl")
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "agents.json")); err != nil {
+		t.Fatal("agents not moved to agents.json")
+	}
+	state, _ := os.ReadFile(f.state)
+	if bytes.Contains(state, []byte(`"messages"`)) || bytes.Contains(state, []byte(`"agents"`)) {
+		t.Fatalf("state.json still carries them: %s", state)
+	}
+}
+
+func TestAMessageAppendedBeforeACrashNeverReusesItsID(t *testing.T) {
+	f := newFixture(t)
+	f.c.post("a", "b", "saved")
+	f.c.save()
+	// Appended, but the state (and its counter) never saved: a crash.
+	f.c.post("a", "b", "unsaved")
+	c := f.make(Options{})
+	if len(c.State.Messages) != 2 || c.State.Next != 3 {
+		t.Fatalf("messages %d, next %d", len(c.State.Messages), c.State.Next)
+	}
+}
+
+func TestMessagesFileIsCompactedAfterTrimming(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < MaxMessages*2; i++ {
+		f.c.post("a", "b", "x")
+		f.c.save()
+	}
+	lines := readLines(t, filepath.Join(f.dir, "messages.jsonl"))
+	if lines > MaxMessages+MaxMessages/2+1 || len(f.c.State.Messages) != MaxMessages {
+		t.Fatalf("%d lines on disk, %d kept", lines, len(f.c.State.Messages))
+	}
+	c := f.make(Options{})
+	if len(c.State.Messages) != MaxMessages || c.State.Messages[MaxMessages-1].ID != 2*MaxMessages {
+		t.Fatalf("reloaded %d, last %d", len(c.State.Messages), c.State.Messages[len(c.State.Messages)-1].ID)
 	}
 }
 

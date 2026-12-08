@@ -25,7 +25,7 @@ import (
 // bounded however long the service runs, and outlives rotated history files.
 
 const (
-	learnedVersion   = 1
+	learnedVersion = 1
 	// LearnedSaveEvery bounds how often the ~1 MB summary is rewritten. A
 	// crash before a save loses nothing: the summary is then behind the
 	// history, and startup rebuilds it (well under a second). Shutdown saves.

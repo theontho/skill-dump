@@ -464,9 +464,14 @@ missing, unreadable or behind the history (a crash before its last save), so
 learning outlives rotated history files. Labels with no run in the 90 days
 before the newest run are dropped.
 
-The state drops agents unseen for 7 days that hold nothing, messages older than
-7 days, and those agents' inbox positions. Agents' last-seen times are written
-at most once a minute. The service runs with a 128 MiB soft memory limit
+`state.json` holds only the leases, the line, locks, watchers and inbox
+positions, and is rewritten on each change. Messages are appended to
+`messages.jsonl`, which is compacted once trimming leaves it half again as
+long as what is kept. The agents seen go in `agents.json`, written when one
+appears or changes directory, and last-seen times at most once a minute.
+Older state files that still carry messages or agents are moved over on the
+first save. Agents unseen for 7 days that hold nothing, messages older than 7
+days, and those agents' inbox positions are dropped. The service runs with a 128 MiB soft memory limit
 (`GOMEMLIMIT` overrides it). `status --json` reports its own memory under
 `service`.
 
