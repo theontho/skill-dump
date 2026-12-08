@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -656,5 +657,15 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"unleased_cores": round(c.unleased(), 1),
 		"busy_cores":     round(c.busy, 1),
 		"available":      available,
+		"service":        serviceMemory(),
 	}
+}
+
+// serviceMemory is the service's own memory (Go runtime figures, bytes):
+// heap in use, memory held from the system, and what it has returned.
+func serviceMemory() map[string]any {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return map[string]any{"heap_inuse": m.HeapInuse, "sys": m.Sys, "released": m.HeapReleased,
+		"retained": m.Sys - m.HeapReleased}
 }

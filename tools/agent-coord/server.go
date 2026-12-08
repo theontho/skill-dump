@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
 	"sync"
@@ -23,6 +25,11 @@ import (
 // serve answers requests until SIGTERM or SIGINT. On Windows socketPath is
 // the endpoint file, and a second server for the same endpoint exits at once.
 func serve(socketPath, stateFile string, opts Options) error {
+	// A long-running service: keep the heap near what it uses (GOMEMLIMIT
+	// overrides).
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(ServiceMemoryLimit)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	return serveContext(ctx, socketPath, stateFile, opts, nil)
@@ -61,6 +68,12 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		opts.CommandGuard = newCommandGuard()
 	}
 	coordinator := newCoordinator(stateFile, opts)
+	// Load what was learned now, not on the first request; a rebuild from the
+	// history leaves garbage behind, so hand that memory back to the system.
+	coordinator.mu.Lock()
+	coordinator.loadSamples()
+	coordinator.mu.Unlock()
+	debug.FreeOSMemory()
 
 	var listener net.Listener
 	var err error
@@ -139,6 +152,7 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 	}
 	wg.Wait()
 	coordinator.FinishJobs() // records of leases that just ended
+	coordinator.Flush()
 	if windows {
 		fmt.Fprintln(stdout, "agent-coord: stopped")
 	}
@@ -221,8 +235,22 @@ func (o *opCounter) snapshot() map[string]int64 {
 
 // profile writes a CPU profile of the next "seconds" (1-300, default 30) to
 // the state directory and returns its path with the requests by op that
-// arrived meanwhile. It runs outside the coordinator's lock.
+// arrived meanwhile; with "kind":"heap", a heap profile (after a GC) at once
+// with the service's memory. It runs outside the coordinator's lock.
 func profile(c *Coordinator, req map[string]any) map[string]any {
+	if req["kind"] == "heap" {
+		runtime.GC()
+		path := filepath.Join(filepath.Dir(c.stateFile), fmt.Sprintf("heap-%d.pprof", time.Now().Unix()))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		defer f.Close()
+		if err := pprof.WriteHeapProfile(f); err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return map[string]any{"path": path, "memory": serviceMemory()}
+	}
 	seconds := 30.0
 	if v, ok := req["seconds"].(float64); ok {
 		seconds = v
