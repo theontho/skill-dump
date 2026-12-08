@@ -95,7 +95,8 @@ agent-coord run --io --label "reference download" -- curl -fLO https://example.o
 agent-coord run --cores 6 --mem 40G --exclusive-lock gpu --headroom 2 --label "gpu timing" -- ...
 
 # Whole-machine timed run: waits for every other lease to end, then holds new ones back.
-agent-coord run --cores 6 --mem 12G --exclusive --label "windows timing" -- ...
+# For runs under an hour (see "Long whole-machine leases").
+agent-coord run --cores 6 --mem 12G --exclusive --label "windows timing" --expect 20m -- ...
 
 # Lease for a job already started (until its PID exits).
 agent-coord hold --cores 6 --mem 10G --label "Windows VM full SNP" --pid 3442633
@@ -177,6 +178,20 @@ subject to queue order, measured capacity, memory and headroom. It never
 receives a held lock. This is not preemption: any backfill already admitted
 can finish if the holder resumes. Release the phase lock rather than relying
 on idle backfill.
+
+### Long whole-machine leases
+
+Whole-machine `--exclusive` stops every other job, so it is kept short:
+
+- A request with `--expect` over 1 h is refused. Use `--exclusive-lock NAME`
+  with `--headroom N` for long timing runs.
+- Once it has kept work waiting 30 min, its holder and all agents are told.
+- Held over 1 h while others wait, it becomes a `--headroom` lease. It then
+  counts at the cores it was measured using (rounded up) and keeps 2 more
+  (or its own `--headroom`) unclaimed, and other work starts in the rest.
+  The holder and everyone are told; the job keeps running.
+- `agent-coord demote ID [--headroom N]` does that at once, e.g. from the
+  holder or a supervisor.
 
 ## How admission works
 

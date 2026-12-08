@@ -40,7 +40,7 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	}
 	handlers := map[string]func(map[string]any, string) reply{
 		"acquire": c.opAcquire, "watch": c.opWatch, "poll": c.opPoll, "phase": c.opPhase,
-		"release": c.opRelease, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
+		"release": c.opRelease, "demote": c.opDemote, "notice": c.opNotice, "check": c.opCheck, "lock": c.opLock,
 		"unlock": c.opUnlock, "send": c.opSend, "inbox": c.opInbox, "ping": c.opPing,
 		"agents": c.opAgents, "status": c.opStatus,
 	}
@@ -109,6 +109,10 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	if hasExpect && !validExpect(expect) {
 		return errorReply("expect must be a positive finite duration")
+	}
+	if seconds, _ := num(expect); hasExpect && truthy(req["exclusive"]) && !truthy(req["running"]) && seconds > ExclusiveMaxExpect {
+		return errorReply("--exclusive stops all other work, so it is for runs under %.0f min; for a long timing run "+
+			"use --exclusive-lock NAME (e.g. gpu) with --headroom N", ExclusiveMaxExpect/60)
 	}
 	var peak int64
 	if truthy(req["peak"]) {
