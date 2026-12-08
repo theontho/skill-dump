@@ -9,6 +9,8 @@ import "os"
 //	alive(pid int) bool
 //	processStart(pid int) string                 // Linux /proc start time; "" if gone/zombie or unsupported
 //	signalProcess(pid int, start string, sig os.Signal, scope string) // no-op unless identity (and scope) match
+//	procFacts(pid int) (procFact, bool)          // parent, real user, identity (safesignal_*.go)
+//	safeSignal(pid int, start string, sig os.Signal) error // the only way to signal: see safesignal.go
 //	unitPID(name string) int                     // systemd --user MainPID / launchd pid; 0 if none
 //	unitName(name string) (string, error)        // validate; add ".service" on Linux
 //	readPidfile(path string) int
