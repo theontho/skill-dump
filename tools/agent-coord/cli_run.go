@@ -171,6 +171,7 @@ func cmdRun(a *Args) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	warnSize(reply)
 	leaseID := str(reply["id"])
 
 	var (
@@ -380,6 +381,9 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.NotifyOnFail != "" {
 		worker = append(worker, "--notify-on-fail="+a.NotifyOnFail)
+	}
+	if a.Peak != nil {
+		worker = append(worker, fmt.Sprintf("--peak=%d", *a.Peak))
 	}
 	for _, name := range a.Lock {
 		worker = append(worker, "--lock="+name)

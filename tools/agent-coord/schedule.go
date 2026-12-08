@@ -64,6 +64,16 @@ func (c *Coordinator) admitPass() bool {
 				head.ID, head.Label, human(float64(head.Mem))))
 			changed = true
 		}
+		if !head.SizeTold && (kind == "mem" || kind == "available") && c.oversized(head) != "" {
+			peak, _ := c.labelPeak(head)
+			if size := withMargin(peak); c.fitsAt(head, size) {
+				head.SizeTold = true
+				c.post("agent-coord", head.Agent, fmt.Sprintf(
+					"%s (%s) waits for %s of memory but would start now at --mem %s: its label peaked at %s.",
+					head.ID, head.Label, human(float64(head.Mem)), human(float64(size)), human(float64(peak))))
+				changed = true
+			}
+		}
 		before := head.ProjectedStart
 		c.projection(head)
 		if (before == nil) != (head.ProjectedStart == nil) || (before != nil && *before != *head.ProjectedStart) {

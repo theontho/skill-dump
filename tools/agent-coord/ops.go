@@ -110,6 +110,14 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	if hasExpect && !validExpect(expect) {
 		return errorReply("expect must be a positive finite duration")
 	}
+	var peak int64
+	if truthy(req["peak"]) {
+		p, ok := num(req["peak"])
+		if !ok || p < 0 || p > mem {
+			return errorReply("--peak must be a size no larger than --mem")
+		}
+		peak = int64(p)
+	}
 	label := pyStr(req["label"])
 	var estimate float64
 	var source string
@@ -136,6 +144,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	lease.IO = truthy(req["io"])
 	lease.Reserve = truthy(req["reserve"])
+	lease.Peak = peak
 	if truthy(req["repo"]) {
 		repo := []rune(pyStr(req["repo"]))
 		if len(repo) > 100 {
@@ -237,7 +246,11 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		c.log("requested", lease, map[string]any{"reason": reason})
 	}
 	c.admit()
-	return c.withID(lease.ID)
+	out := c.withID(lease.ID)
+	if warning := c.oversized(lease); warning != "" {
+		out["warning"] = warning
+	}
+	return out
 }
 
 func (c *Coordinator) withID(id string) reply {
@@ -484,6 +497,9 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	if truthy(req["headroom"]) {
 		probe.Headroom = getFloat(req, "headroom", 0)
 	}
+	if truthy(req["peak"]) {
+		probe.Peak = min(int64(getFloat(req, "peak", 0)), probe.Mem)
+	}
 	if truthy(req["priority"]) {
 		p := pyStr(req["priority"])
 		if !knownPriority(p) {
@@ -498,10 +514,14 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 			reason = fmt.Sprintf("%d request(s) already waiting", len(c.State.Queue))
 		}
 	}
-	if reason == "" {
-		return reply{"ok": true, "reason": nil}
+	out := reply{"ok": reason == "", "reason": nil}
+	if reason != "" {
+		out["reason"] = reason
 	}
-	return reply{"ok": false, "reason": reason}
+	if warning := c.oversized(probe); warning != "" {
+		out["warning"] = warning
+	}
+	return out
 }
 
 func (c *Coordinator) opLock(req map[string]any, agent string) reply {

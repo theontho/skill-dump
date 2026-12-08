@@ -105,11 +105,58 @@ func (c *Coordinator) cpuLimit(req *Lease) float64 {
 	return cores * c.cpuOvercommit
 }
 
+// memClaim is the memory admission counts for x: its size, or with --peak
+// that peak plus PeakSizingMargin (--mem stays the hard cap).
 func (c *Coordinator) memClaim(x *Lease) int64 {
 	if x.IO && x.Granted != nil {
 		return max(x.Mem, c.footprintOf(x.PID))
 	}
+	if x.Peak > 0 && !x.IO {
+		return min(x.Mem, withMargin(x.Peak))
+	}
 	return x.Mem
+}
+
+func withMargin(peak int64) int64 {
+	return int64(math.Ceil(float64(peak) * (1 + PeakSizingMargin)))
+}
+
+// labelPeak is the largest measured peak of x's label's recent runs: this
+// agent's, else any agent's, and how many runs that is.
+func (c *Coordinator) labelPeak(x *Lease) (int64, int) {
+	c.runs(x.Agent, x.Label) // loads the history once
+	peaks := c.peakSamples[agentKey(x.Agent, x.Label)]
+	if len(peaks) == 0 {
+		peaks = c.peakSamples[anyKey(x.Label)]
+	}
+	var top int64
+	for _, p := range peaks {
+		top = max(top, p)
+	}
+	return top, len(peaks)
+}
+
+// oversized is a warning when x asks for more than OversizeFactor times
+// its label's measured peak (and at least OversizeMin more), or "".
+func (c *Coordinator) oversized(x *Lease) string {
+	if x.IO || x.Peak > 0 {
+		return ""
+	}
+	peak, runs := c.labelPeak(x)
+	if runs == 0 || peak <= 0 || float64(x.Mem) <= OversizeFactor*float64(peak) || x.Mem-peak < OversizeMin {
+		return ""
+	}
+	return fmt.Sprintf("--mem %s is over %gx what %s peaked at (%s over %d run(s)); --mem %s (peak + %.0f%%) "+
+		"would do, or pass --peak if you measured it elsewhere", human(float64(x.Mem)), OversizeFactor, x.Label,
+		human(float64(peak)), runs, human(float64(withMargin(peak))), PeakSizingMargin*100)
+}
+
+// fitsAt says whether x would start now, ignoring the line, at mem.
+func (c *Coordinator) fitsAt(x *Lease, mem int64) bool {
+	probe := *x
+	probe.Mem, probe.Peak = mem, 0
+	kind, _ := c.why(&probe)
+	return kind == ""
 }
 
 // measuredMemOf attributes a PID's footprint only once, even across
@@ -188,6 +235,9 @@ func (c *Coordinator) growth(x *Lease, now float64) int64 {
 func (c *Coordinator) labelCeiling(x *Lease) (int64, bool) {
 	if !MemHistory || x.IO {
 		return 0, false
+	}
+	if x.Peak > 0 {
+		return withMargin(x.Peak), true
 	}
 	c.runs(x.Agent, x.Label) // loads the history once
 	peaks := c.peakSamples[agentKey(x.Agent, x.Label)]
@@ -620,21 +670,22 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	// Memory: by reservation (every lease at its size, as always), or by
 	// measured use (see memRoom) when that does not fit.
 	kind, reason := "", ""
-	if usedMem+req.Mem > mem {
+	need := c.memClaim(req)
+	if usedMem+need > mem {
 		kind, reason = "mem", fmt.Sprintf("%s of %s free", human(float64(max(mem-usedMem, 0))), human(float64(mem)))
 	} else if c.available != nil {
 		// The sample does not yet include warming leases' full claims,
 		// including jobs granted earlier in this admission pass.
 		var growth int64
 		for _, x := range c.warming() {
-			growth += max(0, x.Mem-c.footprintOf(x.PID))
+			growth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
 		}
 		available := *c.available - ReserveMem - growth
-		if req.Mem > available {
+		if need > available {
 			kind, reason = "available", fmt.Sprintf("only %s of memory actually available", human(float64(max(available, 0))))
 		}
 	}
-	if kind != "" && !c.memFits(req.Mem, nil) {
+	if kind != "" && !c.memFits(need, nil) {
 		if room, over, ok := c.memRoom(nil); ok {
 			reason = fmt.Sprintf("%s by reservation; %s by measured use (after growth allowances and a safety margin)",
 				reason, human(float64(max(min(room, over), 0))))
@@ -672,11 +723,12 @@ func (c *Coordinator) stuck(req *Lease) bool {
 	if c.now()-req.Asked < StuckAfter {
 		return false
 	}
-	if req.Mem <= *c.available-ReserveMem {
+	need := c.memClaim(req)
+	if need <= *c.available-ReserveMem {
 		return false // fits now: anything holding it up is not memory
 	}
 	freed := sumValues(c.measuredMemOf(c.State.Leases))
-	return req.Mem > *c.available+freed-ReserveMem
+	return need > *c.available+freed-ReserveMem
 }
 
 // blocked is why req can't start now, ignoring the line, or "".
