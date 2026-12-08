@@ -286,7 +286,7 @@ type fakeChild struct{ code int }
 func (c fakeChild) Wait() int              { return c.code }
 func (c fakeChild) Signal(os.Signal) error { return nil }
 func (c fakeChild) Kill() error            { return nil }
-func (c fakeChild) Pid() int               { return 1 }
+func (c fakeChild) Pid() int               { return 0 } // never a real process: run caps its tree
 
 func runCLI(t *testing.T, code int, flags ...string) (int, []map[string]any, []string, int, string) {
 	t.Helper()

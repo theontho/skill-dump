@@ -364,7 +364,9 @@ type darwinCaps struct {
 }
 
 func startCaps(root int, cores float64, mem int64, notify func(kind, text string)) Caps {
-	if !DarwinCaps {
+	// Never cap launchd's tree (every process) or the client itself: the
+	// caps would stop or terminate everything the user runs.
+	if !DarwinCaps || root <= 1 || root == os.Getpid() {
 		return nil
 	}
 	return startDarwinCaps(root, cores, mem, notify)
@@ -417,6 +419,9 @@ func (c *darwinCaps) Resume() {
 // was found (never a reused PID).
 func (c *darwinCaps) signal(sig syscall.Signal) {
 	for key := range c.procs {
+		if key.pid <= 1 || key.pid == os.Getpid() {
+			continue // never launchd or this client, whatever was tracked
+		}
 		if k, ok := processInfo(key.pid); ok && k.start == key.start {
 			_ = syscall.Kill(key.pid, sig)
 		}
@@ -427,7 +432,7 @@ func (c *darwinCaps) collect() map[any]ProcSample {
 	table := processTable()
 	children := childrenMap(table)
 	var roots []procKey
-	if k, ok := table[c.root]; ok {
+	if k, ok := table[c.root]; ok && c.root > 1 {
 		roots = append(roots, procKey{c.root, k.start})
 	}
 	for key := range c.procs {
@@ -445,7 +450,7 @@ func (c *darwinCaps) collect() map[any]ProcSample {
 	sample := map[any]ProcSample{}
 	procs := map[procKey]bool{}
 	for key := range found {
-		if table[key.pid].zombie {
+		if key.pid <= 1 || key.pid == os.Getpid() || table[key.pid].zombie {
 			continue
 		}
 		info, ok := rusage(key.pid)

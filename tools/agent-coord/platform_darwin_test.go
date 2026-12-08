@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"sync"
 	"syscall"
 	"testing"
@@ -100,4 +101,16 @@ func TestLaunchdPIDParsing(t *testing.T) {
 	if got := parseUnitPID("state = waiting\n", launchdPIDPattern); got != 0 {
 		t.Fatal(got)
 	}
+}
+
+func TestCapsNeverCoverLaunchdOrThisProcess(t *testing.T) {
+	for _, root := range []int{-1, 0, 1, os.Getpid()} {
+		if caps := startCaps(root, 1, MiB, nil); caps != nil {
+			caps.Close()
+			t.Fatalf("caps started on root %d", root)
+		}
+	}
+	// Even a tracked launchd (or this process) is never signalled.
+	c := &darwinCaps{procs: map[procKey]bool{{1, 0}: true, {os.Getpid(), 0}: true}}
+	c.signal(syscall.SIGCONT)
 }
