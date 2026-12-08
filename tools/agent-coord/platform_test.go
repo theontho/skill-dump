@@ -44,9 +44,15 @@ func TestMain(m *testing.M) {
 	case "spin-forever":
 		for {
 		}
-	case "spin": // 0.1 s of CPU, then wait for stdin
-		start := time.Now()
-		for time.Since(start) < 150*time.Millisecond {
+	case "spin": // 0.15 s of CPU, then wait for stdin
+		// Count CPU time, not wall time: on a loaded host 150 ms of
+		// spinning can get under 0.07 s of CPU (#74).
+		for start := time.Now(); time.Since(start) < 30*time.Second; {
+			if used, ok := cpuSeconds(os.Getpid(), false); ok && used >= 0.15 {
+				break
+			}
+			for t := time.Now(); time.Since(t) < 5*time.Millisecond; {
+			}
 		}
 		fmt.Println("ready")
 		_, _ = io.ReadAll(os.Stdin)
