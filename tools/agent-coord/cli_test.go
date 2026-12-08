@@ -619,3 +619,23 @@ func TestServiceRunNotifiesOnFailure(t *testing.T) {
 		t.Fatalf("success sent a notice: %q", inbox)
 	}
 }
+
+func TestDetachedUnitsRunTheStableLauncher(t *testing.T) {
+	dir := t.TempDir()
+	versioned := filepath.Join(dir, "agent-coord-abc123", "agent-coord")
+	os.MkdirAll(filepath.Dir(versioned), 0o700)
+	os.WriteFile(versioned, []byte("#!/bin/sh\n"), 0o700)
+	launcher := filepath.Join(dir, "bin", "agent-coord")
+	os.MkdirAll(filepath.Dir(launcher), 0o700)
+	if err := os.Symlink(versioned, launcher); err != nil {
+		t.Skip("no symlinks here")
+	}
+	other := filepath.Join(dir, "other")
+	os.WriteFile(other, []byte("x"), 0o700)
+	if got := stablePath(versioned, []string{other, launcher}); got != launcher {
+		t.Fatalf("got %s, want the launcher", got)
+	}
+	if got := stablePath(versioned, []string{other, "relative/agent-coord"}); got != versioned {
+		t.Fatalf("got %s, want the binary itself", got)
+	}
+}
