@@ -454,6 +454,22 @@ agent-coord history --peaks "gate:" --json   # {label: {runs, ok, mem_peak_max, 
 It looks at each label's last 10 measured runs (`--last N`) in the last 30
 days (`--since`), and suggests `--mem` as the largest memory peak plus 15%.
 
+### What the service keeps
+
+What the service learns from finished runs (run times and memory and CPU peaks
+per agent and label, for `--expect` estimates and memory admission) is saved as
+a small summary, `~/.local/state/agent-coord/learned.json`, and loaded at
+startup. It is rebuilt from the history, one event at a time, only when it is
+missing, unreadable or behind the history (a crash before its last save), so
+learning outlives rotated history files. Labels with no run in the 90 days
+before the newest run are dropped.
+
+The state drops agents unseen for 7 days that hold nothing, messages older than
+7 days, and those agents' inbox positions. Agents' last-seen times are written
+at most once a minute. The service runs with a 128 MiB soft memory limit
+(`GOMEMLIMIT` overrides it). `status --json` reports its own memory under
+`service`.
+
 ## Job telemetry and report
 
 When a lease ends, the service appends one compact record to
