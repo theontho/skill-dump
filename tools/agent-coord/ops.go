@@ -85,6 +85,17 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	if cores <= 0 || mem < 0 {
 		return errorReply("cores must be positive and mem not negative")
 	}
+	high, ranged, err := maxCores(req, cores)
+	if err != "" {
+		return errorReply("%s", err)
+	}
+	if ranged && (truthy(req["exclusive"]) || truthy(req["exclusive_locks"]) || truthy(req["headroom"]) ||
+		truthy(req["io"]) || truthy(req["running"]) || truthy(req["reserve"]) || truthy(req["from_reservation"])) {
+		// A reservation's capacity is fixed: a range started in it could not
+		// grow without taking from others, nor give back what it took.
+		return errorReply("MIN:MAX cores are for ordinary run leases; timing runs (--exclusive, " +
+			"--exclusive-lock, --headroom), --io, --reserve, --from-reservation and hold take a fixed --cores")
+	}
 	scoped := strList(req["exclusive_locks"])
 	headroom := 0.0
 	if truthy(req["headroom"]) {
@@ -150,13 +161,30 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	lease.Reserve = truthy(req["reserve"])
 	lease.Peak = peak
 	if truthy(req["repo"]) {
-		repo := []rune(pyStr(req["repo"]))
-		if len(repo) > 100 {
-			repo = repo[:100]
-		}
-		lease.Repo = string(repo)
+		lease.Repo = truncateRunes(pyStr(req["repo"]), 100)
+	}
+	if truthy(req["project"]) {
+		lease.Project = truncateRunes(pyStr(req["project"]), 100)
+	}
+	if isInt(req["client"]) {
+		v, _ := num(req["client"])
+		lease.Client = int(v)
 	}
 	running := truthy(req["running"])
+	if truthy(req["resizable"]) && !running {
+		// The client runs the command in a scope of this name; the service
+		// resizes only scopes it named, by that exact name.
+		lease.Scope = scopeFor(lease)
+	}
+	if ranged && high > cores {
+		// Queued at MIN; granted up to MAX. Resized while running only if it
+		// runs in a scope (else fixed at the size it starts with: MIN).
+		lease.MinCores, lease.MaxCores = cores, math.Min(high, c.capacityCores())
+		lease.Elastic = lease.Scope != "" && lease.MaxCores > cores
+		if lease.MaxCores <= cores {
+			lease.MinCores, lease.MaxCores = 0, 0
+		}
+	}
 	lease.PrivateTmp = truthy(req["private_tmp"]) && !running
 	if truthy(req["priority"]) && !running {
 		lease.Priority = pyStr(req["priority"])
@@ -263,6 +291,24 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	return out
 }
 
+// maxCores is the request's MAX cores (MIN:MAX), if it has one.
+func maxCores(req map[string]any, low float64) (float64, bool, string) {
+	v, ok := req["max_cores"]
+	if !ok || v == nil {
+		return 0, false, ""
+	}
+	high, isNum := num(v)
+	if _, isBool := v.(bool); isBool || !isNum || math.IsInf(high, 0) || math.IsNaN(high) || high < low {
+		return 0, false, "max cores must be a number no smaller than min cores"
+	}
+	return high, true, ""
+}
+
+func (c *Coordinator) capacityCores() float64 {
+	cores, _ := c.capacity()
+	return cores
+}
+
 func (c *Coordinator) withID(id string) reply {
 	out := c.ticket(id)
 	out["id"] = id
@@ -313,6 +359,16 @@ func (c *Coordinator) ticket(id string) reply {
 	for _, x := range c.State.Leases {
 		if x.ID == id {
 			out := reply{"state": "granted"}
+			if x.MaxCores > 0 { // a MIN:MAX lease: its grant (other replies are as before)
+				out["cores"], out["min_cores"], out["max_cores"] = x.Cores, x.MinCores, x.MaxCores
+				out["elastic"], out["reason"] = x.Elastic, "granted"
+				if x.Scope != "" {
+					out["scope"] = x.Scope
+				}
+				if x.ResizeNote != "" {
+					out["reason"] = x.ResizeNote
+				}
+			}
 			if x.MissingSince != nil {
 				out["restarting"] = true
 			}
@@ -343,8 +399,19 @@ func (c *Coordinator) queueReason(x *Lease) string {
 	return "waiting"
 }
 
+// opPoll is a client's poll; a running MIN:MAX client also reports, once,
+// that its scope exists (only the lease's own client, by its pid).
 func (c *Coordinator) opPoll(req map[string]any, _ string) reply {
-	return c.ticket(getStr(req, "id", "None"))
+	id := getStr(req, "id", "None")
+	if truthy(req["scope_ready"]) {
+		pid, _ := num(req["pid"])
+		for _, x := range c.State.Leases {
+			if x.ID == id && int(pid) == x.PID && x.PID > 0 {
+				x.ScopeReady = true
+			}
+		}
+	}
+	return c.ticket(id)
 }
 
 func (c *Coordinator) phaseRelease(x *Lease, name string) {
@@ -520,6 +587,24 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		}
 		probe.Priority = p
 	}
+	if truthy(req["project"]) {
+		probe.Project = truncateRunes(pyStr(req["project"]), 100)
+	}
+	if truthy(req["repo"]) {
+		probe.Repo = truncateRunes(pyStr(req["repo"]), 100)
+	}
+	if isInt(req["client"]) {
+		v, _ := num(req["client"])
+		probe.Client = int(v)
+	}
+	high, ranged, bad := maxCores(req, probe.Cores)
+	if bad != "" {
+		return errorReply("%s", bad)
+	}
+	if ranged && high > probe.Cores {
+		probe.MinCores, probe.MaxCores = probe.Cores, math.Min(high, c.capacityCores())
+		probe.Elastic = truthy(req["resizable"]) && probe.MaxCores > probe.Cores
+	}
 	reason := c.blocked(probe)
 	if reason == "" && len(c.State.Queue) > 0 && !c.mayPass(probe) {
 		reason = probe.BackfillReason
@@ -530,6 +615,8 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	out := reply{"ok": reason == "", "reason": nil, "queue": len(c.State.Queue)}
 	if reason != "" {
 		out["reason"] = reason
+	} else {
+		out["cores"] = c.grantSize(probe)
 	}
 	cores, mem := c.capacity()
 	usedCores, usedMem := c.usage(nil)
@@ -651,17 +738,28 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 			"margin": int64(MemMargin * float64(c.memTotal())),
 			"free":   max(min(room, over), 0), "overcommit": MemOvercommit}
 	}
+	projectRows, holdingBack := c.projectRows()
 	leases := []map[string]any{}
 	for _, x := range c.State.Leases {
 		m := toMap(x)
+		m["project"] = c.project(x)
+		if names := holdingBack[x.ID]; len(names) > 0 {
+			m["holding_back"] = names
+		}
 		if x.IO {
 			m["measured_cores"], m["claimed_mem"] = round(c.cpuClaim(x), 2), c.memClaim(x)
+		} else if raw, ok := c.rawCores[x.ID]; ok {
+			m["measured_cores"] = round(raw, 2)
+		}
+		if x.MaxCores > 0 && x.Cores < x.MaxCores && (x.ResizeKind == "preempted" || x.ResizeKind == "idle") {
+			m["shrunk"] = true
 		}
 		leases = append(leases, measured(x, m))
 	}
 	queue := []map[string]any{}
 	for _, x := range c.State.Queue {
 		m := toMap(x)
+		m["project"] = c.project(x)
 		m["reason"] = c.queueReason(x)
 		queue = append(queue, m)
 	}
@@ -698,7 +796,48 @@ func (c *Coordinator) opStatus(_ map[string]any, _ string) reply {
 		"busy_cores":     round(c.busy, 1),
 		"available":      available,
 		"service":        serviceMemory(),
+		"projects":       projectRows,
+		"config_errors":  orEmpty(c.config.Errors),
 	}
+}
+
+// projectRows are the active projects for status (weight, share, cores
+// held, requests waiting, and a warning when fixed leases of other projects
+// keep one below its share while elastic leases are involved), and which
+// projects each such fixed lease holds back.
+func (c *Coordinator) projectRows() ([]map[string]any, map[string][]string) {
+	projects := c.projects()
+	shares := c.shares(projects)
+	rows := []map[string]any{}
+	holdingBack := map[string][]string{}
+	involved := c.elasticInvolved(nil)
+	for _, name := range sortedKeys(projects) {
+		entry := projects[name]
+		waitingCores := 0.0
+		cpuWait := false
+		for _, x := range entry.waiting {
+			waitingCores += x.Cores
+			if involved && !cpuWait {
+				kind, _ := c.why(x)
+				cpuWait = isCPUWait(kind)
+			}
+		}
+		row := map[string]any{"name": name, "weight": c.weight(name), "share": round(shares[name], 2),
+			"held": round(entry.held, 2), "waiting": len(entry.waiting), "waiting_cores": waitingCores}
+		if cpuWait && involved && entry.held < shares[name]-1e-9 {
+			if fixed := c.holdingBack(name, projects, shares); len(fixed) > 0 {
+				ids := []string{}
+				for _, x := range fixed {
+					ids = append(ids, x.ID)
+					holdingBack[x.ID] = append(holdingBack[x.ID], name)
+				}
+				row["warning"] = fmt.Sprintf("below its fair share while fixed leases %s hold more than their "+
+					"share (fixed leases are never shrunk)", strings.Join(ids, ", "))
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows, holdingBack
 }
 
 // serviceMemory is the service's own memory (Go runtime figures, bytes):

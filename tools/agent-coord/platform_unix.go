@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"syscall"
@@ -17,6 +16,9 @@ import (
 )
 
 const oNonblock = syscall.O_NONBLOCK
+
+// notifySignal is what run --notify-signal sends its command on a grant change.
+var notifySignal os.Signal = syscall.SIGUSR1
 
 func alive(pid int) bool {
 	if pid <= 0 || pid >= 1<<31 {
@@ -94,12 +96,7 @@ func limited(cmd []string, cores float64, mem int64, unit string) []string {
 	if darwin {
 		return low
 	}
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
-	}
-	_, lookErr := exec.LookPath("systemd-run")
-	if _, err := os.Stat(filepath.Join(runtimeDir, "bus")); lookErr != nil || err != nil {
+	if !hasScopes() {
 		fmt.Fprintln(os.Stderr, "agent-coord: no systemd user session; running uncapped at low priority")
 		return low
 	}

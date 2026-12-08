@@ -346,11 +346,7 @@ func lowPriority(cmd []string) []string {
 }
 
 func systemdLimits(cores float64, mem int64) []string {
-	quota := int(cores * 100)
-	if quota < 1 {
-		quota = 1
-	}
-	return []string{"-p", fmt.Sprintf("CPUQuota=%d%%", quota), "-p", fmt.Sprintf("MemoryMax=%d", mem),
+	return []string{"-p", cpuQuota(cores), "-p", fmt.Sprintf("MemoryMax=%d", mem),
 		"-p", "MemorySwapMax=0"}
 }
 

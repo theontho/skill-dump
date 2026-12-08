@@ -30,9 +30,16 @@ func (c *Coordinator) admitPass() bool {
 			changed = true
 		}
 		kind, reason := c.why(head)
+		if isCPUWait(kind) && c.preempt(head, nil) {
+			kind, reason = c.why(head)
+			changed = true
+		}
+		if kind == "" && c.topUp(head) {
+			changed = true
+		}
 		if kind == "" {
 			c.State.Queue = c.State.Queue[1:]
-			c.grant(head)
+			c.grant(head, c.grantSize(head))
 			changed = true
 			continue
 		}
@@ -48,6 +55,9 @@ func (c *Coordinator) admitPass() bool {
 			for _, holder := range c.State.Leases {
 				if holder.IO && c.cpuClaim(holder) < holder.Cores/2 {
 					continue
+				}
+				if holder.Elastic {
+					continue // told when it is shrunk instead
 				}
 				c.post("agent-coord", holder.Agent, fmt.Sprintf(
 					"%s has waited %.0f min for %s cores/%s (%s); you hold lease %s (%s).",
@@ -116,7 +126,13 @@ func (c *Coordinator) waitKinds(req *Lease, now float64) map[string]float64 {
 	return kinds
 }
 
-func (c *Coordinator) grant(req *Lease) {
+// grant starts req; a MIN:MAX request at cores (0: at its MIN, as when it
+// passes a waiting head, whose projection counted it at MIN).
+func (c *Coordinator) grant(req *Lease, cores float64) {
+	if cores > 0 {
+		req.Cores = cores
+	}
+	req.UnfairTold = false
 	now := c.now()
 	req.Granted = ptr(now)
 	c.noteKind(req, "", now)
@@ -168,7 +184,7 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 		freedMem += c.memClaim(x)
 	}
 	needCores := c.cpuClaim(req) + c.cpuClaim(head)
-	if usedCores-freedCores+c.cpuNeed(req)+c.cpuNeed(head) > cores {
+	if usedCores-freedCores+c.cpuNeed(req)+c.cpuNeed(head) > cores+c.eps() {
 		return false
 	}
 	need := req.Mem + head.Mem
@@ -180,7 +196,7 @@ func (c *Coordinator) leavesRoom(req, head *Lease, waitingFor map[string]bool) b
 	if !reserved && !c.memFits(need, ending) {
 		return false
 	}
-	return !(head.Headroom != 0 && c.claimed()-freedCores+needCores+head.Headroom > cores)
+	return !(head.Headroom != 0 && c.claimed()-freedCores+needCores+head.Headroom > cores+c.eps())
 }
 
 // remember adds a successful run to the learned samples.
@@ -367,7 +383,7 @@ func (c *Coordinator) projectedFit(head *Lease, ending []*Lease, req *Lease) boo
 	if req != nil {
 		needCPU += c.cpuNeed(req)
 	}
-	if used+needCPU > cores {
+	if used+needCPU > cores+c.eps() {
 		return false
 	}
 	headroom, claimsCPU := 0.0, 0.0
@@ -375,7 +391,7 @@ func (c *Coordinator) projectedFit(head *Lease, ending []*Lease, req *Lease) boo
 		headroom = math.Max(headroom, x.Headroom)
 		claimsCPU += c.cpuClaim(x)
 	}
-	if headroom != 0 && claimsCPU+outside+headroom > cores {
+	if headroom != 0 && claimsCPU+outside+headroom > cores+c.eps() {
 		return false
 	}
 	return true
@@ -500,9 +516,15 @@ func (c *Coordinator) backfill(head *Lease) bool {
 	for _, req := range append([]*Lease{}, c.State.Queue[1:]...) {
 		req.BackfillReason, req.BackfillHead = "", ""
 		kind, reason := c.why(req)
+		// A backfilled request starts at its MIN: shrink others only for that.
+		req.atMin = true
+		if isCPUWait(kind) && c.preempt(req, func() bool { return c.mayPass(req) }) {
+			kind, reason = "", "" // elastic leases were shrunk for it (not only for the head)
+		}
+		req.atMin = false
 		if kind == "" && c.mayPass(req) {
 			c.State.Queue = remove(c.State.Queue, req)
-			c.grant(req)
+			c.grant(req, 0)
 			started = true
 			continue
 		}

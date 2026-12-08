@@ -52,7 +52,16 @@ func TestMain(m *testing.M) {
 		_, _ = io.ReadAll(os.Stdin)
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	// Lease files of in-process runs go to a private directory, never the
+	// live service's.
+	runtime, err := os.MkdirTemp("", "ac-run")
+	if err != nil {
+		panic(err)
+	}
+	RuntimeDir = runtime
+	code := m.Run()
+	os.RemoveAll(runtime)
+	os.Exit(code)
 }
 
 func selfCommand(kind string) *exec.Cmd {

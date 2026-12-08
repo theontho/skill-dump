@@ -67,6 +67,25 @@ type Lease struct {
 	IOHint          bool               `json:"io_hint,omitempty"`
 	WaitKinds       map[string]float64 `json:"wait_kinds,omitempty"`
 	WaitKindAt      *WaitKindAt        `json:"wait_kind_at,omitempty"`
+
+	// Elastic (--cores MIN:MAX) leases and projects (elastic.go). Cores is
+	// the size in force: MIN while queued, the grant once running.
+	Project        string   `json:"project,omitempty"` // the --project name the client sent
+	Client         int      `json:"client,omitempty"`  // client protocol version (ClientVersion)
+	MinCores       float64  `json:"min_cores,omitempty"`
+	MaxCores       float64  `json:"max_cores,omitempty"`
+	Elastic        bool     `json:"elastic,omitempty"` // resizable: runs in a scope the service names
+	Scope          string   `json:"scope,omitempty"`
+	ScopeReady     bool     `json:"scope_ready,omitempty"`
+	ResizedAt      *float64 `json:"resized_at,omitempty"`
+	ResizeKind     string   `json:"resize_kind,omitempty"`
+	ResizeNote     string   `json:"resize_note,omitempty"`
+	ResizeFailures int      `json:"resize_failures,omitempty"`
+	ResizeRetryAt  float64  `json:"resize_retry_at,omitempty"`
+	ShrinkTold     string   `json:"shrink_told,omitempty"`
+	UnfairTold     bool     `json:"unfair_told,omitempty"`
+
+	atMin bool // planning only: a backfilled request starts at its MIN
 }
 
 // Usage tracks how a lease used an exclusive resource.

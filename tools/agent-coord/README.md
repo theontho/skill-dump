@@ -83,7 +83,12 @@ reservations.
 agent-coord status                       # who holds what, the line, what is free
 agent-coord check --cores 4 --mem 8G     # exit 0 if it would start now
 
-# Heavy job: waits in line, then runs capped at 4 cores / 8G, nice 19, idle IO.
+# Heavy job, elastic: starts once 2 cores are free, with up to 8 if free; on
+# Linux it may be shrunk toward 2 and grow back while it runs (nice 19, idle IO).
+agent-coord run --cores 2:8 --mem 8G --label "full test suite" -- \
+    sh -c 'make -j"$COMPUTE_LEASE_CORES" test'
+
+# Fixed size (never resized): waits for 4 cores, runs capped at 4 cores / 8G.
 agent-coord run --cores 4 --mem 8G --label "ultima chr20 realign" -- \
     wgsextract realign --threads 4 ...
 
@@ -202,12 +207,13 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   themselves.
 - **CPU is admitted on measured use**: host-wide busy cores (smoothed over ~10 s),
   plus each non-IO lease started in the last minute at its full size while it ramps up.
-  An `--exclusive-lock` lease counts once: its own measured use, up to its
-  size (smoothed like the busy figure, from zero, and counted once when one
-  lease runs inside another's process tree), is taken out of the busy cores,
-  so only the rest of the load counts beside its full size. Use above its size
-  (a job in its tree but in a scope of its own, an uncapped hold) still counts
-  as load.
+  `--exclusive-lock` leases, and elastic leases at their grant, count once:
+  their own measured use, up to their size (smoothed like the busy figure,
+  from zero, so a shrink leaves it as the busy figure does; counted once per
+  outermost process tree when one lease runs inside another's), is taken out
+  of the busy cores, so only the rest of the load counts beside their full
+  size. Use above their size (a job in the tree but in a scope of its own, an
+  uncapped hold) still counts as load.
   Leases usually use less than they ask, and sharing CPU only slows jobs a
   little, since each is capped at its size at nice 19. CPU should therefore stay
   busy, not idle behind reservations. Time spent waiting on disk is not CPU use.
@@ -323,8 +329,9 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   options (`-o`, `--outdir`, `-T`, `--tmp-dir`, ...), are on it; reading inputs
   from it is fine. Active work goes on the SSDs (`/home`, `/mnt/Windows`).
   `--allow-archive` overrides, e.g. to archive a finished result.
-- First come, first served: nothing overtakes the request at the head of the
-  line, so big jobs are not starved, with these exceptions for requests that fit now:
+- First come, first served (across projects too): nothing overtakes the request
+  at the head of the line, so big jobs are not starved, with these exceptions
+  for requests that fit now:
   - **EASY backfill past a capacity wait**: a later job that fits now may start
     if its expected end precedes the head's projected start, or if it leaves
     enough cores, memory and headroom for the head at that time. Remaining
@@ -423,6 +430,162 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
 - A lease ends when its process exits, subject to the restart grace for
   tracked holds and detached runs.
 
+## Elastic leases and fairness between projects
+
+In short: **use `--cores MIN:MAX` for everything except timing runs.**
+Fairness between projects applies to elastic (MIN:MAX) leases. Fixed and
+timing leases are never shrunk, so a project that holds the machine with fixed
+jobs keeps it until they end. Requests with no MIN:MAX lease involved are
+admitted exactly as before.
+
+### Elastic leases
+
+`run --cores MIN:MAX` asks for at least MIN cores and at most MAX (clamped to
+the machine). It is admitted as soon as MIN fits; the line's backfill and
+`--expect` projections count it at MIN. It starts with as many cores up to its
+target as are granted to no one (grants, fixed sizes, load outside leases,
+headroom) and not needed by requests waiting for CPU behind it; its target is
+MAX within its project's fair share, and at least MIN. A request that starts
+by backfill starts at MIN. `check --cores MIN:MAX` prints the size it would
+start with.
+
+Resizing needs a systemd user session, so it happens on **Linux only**. The
+command runs in a scope the service names (`agent-coord-LEASE-CLIENTPID.scope`,
+the name `run` already used), and **the service resizes it itself** with
+`systemctl --user set-property --runtime SCOPE CPUQuota=N%` (5 s timeout), on a
+worker goroutine so that a slow user bus never holds up other requests:
+
+- A shrink counts only after the call succeeded (a request waiting for those
+  cores starts then, usually within a second); a growth counts at once and is
+  taken back if the call fails.
+- A lease is resized only after its `run` client reported that its command
+  runs in the scope (or 60 s after its grant if the client never does).
+- A failed call is retried after 30 s, then 60 s; after 3 failures in a row the
+  lease is fixed at the size it has (`status`: "fixed: scope not resizable",
+  and its holder is told). Meanwhile preemption uses other leases.
+- Each resize job recovers from any panic (logged; the lease may be resized
+  again), so the worker never stops.
+- The service acts only on scopes it named, by that exact name; it never
+  signals a process.
+
+On macOS and Windows, under `--detach` or a managed unit, and wherever `run`
+finds no systemd user session, a MIN:MAX request is granted MIN at its start
+and is fixed from then on (`run` says so). It still takes no more than MIN from
+anyone.
+
+`hold`, `--io`, `--reserve`, `--from-reservation` and timing runs
+(`--exclusive`, `--exclusive-lock`, `--headroom`) take a fixed `--cores`: a
+range is refused. A whole-machine `--exclusive` demoted to a `--headroom`
+lease, and a `--reserve` lease shrunk by the work started in it, stay fixed.
+
+- **Preemption.** A request that waits only for CPU (cores or headroom) and is
+  allowed to start at its place in line (the head, or a request the backfill
+  rules let pass) shrinks running elastic leases until it fits:
+  - other projects' elastic leases, only while the requesting project stays
+    within its fair share, except for a timing run (`--exclusive-lock` or
+    `--headroom`): it may take other projects' elastic cores down to their
+    MIN, whatever its share, as far as it needs to start with its headroom. So
+    asking for a big fixed size never gets a project more than asking MIN:MAX:
+    on 12 cores with another project's busy 2:12 at 12, a fixed 10 waits ("other
+    projects' elastic leases are shrunk only to give project B its fair share
+    (6 of 12 cores) ... --cores MIN:MAX would start now") while a 2:10 starts at
+    6 and the other lease is shrunk to 6. The project furthest over its share
+    gives first, then the lease with the largest surplus over its MIN;
+  - the requesting project's own elastic leases, toward MIN, only as far as it
+    needs to reach its MIN or fixed size.
+
+  Nothing changes unless the request then fits. Never below MIN; fixed, `--io`
+  and timing leases are never shrunk; nothing is killed. A shrunk lease's
+  holder gets an inbox note. Requests waiting for memory, disk, a lock or an
+  exclusive lease never preempt.
+- **Evening out.** About once a minute, a busy elastic lease of a project under
+  its share takes cores from elastic leases of projects over theirs.
+- **Idle shrink.** Using under half its grant for 2 minutes, an elastic lease
+  is offered down to max(MIN, ceil(peak use / 0.7)).
+- **Growth.** Using at least 75% of its grant, it grows toward MAX when nothing
+  waits for cores, into cores that are neither measured busy nor granted to
+  anyone: every such core up to its project's share, then keeping a core
+  free. At most one change a minute per lease, except when preempted.
+- **The command learns its grant** from `COMPUTE_LEASE_CORES` at start, and
+  from `COMPUTE_LEASE_FILE`, rewritten atomically (temp file and rename) after
+  every change: line 1 is the whole cores to use now (at least 1), line 2 a
+  JSON object with `lease`, `min`, `max`, `granted`, `reason` and `time`
+  (`read -r cores < "$COMPUTE_LEASE_FILE"`). Polling this file is the
+  recommended way to follow changes; the scope is already capped by then, so a
+  command that ignores it is throttled, not broken. `COMPUTE_LEASE_MIN` and
+  `COMPUTE_LEASE_MAX` are set too (equal to the cores for a fixed lease, which
+  gets the file as well). The `run` client's follower only reads the grant on
+  its usual poll and rewrites the file; nothing in the lease depends on it,
+  and it survives errors. The client removes the file when the command ends;
+  the service removes files of dead clients at start.
+- **`--notify-signal`** also sends SIGUSR1 to the process `run` started (only
+  that pid; never a process group) after each change. SIGUSR1 terminates a
+  process that has not installed a handler: a command still starting, or a
+  wrapper such as `sh -c`, `make` or `uv run`, is killed by it. Use it only for
+  programs that handle SIGUSR1 from their first moment.
+
+Memory stays fixed (`--mem`): it cannot be taken back safely.
+
+### Projects and fair shares
+
+Each lease belongs to a project: the git repository `run` or `check` is called
+in (for `hold`, the held process's working directory where readable: Linux),
+named after its main checkout's folder, so all worktrees of one repository are
+one project. Outside git it is the agent name. `--project NAME` counts as its
+own project only if NAME is listed under `[projects.NAME]` in the config;
+otherwise it shares its repository's project. A current client that sends no
+repository counts as project `default`; requests from older clients count
+under the name they give. The project is supplied by the client and is not
+enforced: this is for cooperating agents. A project is active while it has a
+running or waiting lease; idle projects claim nothing.
+
+Each active project's **fair share** is cores x weight / (sum of the active
+projects' weights), weight 1 by default. Shares decide how far a waiting
+request may shrink other projects' elastic leases, how big a MIN:MAX lease
+starts and how elastic leases even out. They do not reorder the line, which
+stays first come, first served with the backfill rules above.
+
+What this does not do: a project facing another project's fixed or timing
+leases gets cores only as those leases end, never its fair share. When leases
+of other projects keep a waiting project below its share while elastic leases
+are involved, its reason names them (fixed and timing ones "never shrunk",
+elastic ones with what they could still give), `status` marks fixed ones
+`HOLDS BACK`, history records an `unfair` event, and holders of ordinary fixed
+leases (not timing runs) get one inbox note suggesting MIN:MAX.
+
+The sizes in force (fixed sizes, elastic grants after their scope is capped,
+headroom) add up to at most the machine, except where fixed sizes and MINs
+were admitted on measured use of leases using less than they hold, as before;
+elastic sizes above MIN come only from cores granted to no one. While an
+elastic lease exists, CPU checks allow 0.01 core of rounding.
+
+`agent-coord status` lists the active projects with weight, share, cores held
+and requests waiting, when more than one is active.
+
+### Configuration
+
+Optional: `~/.config/agent-coord/config.toml` (`$XDG_CONFIG_HOME` if set;
+`%AppData%\agent-coord\config.toml` on Windows), re-read when it changes. Every
+value is checked: an unknown key, a value of the wrong type or out of range,
+or a file the service cannot parse keeps the default, is logged once per load
+and is listed in `status`; a bad file never stops the service. The service
+reads a small TOML subset: `key = number` lines and `[projects.NAME]` tables
+(NAME bare or quoted) with `weight = number`, and `#` comments. Defaults and
+ranges:
+
+```toml
+default_weight = 1       # > 0, <= 1000
+resize_interval = 60     # 0..3600 s between changes of one lease (preemption excepted)
+idle_fraction = 0.5      # 0..1: idle shrink below this share of the grant ...
+idle_after = 120         # 0..86400 s ...
+idle_target_use = 0.7    # (0..1]: ... down to ceil(peak / this)
+grow_demand = 0.75       # (0..1]: grow while using at least this share of the grant
+grow_margin = 1          # 0..64 cores kept free beyond a project's share when growing
+
+[projects.some-repo]
+weight = 2               # > 0, <= 1000
+```
+
 ## Private temp directories and core dumps
 
 `run` gives the command a private temp directory: when the lease is granted
@@ -455,8 +618,12 @@ of the line's reason, logged when its kind changes: `exclusive`, `lock:NAME`,
 `cores`, `mem`, `available`, `disk`, `headroom`; later requests also log changed
 backfill hold reasons), `started` (with `wait` seconds and any backfill reason),
 `overrun` (with the delaying lease's notice), `ended` (with `wait`, `run` seconds
-and the command's exit `code` when `run` reports it) and `cancelled` (released or died while waiting). Each
-carries the lease id, agent, label, cores, mem, IO flag, locks, expected seconds and
+and the command's exit `code` when `run` reports it), `cancelled` (released or died while waiting),
+`resized` (an elastic lease's grant changed: `from`, new `cores`, `kind`
+`preempted`, `grew`, `idle` or `fixed`, and the `reason`, e.g. which request
+preempted it) and `unfair` (other projects' fixed leases keep a waiting project
+below its share). Each carries the lease id, agent, project, label, cores (and
+`min_cores`/`max_cores` for MIN:MAX), mem, IO flag, locks, expected seconds and
 estimate source, and exclusive mode
 (`machine`, `lock` or null); never commands, paths or environment.
 `restarting` and `resumed` describe tracking gaps. `exclusive-started` marks
@@ -620,9 +787,9 @@ go test ./...                               # in tools/agent-coord
 agent-coord service status                  # Windows
 ```
 
-`AGENT_COORD_RUNTIME_DIR` and `AGENT_COORD_STATE_DIR` are for tests and
-throwaway trial instances only: they point `serve` and the client commands at
-another socket, state and history. Never set them in an agent's normal shell or
+`AGENT_COORD_RUNTIME_DIR`, `AGENT_COORD_STATE_DIR` and `AGENT_COORD_CONFIG` are
+for tests and throwaway trial instances only: they point `serve` and the client
+commands at another socket, lease files, state, history and config. Never set them in an agent's normal shell or
 in the user manager's environment: clients would miss the shared service, and
 the shared service itself would start from an empty state, forgetting every
 live lease.
