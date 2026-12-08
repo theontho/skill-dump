@@ -90,7 +90,7 @@ var (
 		data, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
 		return string(data), err
 	}
-	executable = os.Executable
+	executable = stableExecutable
 )
 
 var errInterrupted = errors.New("interrupted")
@@ -595,4 +595,41 @@ func launchdPlist(label string, args []string, dir, log string, env map[string]s
 	value("\t", dir)
 	b.WriteString("</dict>\n</plist>\n")
 	return b.String()
+}
+
+// stableExecutable is this program's path as a detached unit should run it:
+// the launcher on PATH (~/.local/bin/agent-coord) when it leads to this
+// binary, not the versioned file it resolves to, which an update replaces
+// (a unit's restart would then fail to find it, #91).
+func stableExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	candidates := []string{}
+	if found, err := exec.LookPath("agent-coord"); err == nil {
+		candidates = append(candidates, found)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "agent-coord"))
+	}
+	return stablePath(exe, candidates), nil
+}
+
+// stablePath is the first candidate that is a different path to the same
+// file as exe, or exe.
+func stablePath(exe string, candidates []string) string {
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return exe
+	}
+	for _, c := range candidates {
+		if !filepath.IsAbs(c) {
+			continue
+		}
+		if target, err := filepath.EvalSymlinks(c); err == nil && target == real {
+			return c
+		}
+	}
+	return exe
 }
