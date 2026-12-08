@@ -147,6 +147,12 @@ type Coordinator struct {
 	trackAt           float64
 	exclusiveSampleAt float64
 
+	// Alerts (alerts.go): the last lease start, since when requests have
+	// waited on a mostly idle machine, and each lease's last CPU activity.
+	lastStart      float64
+	idleQueueSince *float64
+	stall          map[string]stallMark
+
 	// Elastic leases (elastic.go): the configuration, per-lease uncapped
 	// CPU use over the last sample and its smoothed size, idle marks, and
 	// scope resizes (resize: unit name, cores -> success; with resizeAsync
@@ -199,7 +205,7 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		scopePeak: map[string]int64{}, coresPeak: map[string]float64{}, peakOwn: map[string]float64{},
 		measuredCores: map[string]float64{}, ownCores: map[string]float64{},
 		trees: map[string]map[int]bool{}, lowSince: map[lowKey]float64{},
-		trackAt: math.Inf(-1), exclusiveSampleAt: math.Inf(-1),
+		trackAt: math.Inf(-1), exclusiveSampleAt: math.Inf(-1), stall: map[string]stallMark{},
 		peakSamples: map[runKey][]int64{}, coresSamples: map[runKey][]float64{},
 		config: DefaultElasticConfig(), configFile: o.ConfigFile,
 		rawCores: map[string]float64{}, sizeAvg: map[string]float64{}, idle: map[string]idleMark{},
@@ -450,6 +456,9 @@ func (c *Coordinator) entry(event string, x *Lease) map[string]any {
 // environment), rotating it by size. Never fails a request.
 func (c *Coordinator) log(event string, x *Lease, extra map[string]any) {
 	e := c.entry(event, x)
+	if event == "started" {
+		c.lastStart = c.now()
+	}
 	for k, v := range extra {
 		e[k] = v
 	}
@@ -531,6 +540,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 			e[k] = v
 		}
 		c.log("ended", x, e)
+		c.noteEnd(x, extra)
 		c.returnToReservation(x)
 		if c.jobTelemetry {
 			rec = c.jobRecord(x, now, wait, run, extra)

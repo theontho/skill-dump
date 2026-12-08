@@ -484,6 +484,9 @@ func (c *Coordinator) Tick() {
 	if c.rebalance() {
 		changed = true
 	}
+	if c.checkAlerts(every) {
+		changed = true
+	}
 	if changed {
 		c.save()
 	}

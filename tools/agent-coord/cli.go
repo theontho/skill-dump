@@ -140,6 +140,9 @@ MESSAGES
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
       last N (10) runs in D (30 days), and --mem suggested as peak + 15%.
+  agent-coord alerts [--since D] [--json]  Alerts raised and cleared (default last
+                                           24h): idle-with-queue, long-wait,
+                                           failing-unattended, stalled-lease.
   agent-coord report [--days N] [--by label|as|repo] [--top N] [--json]
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
@@ -378,7 +381,7 @@ func unitOpt(name string, dest func(a *Args) *string) option {
 	}}
 }
 
-var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "report",
+var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
 	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "serve", "service"}
 
 // optionsFor lists a subcommand's options and its required ones.
@@ -505,6 +508,10 @@ func optionsFor(action string) ([]option, []string) {
 				a.Last = n
 				return nil
 			}})
+	case "alerts":
+		opts = append(opts,
+			durationOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "report":
 		opts = append(opts,
 			option{name: "--days", set: func(a *Args, v string) error {
@@ -827,6 +834,8 @@ func dispatch(a *Args) error {
 		err = cmdStatus(a)
 	case "history":
 		err = cmdHistory(a)
+	case "alerts":
+		err = cmdAlerts(a)
 	case "report":
 		err = cmdReport(a)
 	case "poll":
@@ -1300,6 +1309,13 @@ func cmdStatus(a *Args) error {
 			}
 		}
 	}
+	if alerts, _ := s["alerts"].([]any); len(alerts) > 0 {
+		out("alerts:")
+		for _, item := range alerts {
+			al, _ := item.(map[string]any)
+			out("  %s", alertLine(al, now))
+		}
+	}
 	projects, _ := s["projects"].([]any)
 	warned := false
 	for _, item := range projects {
@@ -1424,6 +1440,10 @@ func cmdHistory(a *Args) error {
 	}
 	for _, e := range events {
 		stamp := localTime(fv(e["time"]), "01-02 15:04:05")
+		if e["event"] == "alert" || e["event"] == "alert-cleared" {
+			out("%s %s %s", stamp, str(e["event"]), alertLine(e, 0))
+			continue
+		}
 		if e["event"] == "command-memory-limit" {
 			out("%s %s %s: %s %s", stamp, str(e["event"]), str(e["agent"]), str(e["scope"]),
 				rssOverLimit(fv(e["mem_peak"]), fv(e["mem_limit"])))
@@ -1513,6 +1533,49 @@ func cmdHistory(a *Args) error {
 	}
 	if len(events) == 0 {
 		out("no events in that time")
+	}
+	return nil
+}
+
+// alertLine is one alert (active, or an alert event): kind, subject, for how
+// long (when now is given) and detail.
+func alertLine(e map[string]any, now float64) string {
+	line := str(e["kind"]) + " " + str(e["subject"])
+	if now > 0 && has(e, "since") {
+		line += fmt.Sprintf(" (%.0f min)", (now-fv(e["since"]))/60)
+	}
+	if detail := str(e["detail"]); detail != "" {
+		line += " -- " + detail
+	}
+	return line
+}
+
+// cmdAlerts lists the alert events (raised and cleared) in the history.
+func cmdAlerts(a *Args) error {
+	since := 24 * 3600.0
+	if a.Since != nil {
+		since = *a.Since
+	}
+	events := []map[string]any{}
+	for _, e := range readHistoryFn(nowFn()-since, "") {
+		if e["event"] == "alert" || e["event"] == "alert-cleared" {
+			events = append(events, e)
+		}
+	}
+	for _, e := range events {
+		if a.JSON {
+			data, _ := marshal(e)
+			out("%s", data)
+			continue
+		}
+		event := "raised"
+		if e["event"] == "alert-cleared" {
+			event = "cleared"
+		}
+		out("%s %-7s %s", localTime(fv(e["time"]), "01-02 15:04:05"), event, alertLine(e, 0))
+	}
+	if len(events) == 0 && !a.JSON {
+		out("no alerts in that time")
 	}
 	return nil
 }

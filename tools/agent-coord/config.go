@@ -224,6 +224,20 @@ var (
 	GPUSample           = 30.0 // GPU use of leases holding the gpu lock is sampled this often
 	RunsKept            = 20   // successful run times kept per agent/label for estimates
 	JobsKeepMonthsFloor = 1
+	// Alerts (alerts.go), recorded only: history, status and the affected
+	// agent's inbox. Requests waiting while under AlertIdleBusy of the cores
+	// are busy and nothing has started for AlertIdleQueueAfter; a request
+	// waiting AlertLongWait; an unattended run failing AlertFailRuns times
+	// in a row within AlertFailWindow; a lease whose tree used under
+	// AlertStalledCPU CPU seconds over AlertStalledAfter.
+	AlertIdleQueueAfter = 15 * 60.0
+	AlertIdleBusy       = 0.25
+	AlertLongWait       = 30 * 60.0
+	AlertFailRuns       = 2
+	AlertFailWindow     = 24 * 3600.0
+	AlertStalledAfter   = 30 * 60.0
+	AlertStalledCPU     = 30.0
+	MaxAlerts           = 100
 )
 
 // Elastic leases (--cores MIN:MAX) and projects: see elastic.go. The tunable
