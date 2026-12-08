@@ -175,6 +175,9 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			}
 		}
 	}
+	if running && lease.Pidfile == "" && lease.Unit == "" && lease.PID <= 1 {
+		return errorReply("hold needs the job's own PID, not %d", lease.PID)
+	}
 	if (lease.Pidfile != "" || lease.Unit != "") && !running {
 		return errorReply("PID files and units require an existing hold")
 	}
@@ -284,6 +287,9 @@ func (c *Coordinator) opWatch(req map[string]any, agent string) reply {
 	}
 	if !validExpect(expect) {
 		return errorReply("watcher needs a positive finite --expect (hard expiry)")
+	}
+	if pid <= 1 || owner <= 1 {
+		return errorReply("watcher and owner must be real processes, not PID %d", min(pid, owner))
 	}
 	start, ownerStart := c.processStart(pid), c.processStart(owner)
 	if start == "" || ownerStart == "" || pid == owner {

@@ -9,7 +9,7 @@
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><true/>
   <key>Umask</key><integer>63</integer>
 </dict>
 </plist>
