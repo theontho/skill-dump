@@ -26,7 +26,10 @@ import (
 
 const (
 	learnedVersion   = 1
-	LearnedSaveEvery = 10 * time.Second
+	// LearnedSaveEvery bounds how often the ~1 MB summary is rewritten. A
+	// crash before a save loses nothing: the summary is then behind the
+	// history, and startup rebuilds it (well under a second). Shutdown saves.
+	LearnedSaveEvery = 15 * time.Minute
 	LearnedForget    = 90 * 86400.0 // seconds without a run before a key is dropped
 )
 
