@@ -18,9 +18,9 @@ import (
 const helpText = `agent-coord - share this computer's CPU and RAM between agents, and message them
 
 QUOTA
-  agent-coord check [--io] [--cores N] [--mem SIZE] [--exclusive | --exclusive-lock NAME]
+  agent-coord check [--io] [--cores N] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
       Exit 0 if a lease that size would start now, else 1 with the reason.
-  agent-coord run [--io] [--cores N] [--mem SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
+  agent-coord run [--io] [--cores N] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps]
                   [--notify-on-fail AGENT|all] -- CMD ...
@@ -51,6 +51,10 @@ QUOTA
                 use, even during warmup. Defaults to 1 core and 512M; both
                 sizes are required without --io. Memory counts at least the
                 requested size, or more if the process tree uses more.
+  --peak SIZE   The job's measured peak memory (e.g. from another host or a
+                cloud run). Admission counts it plus 15% instead of --mem,
+                which stays the hard cap. Without it, a --mem over twice the
+                label's measured peak gets a warning with a suggested size.
   --exclusive   Whole-machine exclusive: wait until no other lease is held,
                 then keep new ones waiting until this one ends. Small requests
                 (<= 2 cores, 6G, no disk) may still start while it waits, for
@@ -204,6 +208,7 @@ type Args struct {
 
 	Cores         *float64
 	Mem           *int64
+	Peak          *int64
 	Headroom      float64
 	ExclusiveLock []string
 	Disk          []diskSpec
@@ -316,6 +321,13 @@ func optionsFor(action string) ([]option, []string) {
 				n, err := parseSize(v)
 				if err == nil {
 					a.Mem = &n
+				}
+				return err
+			}},
+			option{name: "--peak", set: func(a *Args, v string) error {
+				n, err := parseSize(v)
+				if err == nil {
+					a.Peak = &n
 				}
 				return err
 			}},
@@ -792,7 +804,14 @@ func leaseRequest(a *Args, pid int) map[string]any {
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
-		"priority": nilIfEmpty(a.Priority), "repo": gitRepo(dir)}
+		"priority": nilIfEmpty(a.Priority), "repo": gitRepo(dir), "peak": nilOr(a.Peak)}
+}
+
+// warnSize prints a reply's sizing warning (--mem far above measured peaks).
+func warnSize(reply map[string]any) {
+	if w := str(reply["warning"]); truthy(reply["warning"]) {
+		errln("agent-coord: warning: %s", w)
+	}
 }
 
 // gv formats a decoded number like Python's "{:g}".
@@ -862,10 +881,11 @@ func cmdCheck(a *Args) (int, error) {
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
-		"priority": nilIfEmpty(a.Priority)})
+		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak)})
 	if err != nil {
 		return 0, err
 	}
+	warnSize(reply)
 	if truthy(reply["ok"]) {
 		out("ok")
 		return 0, nil
@@ -931,6 +951,7 @@ func cmdHold(a *Args) error {
 	if err != nil {
 		return err
 	}
+	warnSize(reply)
 	out("%s", str(reply["id"]))
 	return nil
 }

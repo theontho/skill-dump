@@ -184,18 +184,22 @@ var (
 	// ServiceMemoryLimit is the Go runtime's soft memory limit for serve:
 	// above it the collector works harder and returns memory to the system.
 	// Several times the service's working set, so it never thrashes.
-	ServiceMemoryLimit  = int64(128 * MiB)
-	RestartGrace        = 120.0
-	TrackInterval       = 5.0
-	ExclusiveIdleAfter  = 15 * 60.0
-	ExclusiveSample     = 30.0
-	unitNamePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,199}$`)
-	leaseIDPattern      = regexp.MustCompile(`^L\d+$`)
-	agentScopePattern   = regexp.MustCompile(`^agent-([a-z][a-z-]*)-([1-9]\d*)\.scope$`)
-	monthPattern        = regexp.MustCompile(`^\d{4}-\d{2}$`)
-	ScopePrefix         = "agent-coord-"
-	CgroupRoot          = "/sys/fs/cgroup"
-	PeakSizingMargin    = 0.15
+	ServiceMemoryLimit = int64(128 * MiB)
+	RestartGrace       = 120.0
+	TrackInterval      = 5.0
+	ExclusiveIdleAfter = 15 * 60.0
+	ExclusiveSample    = 30.0
+	unitNamePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,199}$`)
+	leaseIDPattern     = regexp.MustCompile(`^L\d+$`)
+	agentScopePattern  = regexp.MustCompile(`^agent-([a-z][a-z-]*)-([1-9]\d*)\.scope$`)
+	monthPattern       = regexp.MustCompile(`^\d{4}-\d{2}$`)
+	ScopePrefix        = "agent-coord-"
+	CgroupRoot         = "/sys/fs/cgroup"
+	PeakSizingMargin   = 0.15
+	// A request over OversizeFactor times its label's measured peak (and at
+	// least OversizeMin above it) is warned about, with a suggested --mem.
+	OversizeFactor      = 2.0
+	OversizeMin         = 1 * GiB
 	MemHistoryRuns      = 3
 	MemHistoryKeep      = 10
 	MemGrowthFloor      = GiB // never less (unless less is left to its size)

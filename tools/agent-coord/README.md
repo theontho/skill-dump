@@ -454,6 +454,15 @@ agent-coord history --peaks "gate:" --json   # {label: {runs, ok, mem_peak_max, 
 It looks at each label's last 10 measured runs (`--last N`) in the last 30
 days (`--since`), and suggests `--mem` as the largest memory peak plus 15%.
 
+`run`, `hold` and `check` warn (on stderr) when `--mem` is over twice what the
+label's recent runs peaked at, and at least 1G more, with the size those runs
+suggest. A request that then waits for memory but would start now at that
+size is also told so once, in its agent's inbox.
+
+A job measured elsewhere (another host, a cloud run) can pass `--peak SIZE`:
+admission then counts that peak plus 15% instead of `--mem`, while `--mem`
+stays the job's hard cap. `--peak` must not exceed `--mem`.
+
 ### What the service keeps
 
 What the service learns from finished runs (run times and memory and CPU peaks

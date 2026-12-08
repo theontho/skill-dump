@@ -153,6 +153,10 @@ func TestOptionForms(t *testing.T) {
 	if err != nil || a.Label != "-label" || strings.Join(a.Command, " ") != "--not-an-option" {
 		t.Fatalf("args: %+v %v", a, err)
 	}
+	a, err = parseArgs([]string{"run", "--cores=1", "--mem=12G", "--peak", "4G", "--label", "x", "--", "true"})
+	if err != nil || a.Peak == nil || *a.Peak != 4*GiB || leaseRequest(a, 1)["peak"] != 4*GiB {
+		t.Fatalf("--peak: %v %v", a, err)
+	}
 	a, err = parseArgs([]string{"history", "--peaks"})
 	if err != nil || a.Peaks == nil || *a.Peaks != "" || a.Last != 10 {
 		t.Fatalf("peaks: %+v %v", a, err)
