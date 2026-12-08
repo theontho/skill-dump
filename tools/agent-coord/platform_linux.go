@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -49,7 +50,11 @@ func procPath(pid int, name string) string {
 // [0] is the state, [1] the parent, [2] the process group, [19] the start
 // time and [21] the resident pages.
 func statFields(pid int) ([]string, bool) {
-	data, err := os.ReadFile(procPath(pid, "stat"))
+	path := procPath(pid, "stat")
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		data, err = os.ReadFile(path) // a transient failure (seen under load, #74): once more
+	}
 	if err != nil {
 		return nil, false
 	}
