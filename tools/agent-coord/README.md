@@ -118,6 +118,9 @@ agent-coord lock windows-vm --reason "full SNP correctness until Tue AM" --pid 3
 agent-coord run --lock gpu --cores 2 --mem 8G --label "parabricks" -- ...
 agent-coord unlock windows-vm
 
+# Which machine could start an 8-core, 24G job now? (ssh; "local" is this one)
+agent-coord check --cores 8 --mem 24G --hosts lin-gpu,lin-big,local
+
 # Announce a failure (to an agent, or all) instead of leaving it in a log.
 agent-coord run --cores 4 --mem 12G --notify-on-fail all --label "overnight call" -- ...
 
