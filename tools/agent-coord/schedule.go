@@ -215,18 +215,10 @@ func (c *Coordinator) remember(e map[string]any) {
 	c.learnedDirty = true
 	for _, key := range []runKey{agentKey(agent, label), anyKey(label)} {
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
-		samples := append(c.samples[key], run)
-		if len(samples) > RunsKept {
-			samples = samples[len(samples)-RunsKept:]
-		}
-		c.samples[key] = samples
+		c.samples[key] = lastN(append(c.samples[key], run), RunsKept)
 		if isInt(e["mem_peak"]) {
 			peak, _ := num(e["mem_peak"])
-			peaks := append(c.peakSamples[key], int64(peak))
-			if len(peaks) > MemHistoryKeep {
-				peaks = peaks[len(peaks)-MemHistoryKeep:]
-			}
-			c.peakSamples[key] = peaks
+			c.peakSamples[key] = lastN(append(c.peakSamples[key], int64(peak)), MemHistoryKeep)
 		}
 		if isNumber(e["cores_peak"]) && isNumber(e["cores"]) && !truthy(e["io"]) && !truthy(e["exclusive"]) {
 			// A short run never reaches its smoothed peak: count it at its size.
@@ -235,11 +227,7 @@ func (c *Coordinator) remember(e map[string]any) {
 			if run < CPULearnMinRun {
 				sample = cores
 			}
-			list := append(c.coresSamples[key], math.Min(sample, cores))
-			if len(list) > CPULearnKeep {
-				list = list[len(list)-CPULearnKeep:]
-			}
-			c.coresSamples[key] = list
+			c.coresSamples[key] = lastN(append(c.coresSamples[key], math.Min(sample, cores)), CPULearnKeep)
 		}
 	}
 	// The project's CPU across all its labels: a fallback for labels with
@@ -251,11 +239,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		sample, _ := num(e["cores_peak"])
 		cores, _ := num(e["cores"])
 		c.lastRun[key] = math.Max(c.lastRun[key], at)
-		list := append(c.coresSamples[key], math.Min(sample, cores))
-		if len(list) > CPULearnKeep {
-			list = list[len(list)-CPULearnKeep:]
-		}
-		c.coresSamples[key] = list
+		c.coresSamples[key] = lastN(append(c.coresSamples[key], math.Min(sample, cores)), CPULearnKeep)
 	}
 }
 

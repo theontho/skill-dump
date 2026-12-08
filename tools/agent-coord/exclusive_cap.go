@@ -79,19 +79,14 @@ func (c *Coordinator) opDemote(req map[string]any, agent string) reply {
 	if headroom < 0 {
 		return errorReply("headroom must not be negative")
 	}
-	for _, x := range c.State.Leases {
-		if x.ID != id {
-			continue
-		}
-		if !x.Exclusive {
-			return errorReply("%s is not a running --exclusive lease", id)
-		}
-		if agent == "" {
-			agent = "someone"
-		}
-		c.demote(x, headroom, "demoted by "+agent, agent)
-		c.admit()
-		return reply{"ok": true, "cores": x.Cores, "headroom": x.Headroom}
+	x := c.heldLease(id)
+	if x == nil || !x.Exclusive {
+		return errorReply("%s is not a running --exclusive lease", id)
 	}
-	return errorReply("%s is not a running --exclusive lease", id)
+	if agent == "" {
+		agent = "someone"
+	}
+	c.demote(x, headroom, "demoted by "+agent, agent)
+	c.admit()
+	return reply{"ok": true, "cores": x.Cores, "headroom": x.Headroom}
 }

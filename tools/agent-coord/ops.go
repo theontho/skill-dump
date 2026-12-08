@@ -355,28 +355,36 @@ func (c *Coordinator) opWatch(req map[string]any, agent string) reply {
 	return reply{"id": w.ID}
 }
 
-func (c *Coordinator) ticket(id string) reply {
+// heldLease is the running lease id, or nil.
+func (c *Coordinator) heldLease(id string) *Lease {
 	for _, x := range c.State.Leases {
 		if x.ID == id {
-			out := reply{"state": "granted"}
-			if x.MaxCores > 0 { // a MIN:MAX lease: its grant (other replies are as before)
-				out["cores"], out["min_cores"], out["max_cores"] = x.Cores, x.MinCores, x.MaxCores
-				out["elastic"], out["reason"] = x.Elastic, "granted"
-				if x.Scope != "" {
-					out["scope"] = x.Scope
-				}
-				if x.ResizeNote != "" {
-					out["reason"] = x.ResizeNote
-				}
-			}
-			if x.MissingSince != nil {
-				out["restarting"] = true
-			}
-			if x.Tmp != "" {
-				out["tmp"] = x.Tmp
-			}
-			return out
+			return x
 		}
+	}
+	return nil
+}
+
+func (c *Coordinator) ticket(id string) reply {
+	if x := c.heldLease(id); x != nil {
+		out := reply{"state": "granted"}
+		if x.MaxCores > 0 { // a MIN:MAX lease: its grant (other replies are as before)
+			out["cores"], out["min_cores"], out["max_cores"] = x.Cores, x.MinCores, x.MaxCores
+			out["elastic"], out["reason"] = x.Elastic, "granted"
+			if x.Scope != "" {
+				out["scope"] = x.Scope
+			}
+			if x.ResizeNote != "" {
+				out["reason"] = x.ResizeNote
+			}
+		}
+		if x.MissingSince != nil {
+			out["restarting"] = true
+		}
+		if x.Tmp != "" {
+			out["tmp"] = x.Tmp
+		}
+		return out
 	}
 	for position, x := range c.State.Queue {
 		if x.ID == id {
@@ -405,10 +413,8 @@ func (c *Coordinator) opPoll(req map[string]any, _ string) reply {
 	id := getStr(req, "id", "None")
 	if truthy(req["scope_ready"]) {
 		pid, _ := num(req["pid"])
-		for _, x := range c.State.Leases {
-			if x.ID == id && int(pid) == x.PID && x.PID > 0 {
-				x.ScopeReady = true
-			}
+		if x := c.heldLease(id); x != nil && int(pid) == x.PID && x.PID > 0 {
+			x.ScopeReady = true
 		}
 	}
 	return c.ticket(id)
@@ -535,13 +541,7 @@ func (c *Coordinator) opRelease(req map[string]any, _ string) reply {
 func (c *Coordinator) opNotice(req map[string]any, _ string) reply {
 	id := getStr(req, "id", "None")
 	text := strings.TrimSpace(getStr(req, "text", ""))
-	var lease *Lease
-	for _, x := range c.State.Leases {
-		if x.ID == id {
-			lease = x
-			break
-		}
-	}
+	lease := c.heldLease(id)
 	if lease == nil {
 		return errorReply("no lease %s", id)
 	}

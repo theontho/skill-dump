@@ -329,45 +329,90 @@ type usageError struct{ prog, msg string }
 
 func (e *usageError) Error() string { return e.msg }
 
-func intOpt(name string, dest func(a *Args) **int) option {
+// Option value parsers.
+func parseFloatArg(v string) (float64, error) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid float value: '%s'", v)
+	}
+	return f, nil
+}
+
+func parseIntArg(v string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("invalid int value: '%s'", v)
+	}
+	return n, nil
+}
+
+func parseUnitArg(v string) (string, error) {
+	unit, err := unitName(v)
+	if err != nil {
+		return "", fmt.Errorf("invalid unit_name value: '%s'", v)
+	}
+	return unit, nil
+}
+
+func parseStringArg(v string) (string, error) { return v, nil }
+
+// choiceError is the usage error for a value outside choices.
+func choiceError(v string, choices []string) error {
+	quoted := make([]string, len(choices))
+	for i, c := range choices {
+		quoted[i] = "'" + c + "'"
+	}
+	return fmt.Errorf("invalid choice: '%s' (choose from %s)", v, strings.Join(quoted, ", "))
+}
+
+// valueOpt stores the parsed value in *dest.
+func valueOpt[T any](name string, parse func(string) (T, error), dest func(a *Args) *T) option {
 	return option{name: name, set: func(a *Args, v string) error {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			return fmt.Errorf("invalid int value: '%s'", v)
+		x, err := parse(v)
+		if err == nil {
+			*dest(a) = x
 		}
-		*dest(a) = &n
-		return nil
+		return err
 	}}
 }
 
-func durationOpt(name string, parse func(string) (float64, error), dest func(a *Args) **float64) option {
+// ptrOpt stores a pointer to the parsed value (nil: not given).
+func ptrOpt[T any](name string, parse func(string) (T, error), dest func(a *Args) **T) option {
 	return option{name: name, set: func(a *Args, v string) error {
-		d, err := parse(v)
-		if err != nil {
-			return err
+		x, err := parse(v)
+		if err == nil {
+			*dest(a) = &x
 		}
-		*dest(a) = &d
-		return nil
+		return err
+	}}
+}
+
+// appendOpt is a repeatable option.
+func appendOpt[T any](name string, parse func(string) (T, error), dest func(a *Args) *[]T) option {
+	return option{name: name, set: func(a *Args, v string) error {
+		x, err := parse(v)
+		if err == nil {
+			*dest(a) = append(*dest(a), x)
+		}
+		return err
 	}}
 }
 
 func strOpt(name string, dest func(a *Args) *string) option {
-	return option{name: name, set: func(a *Args, v string) error { *dest(a) = v; return nil }}
+	return valueOpt(name, parseStringArg, dest)
+}
+
+func choiceOpt(name string, choices []string, dest func(a *Args) *string) option {
+	return valueOpt(name, func(v string) (string, error) {
+		if !contains(choices, v) {
+			return "", choiceError(v, choices)
+		}
+		return v, nil
+	}, dest)
 }
 
 func flagOpt(name string, dest func(a *Args) *bool) option {
 	return option{name: name, flag: true, set: func(a *Args, _ string) error { *dest(a) = true; return nil }}
-}
-
-func unitOpt(name string, dest func(a *Args) *string) option {
-	return option{name: name, set: func(a *Args, v string) error {
-		unit, err := unitName(v)
-		if err != nil {
-			return fmt.Errorf("invalid unit_name value: '%s'", v)
-		}
-		*dest(a) = unit
-		return nil
-	}}
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "alerts", "report",
@@ -389,55 +434,17 @@ func optionsFor(action string) ([]option, []string) {
 				return err
 			}},
 			strOpt("--project", func(a *Args) *string { return &a.Project }),
-			option{name: "--mem", set: func(a *Args, v string) error {
-				n, err := parseSize(v)
-				if err == nil {
-					a.Mem = &n
-				}
-				return err
-			}},
-			option{name: "--peak", set: func(a *Args, v string) error {
-				n, err := parseSize(v)
-				if err == nil {
-					a.Peak = &n
-				}
-				return err
-			}},
+			ptrOpt("--mem", parseSize, func(a *Args) **int64 { return &a.Mem }),
+			ptrOpt("--peak", parseSize, func(a *Args) **int64 { return &a.Peak }),
 			flagOpt("--exclusive", func(a *Args) *bool { return &a.Exclusive }),
-			option{name: "--exclusive-lock", set: func(a *Args, v string) error {
-				a.ExclusiveLock = append(a.ExclusiveLock, v)
-				return nil
-			}},
-			option{name: "--headroom", set: func(a *Args, v string) error {
-				f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				if err != nil {
-					return fmt.Errorf("invalid float value: '%s'", v)
-				}
-				a.Headroom = f
-				return nil
-			}},
-			option{name: "--disk", set: func(a *Args, v string) error {
-				d, err := parseDisk(v)
-				if err == nil {
-					a.Disk = append(a.Disk, d)
-				}
-				return err
-			}},
-			option{name: "--lock", set: func(a *Args, v string) error { a.Lock = append(a.Lock, v); return nil }},
-			durationOpt("--expect", parseExpect, func(a *Args) **float64 { return &a.Expect }),
+			appendOpt("--exclusive-lock", parseStringArg, func(a *Args) *[]string { return &a.ExclusiveLock }),
+			valueOpt("--headroom", parseFloatArg, func(a *Args) *float64 { return &a.Headroom }),
+			appendOpt("--disk", parseDisk, func(a *Args) *[]diskSpec { return &a.Disk }),
+			appendOpt("--lock", parseStringArg, func(a *Args) *[]string { return &a.Lock }),
+			ptrOpt("--expect", parseExpect, func(a *Args) **float64 { return &a.Expect }),
 		)
 		if action != "hold" {
-			opts = append(opts, option{name: "--priority", set: func(a *Args, v string) error {
-				if !contains(Priorities, v) {
-					quoted := make([]string, len(Priorities))
-					for i, p := range Priorities {
-						quoted[i] = "'" + p + "'"
-					}
-					return fmt.Errorf("invalid choice: '%s' (choose from %s)", v, strings.Join(quoted, ", "))
-				}
-				a.Priority = v
-				return nil
-			}})
+			opts = append(opts, choiceOpt("--priority", Priorities, func(a *Args) *string { return &a.Priority }))
 		}
 		opts = append(opts, strOpt("--label", func(a *Args) *string { return &a.Label }))
 		if action == "check" {
@@ -447,16 +454,16 @@ func optionsFor(action string) ([]option, []string) {
 		}
 		required = append(required, "--label")
 		opts = append(opts,
-			durationOpt("--max-wait", parseDuration, func(a *Args) **float64 { return &a.MaxWait }),
+			ptrOpt("--max-wait", parseDuration, func(a *Args) **float64 { return &a.MaxWait }),
 			flagOpt("--reserve", func(a *Args) *bool { return &a.Reserve }),
 			strOpt("--from-reservation", func(a *Args) *string { return &a.FromReservation }),
-			unitOpt("--unit", func(a *Args) *string { return &a.Unit }),
+			valueOpt("--unit", parseUnitArg, func(a *Args) *string { return &a.Unit }),
 		)
 		if action == "hold" {
 			opts = append(opts,
-				intOpt("--pid", func(a *Args) **int { return &a.PID }),
-				intOpt("--owner-pid", func(a *Args) **int { return &a.OwnerPID }),
-				option{name: "--pidfile", set: func(a *Args, v string) error { a.Pidfile = &v; return nil }},
+				ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
+				ptrOpt("--owner-pid", parseIntArg, func(a *Args) **int { return &a.OwnerPID }),
+				ptrOpt("--pidfile", parseStringArg, func(a *Args) **string { return &a.Pidfile }),
 			)
 		} else {
 			opts = append(opts,
@@ -472,73 +479,39 @@ func optionsFor(action string) ([]option, []string) {
 	case "status", "poll":
 		opts = append(opts, flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "demote":
-		opts = append(opts, option{name: "--headroom", set: func(a *Args, v string) error {
-			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			if err != nil {
-				return fmt.Errorf("invalid float value: '%s'", v)
-			}
-			a.Headroom = f
-			return nil
-		}})
+		opts = append(opts, valueOpt("--headroom", parseFloatArg, func(a *Args) *float64 { return &a.Headroom }))
 	case "phase":
 		opts = append(opts,
 			strOpt("--exclusive-lock", func(a *Args) *string { return &a.PhaseLock }),
 			strOpt("--release", func(a *Args) *string { return &a.Release }))
 	case "history":
 		opts = append(opts,
-			durationOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }),
 			option{name: "--peaks", optional: true, set: func(a *Args, v string) error { a.Peaks = &v; return nil }},
-			option{name: "--last", set: func(a *Args, v string) error {
-				n, err := strconv.Atoi(strings.TrimSpace(v))
-				if err != nil {
-					return fmt.Errorf("invalid int value: '%s'", v)
-				}
-				a.Last = n
-				return nil
-			}})
+			valueOpt("--last", parseIntArg, func(a *Args) *int { return &a.Last }))
 	case "alerts":
 		opts = append(opts,
-			durationOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
+			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "report":
 		opts = append(opts,
-			option{name: "--days", set: func(a *Args, v string) error {
-				f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				if err != nil {
-					return fmt.Errorf("invalid float value: '%s'", v)
-				}
-				a.Days = f
-				return nil
-			}},
-			option{name: "--by", set: func(a *Args, v string) error {
-				if v != "label" && v != "as" && v != "repo" {
-					return fmt.Errorf("invalid choice: '%s' (choose from 'label', 'as', 'repo')", v)
-				}
-				a.By = v
-				return nil
-			}},
-			option{name: "--top", set: func(a *Args, v string) error {
-				n, err := strconv.Atoi(strings.TrimSpace(v))
-				if err != nil {
-					return fmt.Errorf("invalid int value: '%s'", v)
-				}
-				a.Top = n
-				return nil
-			}},
+			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
+			choiceOpt("--by", []string{"label", "as", "repo"}, func(a *Args) *string { return &a.By }),
+			valueOpt("--top", parseIntArg, func(a *Args) *int { return &a.Top }),
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "send":
 		opts = append(opts, strOpt("--to", func(a *Args) *string { return &a.To }))
 		required = append(required, "--to")
 	case "inbox":
 		opts = append(opts,
-			durationOpt("--wait", parseDuration, func(a *Args) **float64 { return &a.Wait }),
+			ptrOpt("--wait", parseDuration, func(a *Args) **float64 { return &a.Wait }),
 			flagOpt("--all", func(a *Args) *bool { return &a.All }))
 	case "lock":
 		opts = append(opts,
 			strOpt("--reason", func(a *Args) *string { return &a.Reason }),
-			intOpt("--pid", func(a *Args) **int { return &a.PID }),
-			durationOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }))
+			ptrOpt("--pid", parseIntArg, func(a *Args) **int { return &a.PID }),
+			ptrOpt("--ttl", parseDuration, func(a *Args) **float64 { return &a.TTL }))
 		required = append(required, "--reason")
 	case "unlock":
 		opts = append(opts, flagOpt("--force", func(a *Args) *bool { return &a.Force }))
@@ -580,12 +553,7 @@ func parseArgs(argv []string) (*Args, error) {
 	}
 	a.Action = argv[i]
 	if !contains(subcommands, a.Action) {
-		quoted := make([]string, len(subcommands))
-		for j, s := range subcommands {
-			quoted[j] = "'" + s + "'"
-		}
-		return nil, &usageError{"agent-coord", fmt.Sprintf("argument action: invalid choice: '%s' (choose from %s)",
-			a.Action, strings.Join(quoted, ", "))}
+		return nil, &usageError{"agent-coord", "argument action: " + choiceError(a.Action, subcommands).Error()}
 	}
 	prog := "agent-coord " + a.Action
 	opts, required := optionsFor(a.Action)
@@ -668,8 +636,9 @@ func parseArgs(argv []string) (*Args, error) {
 		take(&a.Name, "name", true)
 	case "service":
 		take(&a.ServiceAction, "service_action", true)
-		if a.ServiceAction != "" && !contains([]string{"install", "uninstall", "start", "stop", "restart", "status"}, a.ServiceAction) {
-			return nil, &usageError{prog, fmt.Sprintf("argument service_action: invalid choice: '%s' (choose from 'install', 'uninstall', 'start', 'stop', 'restart', 'status')", a.ServiceAction)}
+		serviceActions := []string{"install", "uninstall", "start", "stop", "restart", "status"}
+		if a.ServiceAction != "" && !contains(serviceActions, a.ServiceAction) {
+			return nil, &usageError{prog, "argument service_action: " + choiceError(a.ServiceAction, serviceActions).Error()}
 		}
 	case "send":
 		if len(positionals) == 0 {

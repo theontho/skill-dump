@@ -9,10 +9,8 @@ import "math"
 
 // reservation is the running --reserve lease id, or nil.
 func (c *Coordinator) reservation(id string) *Lease {
-	for _, x := range c.State.Leases {
-		if x.ID == id && x.Reserve {
-			return x
-		}
+	if x := c.heldLease(id); x != nil && x.Reserve {
+		return x
 	}
 	return nil
 }

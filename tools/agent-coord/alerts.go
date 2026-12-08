@@ -230,10 +230,7 @@ func (c *Coordinator) noteEnd(x *Lease, extra map[string]any) {
 			times = append(times, t)
 		}
 	}
-	times = append(times, now)
-	if len(times) > AlertFailRuns {
-		times = times[len(times)-AlertFailRuns:]
-	}
+	times = lastN(append(times, now), AlertFailRuns)
 	c.State.Failures[subject] = times
 	if len(times) < AlertFailRuns {
 		return

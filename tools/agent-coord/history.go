@@ -111,9 +111,7 @@ func peaks(events []map[string]any, prefix string, last int) map[string]map[stri
 	}
 	out := map[string]map[string]any{}
 	for label, ended := range runs {
-		if last > 0 && len(ended) > last { // Python ended[-last:]; 0 keeps all
-			ended = ended[len(ended)-last:]
-		}
+		ended = lastN(ended, last) // 0 keeps all
 		if len(ended) == 0 {
 			continue
 		}
