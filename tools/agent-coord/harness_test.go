@@ -167,14 +167,6 @@ func (f *fixture) queueIDs() []string {
 	return ids
 }
 
-func (f *fixture) leaseIDs() []string {
-	ids := []string{}
-	for _, x := range f.c.State.Leases {
-		ids = append(ids, x.ID)
-	}
-	return ids
-}
-
 func m(kv ...any) map[string]any {
 	out := map[string]any{}
 	for i := 0; i+1 < len(kv); i += 2 {

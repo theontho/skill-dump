@@ -106,17 +106,6 @@ func processTable() map[int]kinfo {
 	return table
 }
 
-func processInfo(pid int) (kinfo, bool) {
-	if pid <= 0 {
-		return kinfo{}, false
-	}
-	p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil || int(p.Proc.P_pid) != pid {
-		return kinfo{}, false
-	}
-	return kinfoOf(p), true
-}
-
 // processStart: watchers are Linux-only.
 func processStart(pid int) string { return "" }
 
@@ -202,10 +191,8 @@ func cpuSecondsPIDs(pids []int) (float64, bool) {
 	return root, true
 }
 
-func scopeMemory(pid int) (int64, *int64, bool)          { return 0, nil, false }
-func scopeMemoryPIDs(pids []int) (int64, *int64, bool)   { return 0, nil, false }
-func cpuPressure() *float64                              { return nil }
-func leaseCgroups(pid int, managed bool) map[string]bool { return map[string]bool{} }
+func scopeMemoryPIDs(pids []int) (int64, *int64, bool) { return 0, nil, false }
+func cpuPressure() *float64                            { return nil }
 func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {
 	return map[string]bool{}
 }

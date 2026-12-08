@@ -297,10 +297,8 @@ func measureVMs(sample float64) []VM {
 func processStart(pid int) string                                      { return "" }
 func signalProcess(pid int, start string, sig os.Signal, scope string) {}
 func unitPID(name string) int                                          { return 0 }
-func scopeMemory(pid int) (int64, *int64, bool)                        { return 0, nil, false }
 func scopeMemoryPIDs(pids []int) (int64, *int64, bool)                 { return 0, nil, false }
 func cpuPressure() *float64                                            { return nil }
-func leaseCgroups(pid int, managed bool) map[string]bool               { return map[string]bool{} }
 func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool        { return map[string]bool{} }
 func cgroupStats(group string) map[string]int64                        { return nil }
 func loadAverage() []float64                                           { return nil }

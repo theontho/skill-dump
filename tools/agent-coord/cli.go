@@ -329,17 +329,6 @@ type usageError struct{ prog, msg string }
 
 func (e *usageError) Error() string { return e.msg }
 
-func floatOpt(name string, dest func(a *Args) **float64) option {
-	return option{name: name, set: func(a *Args, v string) error {
-		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil {
-			return fmt.Errorf("invalid float value: '%s'", v)
-		}
-		*dest(a) = &f
-		return nil
-	}}
-}
-
 func intOpt(name string, dest func(a *Args) **int) option {
 	return option{name: name, set: func(a *Args, v string) error {
 		n, err := strconv.Atoi(strings.TrimSpace(v))
@@ -812,11 +801,6 @@ func exitCode(err error) int {
 	fmt.Fprintf(stderr, "agent-coord: %v\n", err)
 	return 1
 }
-
-// codeError carries a command's exit code without a message.
-type codeError int
-
-func (c codeError) Error() string { return fmt.Sprintf("exit %d", int(c)) }
 
 func dispatch(a *Args) error {
 	var code int

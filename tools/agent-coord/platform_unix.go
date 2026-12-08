@@ -128,3 +128,10 @@ func spawnLimited(cmd []string, cores float64, mem int64, env []string, opts Spa
 func spawnBackground(cmd []string, cwd string, log *os.File) error {
 	return errors.New("background spawning is for Windows")
 }
+
+func lowPriority(cmd []string) []string {
+	if darwin {
+		return append([]string{"nice", "-n", "19"}, cmd...)
+	}
+	return append([]string{"nice", "-n", "19", "ionice", "-c", "3"}, cmd...)
+}

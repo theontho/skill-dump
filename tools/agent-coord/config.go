@@ -191,7 +191,6 @@ var (
 	ExclusiveSample    = 30.0
 	unitNamePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,199}$`)
 	leaseIDPattern     = regexp.MustCompile(`^L\d+$`)
-	agentScopePattern  = regexp.MustCompile(`^agent-([a-z][a-z-]*)-([1-9]\d*)\.scope$`)
 	monthPattern       = regexp.MustCompile(`^\d{4}-\d{2}$`)
 	ScopePrefix        = "agent-coord-"
 	CgroupRoot         = "/sys/fs/cgroup"

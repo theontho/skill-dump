@@ -23,8 +23,6 @@ func (f *fixture) ageKey(r reply, seconds float64, key string) {
 	f.ageLease(f.lease(r), seconds, key)
 }
 
-func (f *fixture) setAvailable(v int64) { f.available = v }
-
 // logRuns records ended events for a partial lease like the Python tests'
 // self.c._log("ended", x, run=..., **extra).
 func (f *fixture) logEnded(x *Lease, extra map[string]any) {
