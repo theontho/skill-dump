@@ -36,6 +36,9 @@ QUOTA
       however it ends (--shared-tmp: keep the usual temp directory), and runs
       without core dumps (--core-dumps: allow them). --notify-on-fail sends
       AGENT (or all) a message when CMD fails or is killed.
+      --reserve holds capacity for later work (it needs --expect); a run or
+      hold with --from-reservation ID then starts at once in part of that
+      capacity, which goes back to the reservation when it ends.
   agent-coord hold [--io] [--cores N] [--mem SIZE] --label TEXT
                    [--pid PID] [--pidfile PATH] [--unit NAME] [--exclusive]
       Register a job that is already running (no waiting: it is running),
@@ -210,23 +213,24 @@ type Args struct {
 	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
 
-	Cores         *float64
-	Mem           *int64
-	Peak          *int64
-	Headroom      float64
-	ExclusiveLock []string
-	Disk          []diskSpec
-	Lock          []string
-	Expect        *float64
-	Priority      string
-	Label         string
-	MaxWait       *float64
-	PID           *int
-	OwnerPID      *int
-	Pidfile       *string
-	Unit          string
-	ManagedUnit   string
-	Command       []string
+	Cores           *float64
+	Mem             *int64
+	Peak            *int64
+	FromReservation string
+	Headroom        float64
+	ExclusiveLock   []string
+	Disk            []diskSpec
+	Lock            []string
+	Expect          *float64
+	Priority        string
+	Label           string
+	MaxWait         *float64
+	PID             *int
+	OwnerPID        *int
+	Pidfile         *string
+	Unit            string
+	ManagedUnit     string
+	Command         []string
 
 	ID, PhaseLock, Release string
 	Since                  *float64
@@ -379,6 +383,7 @@ func optionsFor(action string) ([]option, []string) {
 		opts = append(opts,
 			durationOpt("--max-wait", parseDuration, func(a *Args) **float64 { return &a.MaxWait }),
 			flagOpt("--reserve", func(a *Args) *bool { return &a.Reserve }),
+			strOpt("--from-reservation", func(a *Args) *string { return &a.FromReservation }),
 			unitOpt("--unit", func(a *Args) *string { return &a.Unit }),
 		)
 		if action == "hold" {
@@ -822,7 +827,8 @@ func leaseRequest(a *Args, pid int) map[string]any {
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
-		"priority": nilIfEmpty(a.Priority), "repo": gitRepo(dir), "peak": nilOr(a.Peak)}
+		"priority": nilIfEmpty(a.Priority), "repo": gitRepo(dir), "peak": nilOr(a.Peak),
+		"from_reservation": nilIfEmpty(a.FromReservation)}
 }
 
 // warnSize prints a reply's sizing warning (--mem far above measured peaks).

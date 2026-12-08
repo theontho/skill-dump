@@ -25,17 +25,18 @@ type Lease struct {
 	ExpectSource string           `json:"expect_source"`
 	Disk         map[string]int64 `json:"disk"`
 
-	ExclusiveLocks []string `json:"exclusive_locks,omitempty"`
-	IO             bool     `json:"io,omitempty"`
-	Reserve        bool     `json:"reserve,omitempty"`
-	Peak           int64    `json:"peak,omitempty"` // --peak: a measured peak; admission counts it (plus PeakSizingMargin), not Mem
-	Repo           string   `json:"repo,omitempty"`
-	PrivateTmp     bool     `json:"private_tmp,omitempty"`
-	Priority       string   `json:"priority,omitempty"`
-	Headroom       float64  `json:"headroom,omitempty"`
-	Pidfile        string   `json:"pidfile,omitempty"`
-	Unit           string   `json:"unit,omitempty"`
-	RunUnit        string   `json:"run_unit,omitempty"`
+	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
+	IO              bool     `json:"io,omitempty"`
+	Reserve         bool     `json:"reserve,omitempty"`
+	FromReservation string   `json:"from_reservation,omitempty"` // started in this --reserve lease's capacity
+	Peak            int64    `json:"peak,omitempty"`             // --peak: a measured peak; admission counts it (plus PeakSizingMargin), not Mem
+	Repo            string   `json:"repo,omitempty"`
+	PrivateTmp      bool     `json:"private_tmp,omitempty"`
+	Priority        string   `json:"priority,omitempty"`
+	Headroom        float64  `json:"headroom,omitempty"`
+	Pidfile         string   `json:"pidfile,omitempty"`
+	Unit            string   `json:"unit,omitempty"`
+	RunUnit         string   `json:"run_unit,omitempty"`
 
 	Granted      *float64 `json:"granted,omitempty"`
 	Running      bool     `json:"running,omitempty"`

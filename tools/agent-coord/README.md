@@ -395,6 +395,15 @@ Whole-machine `--exclusive` stops every other job, so it is kept short:
   ceiling (`history --peaks` skips them). Small jobs never borrow its idle
   exclusive locks, and it gets no idle or overrun warnings. It needs
   `--expect` and cannot be `--io`. `status` shows it as `RESERVED`.
+- `--from-reservation ID` (on `run` and `hold`) hands part of a running
+  `--reserve` lease's capacity to the job it was held for: the request starts
+  at once, in the reservation's place ahead of the line, and the reservation
+  shrinks by its size until it ends, then gets it back. It must fit in what
+  the reservation has left; locks, `--exclusive`, `--headroom`, `--disk` and
+  priority belong on the reservation. Example: a ship waits for capacity with
+  `run --reserve --cores 8 --mem 24G --expect 2h --label ship -- <waiter>`,
+  takes its cross-machine lock, then runs each gate step with
+  `--from-reservation L42`.
 - `--priority ship` (on `run` and `check`) puts a request in the ship
   priority class: it joins the line ahead of every request without a
   priority, behind ship requests already waiting and behind any `--exclusive`

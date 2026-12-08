@@ -497,6 +497,7 @@ func (c *Coordinator) logEnd(x *Lease, held bool, extra map[string]any) {
 			e[k] = v
 		}
 		c.log("ended", x, e)
+		c.returnToReservation(x)
 		if c.jobTelemetry {
 			rec = c.jobRecord(x, now, wait, run, extra)
 		}
