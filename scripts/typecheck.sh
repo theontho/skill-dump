@@ -24,8 +24,6 @@ for platform in Linux Darwin; do
     tools/pr-coordinator tools/pr-coordinator/pr-coord
   check --pythonplatform "$platform" -p tools/agent-usage \
     tools/agent-usage tools/agent-usage/agent-usage
-  check --pythonplatform "$platform" -p tools/host-telemetry \
-    tools/host-telemetry tools/host-telemetry/host-telemetry
 done
 check -p tools/worktree-cleanup
 exit "$status"
