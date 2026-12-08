@@ -43,6 +43,7 @@ type learnedKey struct {
 	Agent string    `json:"agent,omitempty"`
 	Any   bool      `json:"any,omitempty"`
 	Label string    `json:"label"`
+	Repo  string    `json:"project,omitempty"`
 	Last  float64   `json:"last"`
 	Runs  []float64 `json:"runs,omitempty"`
 	Peaks []int64   `json:"peaks,omitempty"`
@@ -100,7 +101,7 @@ func (c *Coordinator) loadLearned() bool {
 		return false
 	}
 	for _, k := range disk.Keys {
-		key := runKey{Agent: k.Agent, Any: k.Any, Label: k.Label}
+		key := runKey{Agent: k.Agent, Any: k.Any, Label: k.Label, Repo: k.Repo}
 		c.lastRun[key] = k.Last
 		if len(k.Runs) > 0 {
 			c.samples[key] = k.Runs
@@ -149,7 +150,7 @@ func (c *Coordinator) saveLearned(now bool) {
 	}
 	sortRunKeys(keys)
 	for _, key := range keys {
-		disk.Keys = append(disk.Keys, learnedKey{Agent: key.Agent, Any: key.Any, Label: key.Label,
+		disk.Keys = append(disk.Keys, learnedKey{Agent: key.Agent, Any: key.Any, Label: key.Label, Repo: key.Repo,
 			Last: c.lastRun[key], Runs: c.samples[key], Peaks: c.peakSamples[key], Cores: c.coresSamples[key]})
 	}
 	data, err := json.Marshal(disk)
@@ -173,6 +174,9 @@ func (c *Coordinator) saveLearned(now bool) {
 func sortRunKeys(keys []runKey) {
 	sort.Slice(keys, func(i, j int) bool {
 		a, b := keys[i], keys[j]
+		if a.Repo != b.Repo {
+			return a.Repo < b.Repo
+		}
 		if a.Label != b.Label {
 			return a.Label < b.Label
 		}

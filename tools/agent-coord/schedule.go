@@ -242,6 +242,21 @@ func (c *Coordinator) remember(e map[string]any) {
 			c.coresSamples[key] = list
 		}
 	}
+	// The project's CPU across all its labels: a fallback for labels with
+	// too few runs of their own (most labels are new; see learnedCores).
+	if project, _ := e["project"].(string); project != "" && project != "default" &&
+		isNumber(e["cores_peak"]) && isNumber(e["cores"]) && !truthy(e["io"]) && !truthy(e["exclusive"]) &&
+		!truthy(e["elastic"]) && run >= CPULearnMinRun {
+		key := projectKey(project)
+		sample, _ := num(e["cores_peak"])
+		cores, _ := num(e["cores"])
+		c.lastRun[key] = math.Max(c.lastRun[key], at)
+		list := append(c.coresSamples[key], math.Min(sample, cores))
+		if len(list) > CPULearnKeep {
+			list = list[len(list)-CPULearnKeep:]
+		}
+		c.coresSamples[key] = list
+	}
 }
 
 func (c *Coordinator) runs(agent, label string) []float64 {

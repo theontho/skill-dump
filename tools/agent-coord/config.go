@@ -217,6 +217,7 @@ var (
 	MemRampMin          = 256 * MiB
 	CPULearnRuns        = 5
 	CPULearnKeep        = 20
+	CPULearnProjectRuns = 10 // a project's runs needed to stand in for a new label
 	CPULearnFloor       = 1.0
 	CPULearnMinRun      = 30.0 // runs shorter than this never reach a smoothed peak
 	PeakWindow          = 4.0  // peak cores are the largest use over windows at least this long

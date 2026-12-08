@@ -21,10 +21,12 @@ type runKey struct {
 	Agent string
 	Any   bool
 	Label string
+	Repo  string // a project's runs across its labels (CPU only)
 }
 
 func agentKey(agent, label string) runKey { return runKey{Agent: agent, Label: label} }
 func anyKey(label string) runKey          { return runKey{Any: true, Label: label} }
+func projectKey(project string) runKey    { return runKey{Any: true, Repo: project} }
 
 // telemetry is what a lease's job record gathers while it runs.
 type telemetry struct {
