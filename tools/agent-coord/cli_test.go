@@ -251,7 +251,7 @@ func TestLaunchdBootstrapsAPrivateNamedJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		info, _ := os.Stat(argv[len(argv)-1])
-		if info.Mode().Perm() != 0o600 {
+		if info.Mode().Perm() != 0o600 && !windows { // no Unix modes on Windows
 			t.Errorf("plist mode %v", info.Mode())
 		}
 		plist = string(data)

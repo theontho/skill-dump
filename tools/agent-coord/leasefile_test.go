@@ -40,6 +40,9 @@ func TestLeaseFileContentAndAtomicReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, _ := os.Stat(path)
+	// On Windows Stat reads the file's identity lazily, at the first
+	// SameFile: read it now, before the file is replaced.
+	os.SameFile(first, first)
 	line, got := readLeaseFile(t, path)
 	if line != "6" || got != info {
 		t.Fatalf("%q %+v", line, got)

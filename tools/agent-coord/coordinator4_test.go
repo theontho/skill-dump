@@ -501,7 +501,9 @@ func TestCommandMemoryGuardHitReachesOwnerHistoryAndJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertEq(t, info.Mode().Perm(), os.FileMode(0o600))
+	if !windows { // no Unix modes on Windows
+		assertEq(t, info.Mode().Perm(), os.FileMode(0o600))
+	}
 	events := f.history()
 	assertEq(t, len(events), 1)
 	e := events[0]
@@ -753,7 +755,9 @@ func TestJobPrivateTmpIsMadeAtGrantAndRemovedAtRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertEq(t, info.Mode().Perm(), os.FileMode(0o700))
+	if !windows { // no Unix modes on Windows
+		assertEq(t, info.Mode().Perm(), os.FileMode(0o700))
+	}
 	sub := filepath.Join(path, "sub")
 	if err := os.Mkdir(sub, 0o700); err != nil {
 		t.Fatal(err)
