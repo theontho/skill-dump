@@ -87,3 +87,12 @@ func TestDemoteHandsOverOnRequest(t *testing.T) {
 		t.Fatalf("parse: %v %v", a, err)
 	}
 }
+
+func TestHoldAndWatchersRefuseLaunchdAndTheService(t *testing.T) {
+	f := newFixture(t)
+	for _, pid := range []float64{0, 1} {
+		if r := f.ask(1, m("running", true, "pid", pid)); r["error"] == nil {
+			t.Fatalf("hold --pid %v accepted", pid)
+		}
+	}
+}
