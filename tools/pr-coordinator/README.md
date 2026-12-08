@@ -327,6 +327,14 @@ Spot, honor the approved spending cap, and verify resource deletion afterwards.
   overlaps a changed generated file. When a conflict or generated overlap
   requires a train refresh, it returns the PR to draft before pushing;
   run `finish-draft` again after the new head is reviewed.
+  When PR checks fail, the train compares each failing check with main's
+  history (check runs on main's first-parent commits, up to
+  `landing.main_history_commits`, default 10). If every failing check had
+  already failed on main at or before the PR's merge-base and has since passed
+  on main, the train refreshes the PR with main through the same draft flow
+  instead of parking it, so `train retry PR` after a red-main fix refreshes
+  the stale head rather than rechecking it. Any other failure, or a check that
+  is still red on main, parks the entry as before.
   If a configured `landing.pr_checks_ready` gate passes using hosted coverage,
   the train can submit a mergeable but `UNSTABLE` head when the only failures
   on that exact commit are local certification commit statuses. Other failed
