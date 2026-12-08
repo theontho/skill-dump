@@ -21,6 +21,9 @@ import (
 
 const oNonblock = 0
 
+// notifySignal: Windows has no SIGUSR1 (and no resizable scopes).
+var notifySignal os.Signal
+
 var (
 	kernel32                 = win.NewLazySystemDLL("kernel32.dll")
 	ntdll                    = win.NewLazySystemDLL("ntdll.dll")

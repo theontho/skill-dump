@@ -225,6 +225,55 @@ var (
 	JobsKeepMonthsFloor = 1
 )
 
+// Elastic leases (--cores MIN:MAX) and projects: see elastic.go. The tunable
+// numbers (weights, resize timings) are in ConfigFile (elasticconfig.go).
+var (
+	ConfigFile = configFile()
+	// Measured (smoothed) figures settle slightly off whole cores; a step
+	// this close to the next whole core counts as reaching it.
+	StepSlack = 0.05
+	// Smoothed measurements of elastic leases leave hundredths of a core of
+	// noise: while one exists, CPU capacity checks allow this much over.
+	CPUEps = 0.01
+	// Kinds of wait that elastic leases can be shrunk for.
+	CPUWaitKinds = []string{"cores", "headroom"}
+	// One systemctl set-property call.
+	ResizeTimeout = 5.0
+	// A failed resize is retried after ResizeBackoff s, doubling; after
+	// ResizeAttempts failures in a row the lease is fixed at its size.
+	ResizeBackoff  = 30.0
+	ResizeAttempts = 3
+	// A lease is resized only once its client reported that its command runs
+	// in its scope, or this long after its grant if the client never does.
+	ScopeReadyAfter = 60.0
+)
+
+// ClientVersion is the protocol version clients send ("client"), with the
+// project they derived ("repo"); requests without it come from older clients.
+const ClientVersion = 2
+
+// configFile is the optional elastic-lease configuration (TOML):
+// $AGENT_COORD_CONFIG (tests and trial instances), else
+// $XDG_CONFIG_HOME/agent-coord/config.toml (~/.config on Linux and macOS,
+// %AppData% on Windows).
+func configFile() string {
+	if v := os.Getenv("AGENT_COORD_CONFIG"); v != "" {
+		return v
+	}
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		if windows {
+			if dir, err := os.UserConfigDir(); err == nil {
+				base = dir
+			}
+		}
+		if base == "" {
+			base = filepath.Join(homeDir(), ".config")
+		}
+	}
+	return filepath.Join(base, "agent-coord", "config.toml")
+}
+
 // Tunables read from the environment once (the service reads them at start;
 // set them in the unit's Environment=).
 var (

@@ -108,6 +108,13 @@ type Options struct {
 	DiskFree     func(mount string) int64
 	JobsDir      string
 	TmpRoot      string
+	ConfigFile   string // elastic-lease settings (TOML); "" for none
+
+	// Resize changes a running scope's CPU cap (unit name, cores) and says
+	// whether it worked; nil: no scope can be resized. With ResizeAsync (the
+	// service) calls run on a worker (Coordinator.runResizer).
+	Resize      func(scope string, cores float64) bool
+	ResizeAsync bool
 
 	MeasuredMem   *bool
 	LearnedCPU    *bool

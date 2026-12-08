@@ -514,8 +514,10 @@ func TestNestedExclusiveLockLeasesAreMeasuredOnce(t *testing.T) {
 	f.timed(6, 0, outer, nil)
 	job := f.ask(2, m("agent", "perf", "exclusive_locks", []any{"nas"}, "pid", float64(inner)))
 	f.age(job, Warmup+1, "granted")
-	f.measureLeases(map[int]float64{outer: 6.0, inner: 2.0}, ptr(7.0), map[int][]int{outer: {outer, inner}})
-	// 6 + 2 reserved; 7 busy less the outer tree's 6: 1 of other work.
+	// The outer tree's measurement includes the inner one (6 + 2 = 8). Per
+	// outermost tree, its use up to both sizes comes off, once.
+	f.measureLeases(map[int]float64{outer: 8.0, inner: 2.0}, ptr(9.0), map[int][]int{outer: {outer, inner}})
+	// 6 + 2 reserved; 9 busy less the tree's 8: 1 of other work.
 	assertAlmost(t, f.freeCores(), 3.0, 1)
 }
 

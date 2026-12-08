@@ -39,11 +39,21 @@ func (c *Coordinator) vmMem() int64 {
 	return sum
 }
 
-// unleased is cores busy with work nobody leased (agents not using agent-coord).
+// unleased is cores busy with work nobody leased (agents not using
+// agent-coord). A lease counted once (see countedOnce) counts here as in
+// netBusy: a just-shrunk elastic lease's use still in the smoothed busy
+// figure is its own, not someone else's. Every other lease counts its claim.
 func (c *Coordinator) unleased() float64 {
+	once, outerOf := c.countedOnce(), c.nesting()
 	leased := 0.0
 	for _, x := range c.State.Leases {
-		leased += c.cpuClaim(x)
+		claim := c.cpuClaim(x)
+		if own, ok := c.ownCores[x.ID]; ok && once[x.ID] {
+			if _, nested := outerOf[x.ID]; !nested {
+				claim = math.Max(claim, math.Min(own, c.sizeAvg[x.ID]))
+			}
+		}
+		leased += claim
 	}
 	return math.Max(0, c.busy-c.vmCores()-leased)
 }
@@ -61,7 +71,7 @@ func (c *Coordinator) cpuClaim(x *Lease) float64 {
 // when it has too few measured runs or the lease must count at its size.
 func (c *Coordinator) learnedCores(x *Lease) (float64, bool) {
 	if !c.learnedCPU || x.IO || x.Reserve || x.Exclusive || len(x.ExclusiveLocks) > 0 ||
-		x.Headroom != 0 || x.Label == "" {
+		x.Headroom != 0 || x.MaxCores > 0 || x.Label == "" {
 		return 0, false
 	}
 	c.runs(x.Agent, x.Label) // loads the history once
@@ -301,7 +311,7 @@ func (c *Coordinator) reservedCPU(leases []*Lease) float64 {
 	}
 	sum := 0.0
 	for _, x := range leases {
-		if x.IO || !(warming[x] || len(x.ExclusiveLocks) > 0 || x.Reserve) {
+		if x.IO || !(warming[x] || len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic) {
 			continue
 		}
 		if warming[x] {
@@ -313,17 +323,18 @@ func (c *Coordinator) reservedCPU(leases []*Lease) float64 {
 	return sum
 }
 
-// covered are measured leases whose process is inside another measured
+// nesting maps each measured lease whose process is inside another measured
 // lease's tree (a lease started from within a lease, or two leases on one
-// pid): their use is already in the outer one's measurement.
-func (c *Coordinator) covered() map[string]bool {
+// pid) to the outermost such lease: its measurement includes the inner
+// one's use.
+func (c *Coordinator) nesting() map[string]string {
 	measured := []*Lease{}
 	for _, x := range c.State.Leases {
 		if _, ok := c.ownCores[x.ID]; ok {
 			measured = append(measured, x)
 		}
 	}
-	out := map[string]bool{}
+	outerOf := map[string]string{}
 	for i, x := range measured {
 		for j, outer := range measured {
 			if outer == x {
@@ -332,33 +343,54 @@ func (c *Coordinator) covered() map[string]bool {
 			tree, ok := c.trees[outer.ID]
 			inside := (ok && tree[x.PID]) || (!ok && x.PID == outer.PID)
 			if inside && (x.PID != outer.PID || j < i) {
-				out[x.ID] = true
+				outerOf[x.ID] = outer.ID
 				break
 			}
 		}
 	}
-	return out
+	for inner, root := range outerOf {
+		seen := map[string]bool{inner: true}
+		for {
+			next, ok := outerOf[root]
+			if !ok || seen[root] {
+				break
+			}
+			seen[root] = true
+			root = next
+		}
+		outerOf[inner] = root
+	}
+	return outerOf
 }
 
-// countedOnce are leases exclusive on a lock (timing runs) or reserved,
-// unless IO: reserved at their full size all along, so their own measured
-// use comes out of the measured load.
+// countedOnce are leases reserved at their full size all along, unless IO:
+// exclusive on a lock (timing runs), reserved, or elastic (at their grant).
+// Their own measured use comes out of the measured load.
 func (c *Coordinator) countedOnce() map[string]bool {
 	out := map[string]bool{}
 	for _, x := range c.State.Leases {
-		if !x.IO && (len(x.ExclusiveLocks) > 0 || x.Reserve) {
+		if !x.IO && (len(x.ExclusiveLocks) > 0 || x.Reserve || x.Elastic) {
 			out[x.ID] = true
 		}
 	}
 	return out
 }
 
-// netBusy is measured busy cores, less the own use of exclusive-lock
-// leases, so a timing run counts once, at its size, not at its size plus its
-// measured use. Only use up to its size comes off. Busy cores outside every
-// lease's process tree are that lease's too, as in unleased(): what is left
-// of them after the other CPU leases' unmeasured claims comes off as well, up
-// to each exclusive-lock lease's unmeasured size.
+// onceCap is how much of a counted-once lease's measured use is its own: its
+// size, or the size it had over the smoothing window (a shrink is not yet
+// out of the busy figure either).
+func (c *Coordinator) onceCap(x *Lease) float64 {
+	return math.Max(x.Cores, c.sizeAvg[x.ID])
+}
+
+// netBusy is measured busy cores, less the own use of leases counted once
+// (timing runs, reserved and elastic leases), so each counts once, at its
+// size, not at its size plus its measured use. Only use up to its size (see
+// onceCap) comes off, per outermost process tree: up to the sizes of the
+// counted-once leases in it. Busy cores outside every lease's process tree
+// are that lease's too, as in unleased(): what is left of them after the
+// other CPU leases' unmeasured claims comes off as well, up to each
+// counted-once lease's unmeasured size.
 func (c *Coordinator) netBusy(released map[string]bool) float64 {
 	once := c.countedOnce()
 	warming := c.warmingOnce()
@@ -366,12 +398,20 @@ func (c *Coordinator) netBusy(released map[string]bool) float64 {
 		delete(once, id)
 		delete(warming, id)
 	}
-	covered := c.covered()
+	outerOf := c.nesting()
+	inside := map[string]float64{} // counted-once leases nested in each outermost tree
+	if len(outerOf) > 0 {
+		for _, x := range c.State.Leases {
+			if root, nested := outerOf[x.ID]; nested && once[x.ID] {
+				inside[root] += c.onceCap(x)
+			}
+		}
+	}
 	net := c.busy
 	attributed, slack, openOnce := 0.0, 0.0, 0.0
 	anyOnce := false
 	for _, x := range c.State.Leases {
-		if covered[x.ID] {
+		if _, nested := outerOf[x.ID]; nested {
 			continue
 		}
 		own := c.ownCores[x.ID]
@@ -387,8 +427,10 @@ func (c *Coordinator) netBusy(released map[string]bool) float64 {
 			continue
 		}
 		if once[x.ID] {
+			limit := c.onceCap(x) + inside[x.ID]
+			used = math.Min(own, limit)
 			net -= used
-			openOnce += x.Cores - used
+			openOnce += limit - used
 			anyOnce = true
 		} else {
 			slack += x.Cores - used
@@ -664,8 +706,8 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	// IO leases (downloads, uploads, disk streams) don't wait for free cores:
 	// they barely use CPU, and their measured use still counts against
 	// everyone else (and the io hint still catches misuse).
-	if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req) {
-		return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores))
+	if !req.IO && usedCores+c.cpuNeed(req) > c.cpuLimit(req)+c.eps() {
+		return "cores", fmt.Sprintf("%.1f of %s cores free", math.Max(cores-usedCores, 0), g(cores)) + c.fixedHint(req)
 	}
 	// Memory: by reservation (every lease at its size, as always), or by
 	// measured use (see memRoom) when that does not fit.
@@ -700,13 +742,13 @@ func (c *Coordinator) why(req *Lease) (string, string) {
 	}
 	if need := keeper.Headroom; need != 0 {
 		claimed := c.claimed()
-		if claimed+reqCores+need > cores {
+		if claimed+reqCores+need > cores+c.eps() {
 			whose := "this request"
 			if keeper != req {
 				whose = fmt.Sprintf("%s's lease %s (%s)", keeper.Agent, keeper.ID, keeper.Label)
 			}
 			return "headroom", fmt.Sprintf("%.1f cores unclaimed; %s are kept free for %s",
-				math.Max(cores-claimed, 0), g(need), whose)
+				math.Max(cores-claimed, 0), g(need), whose) + c.fixedHint(req)
 		}
 	}
 	return "", ""

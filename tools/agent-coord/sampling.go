@@ -157,11 +157,12 @@ func (c *Coordinator) sampleLeaseCPU(now float64, samples map[string]float64) {
 	previous := c.cpuSample
 	c.cpuSample = &cpuSample{now, samples}
 	c.measuredCores = map[string]float64{}
+	c.rawCores = map[string]float64{}
 	if previous == nil || now <= previous.At {
 		c.ownCores = map[string]float64{}
 		return
 	}
-	own := map[string]float64{}
+	own, sizes := map[string]float64{}, map[string]float64{}
 	for _, x := range c.State.Leases {
 		after, ok1 := samples[x.ID]
 		before, ok2 := previous.Secs[x.ID]
@@ -169,20 +170,29 @@ func (c *Coordinator) sampleLeaseCPU(now float64, samples map[string]float64) {
 			continue
 		}
 		raw := math.Max(0, after-before) / (now - previous.At)
+		c.rawCores[x.ID] = raw // uncapped: idle and growth decisions
 		c.measuredCores[x.ID] = math.Min(x.Cores, raw)
 		// Smoothed like busy, starting from 0 as the host-wide figure
 		// effectively does: never subtract more than it holds.
 		smoothed := c.ownCores[x.ID]
 		own[x.ID] = smoothed + BusySmoothing*(raw-smoothed)
+		// Its size, smoothed the same way: after a shrink, the busy figure
+		// still holds its earlier use for a while.
+		was, ok := c.sizeAvg[x.ID]
+		if !ok {
+			was = x.Cores
+		}
+		sizes[x.ID] = was + BusySmoothing*(x.Cores-was)
 	}
 	c.ownCores = own
+	c.sizeAvg = sizes
 }
 
 func (c *Coordinator) hintIO(now float64) bool {
 	lowSince := map[lowKey]float64{}
 	changed := false
 	for _, x := range c.State.Leases {
-		if x.IO || x.IOHint || c.now()-granted(x, c.now()) < Warmup {
+		if x.IO || x.IOHint || x.Elastic || c.now()-granted(x, c.now()) < Warmup {
 			continue
 		}
 		cpu, haveCPU := c.measuredCores[x.ID]
@@ -375,7 +385,7 @@ func (c *Coordinator) Tick() {
 	for _, x := range c.State.Leases {
 		if x.PID > 0 && x.MissingSince == nil {
 			leases = append(leases, pair{x.ID, x.PID})
-			if x.IO || len(c.exclusiveResources(x)) > 0 || (x.Cores >= 2 && !x.IOHint) {
+			if x.IO || len(c.exclusiveResources(x)) > 0 || x.MinCores > 0 || (x.Cores >= 2 && !x.IOHint) {
 				targets = append(targets, pair{x.ID, x.PID})
 			}
 		}
@@ -454,6 +464,7 @@ func (c *Coordinator) Tick() {
 	c.cpuPSI = sample.CPUPSI
 	// Smoothed over ~10 s: a moment's burst shouldn't hold the line.
 	c.busy += BusySmoothing * (sample.Busy - c.busy)
+	c.reloadConfig()
 	changed := c.prune()
 	if sampleExclusive {
 		c.exclusiveSampleAt = stamp
@@ -468,6 +479,9 @@ func (c *Coordinator) Tick() {
 		changed = true
 	}
 	if c.admit() {
+		changed = true
+	}
+	if c.rebalance() {
 		changed = true
 	}
 	if changed {

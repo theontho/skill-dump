@@ -145,6 +145,23 @@ type Coordinator struct {
 	trackAt           float64
 	exclusiveSampleAt float64
 
+	// Elastic leases (elastic.go): the configuration, per-lease uncapped
+	// CPU use over the last sample and its smoothed size, idle marks, and
+	// scope resizes (resize: unit name, cores -> success; with resizeAsync
+	// the calls run on the worker, never under the lock).
+	config       *ElasticConfig
+	configFile   string
+	configMtime  time.Time
+	configLoaded bool
+	rawCores     map[string]float64
+	sizeAvg      map[string]float64
+	idle         map[string]idleMark
+	resize       func(scope string, cores float64) bool
+	resizeAsync  bool
+	resizes      map[string]*resizeEntry
+	resizeJobs   []resizeJob
+	resizeWake   chan struct{}
+
 	// Test hooks: when set and they answer ok, they replace the method.
 	hooks struct {
 		admit         func() (changed, ok bool)
@@ -182,7 +199,15 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		trees: map[string]map[int]bool{}, lowSince: map[lowKey]float64{},
 		trackAt: math.Inf(-1), exclusiveSampleAt: math.Inf(-1),
 		peakSamples: map[runKey][]int64{}, coresSamples: map[runKey][]float64{},
+		config: DefaultElasticConfig(), configFile: o.ConfigFile,
+		rawCores: map[string]float64{}, sizeAvg: map[string]float64{}, idle: map[string]idleMark{},
+		resize: o.Resize, resizeAsync: o.ResizeAsync, resizes: map[string]*resizeEntry{},
+		resizeWake: make(chan struct{}, 1),
 	}
+	if c.resize == nil {
+		c.resize = func(string, float64) bool { return false } // no scope can be resized
+	}
+	c.reloadConfig()
 	if o.MeasuredMem != nil {
 		c.measuredMem = *o.MeasuredMem
 	}
@@ -408,6 +433,13 @@ func (c *Coordinator) entry(event string, x *Lease) map[string]any {
 	}
 	if x.Priority != "" {
 		e["priority"] = x.Priority
+	}
+	e["project"] = c.project(x)
+	if x.MaxCores > 0 {
+		e["min_cores"], e["max_cores"] = x.MinCores, x.MaxCores
+	}
+	if x.Elastic {
+		e["elastic"] = true
 	}
 	return e
 }
@@ -1012,6 +1044,8 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 // forgetCPU drops a lease's CPU samples (its process changed).
 func (c *Coordinator) forgetCPU(id string) {
 	delete(c.ownCores, id)
+	delete(c.rawCores, id)
+	delete(c.sizeAvg, id)
 	if c.cpuSample != nil {
 		delete(c.cpuSample.Secs, id)
 	}

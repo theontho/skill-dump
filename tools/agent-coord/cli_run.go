@@ -42,6 +42,9 @@ func (c procChild) Wait() int {
 	return state.ExitCode()
 }
 
+// hasScopesFn is hasScopes, replaceable in tests.
+var hasScopesFn = hasScopes
+
 // spawnFn is spawnLimited behind the child interface, replaceable in tests.
 var spawnFn = func(cmd []string, cores float64, mem int64, env []string, opts SpawnOptions) (child, func(), error) {
 	p, closer, err := spawnLimited(cmd, cores, mem, env, opts)
@@ -167,6 +170,8 @@ func cmdRun(a *Args) (int, error) {
 	req := leaseRequest(a, pid)
 	req["run_unit"] = nilIfEmpty(a.ManagedUnit)
 	req["private_tmp"] = PrivateTmp && !a.SharedTmp
+	// Only a command in a scope of its own can be resized while it runs.
+	req["resizable"] = a.MaxCores != nil && !inSystemd && hasScopesFn()
 	reply, err := request(req)
 	if err != nil {
 		return 0, err
@@ -239,8 +244,24 @@ func cmdRun(a *Args) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	errln("agent-coord: %s started (%s cores, %s)", leaseID, g(a.cores()), human(float64(a.mem())))
-	env := setEnv(os.Environ(), "COMPUTE_LEASE_CORES", strconv.Itoa(max(int(a.cores()), 1)))
+	cores := grantedCores(granted, a.cores())
+	low, high := a.cores(), a.cores()
+	rangeText := ""
+	if a.MaxCores != nil {
+		high = *a.MaxCores
+		rangeText = fmt.Sprintf(" of %s:%s", g(low), g(high))
+	}
+	errln("agent-coord: %s started (%s cores%s, %s)", leaseID, g(cores), rangeText, human(float64(a.mem())))
+	leaseFile := leaseFilePath(leaseID, pid)
+	info := leaseInfo{Lease: leaseID, Min: low, Max: high, Granted: cores, Reason: "granted", Time: round(nowFn(), 1)}
+	if err := writeLeaseFile(leaseFile, info); err != nil {
+		errln("agent-coord: %s: lease file: %v", leaseID, err)
+	}
+	defer removeLeaseFile(leaseFile)
+	env := setEnv(os.Environ(), "COMPUTE_LEASE_CORES", strconv.Itoa(max(int(cores), 1)))
+	env = setEnv(env, "COMPUTE_LEASE_MIN", g(low))
+	env = setEnv(env, "COMPUTE_LEASE_MAX", g(high))
+	env = setEnv(env, "COMPUTE_LEASE_FILE", leaseFile)
 	// JVMs size their heap from the host's RAM, not the scope's limit, and
 	// get killed at it: tell them the lease's memory (heap up to 60% of it).
 	java := fmt.Sprintf("-XX:MaxRAM=%d -XX:MaxRAMPercentage=60", a.mem())
@@ -257,6 +278,17 @@ func cmdRun(a *Args) (int, error) {
 		noCoreDumpsFn()
 	}
 	opts := SpawnOptions{Unit: fmt.Sprintf("%s%s-%d", ScopePrefix, leaseID, pid)}
+	elastic := truthy(granted["elastic"])
+	if scope := str(granted["scope"]); scope != "" {
+		// The service names the scope (and resizes it by that name).
+		if !anyScope.MatchString(scope) {
+			return 0, fail("agent-coord: bad scope name %s", pyRepr(scope))
+		}
+		opts.Unit = strings.TrimSuffix(scope, ".scope")
+	}
+	if a.MaxCores != nil && !elastic {
+		errln("agent-coord: %s cannot be resized (no systemd scope); it keeps %s cores", leaseID, g(cores))
+	}
 	if inSystemd {
 		opts = SpawnOptions{NoScope: true}
 	} else if windows && a.ManagedUnit != "" {
@@ -268,7 +300,7 @@ func cmdRun(a *Args) (int, error) {
 	default:
 	}
 	mu.Lock()
-	started, closer, err := spawnFn(command, a.cores(), a.mem(), env, opts)
+	started, closer, err := spawnFn(command, cores, a.mem(), env, opts)
 	if err != nil {
 		mu.Unlock()
 		return 0, fail("agent-coord: could not run %s: %v", command[0], err)
@@ -278,10 +310,30 @@ func cmdRun(a *Args) (int, error) {
 	}
 	job, running = started, true
 	if darwin && DarwinCaps {
-		caps = startCaps(job.Pid(), a.cores(), a.mem(), capsNotice(a, leaseID))
+		caps = startCaps(job.Pid(), cores, a.mem(), capsNotice(a, leaseID))
 	}
 	mu.Unlock()
+	stopFollowing := make(chan struct{})
+	var following sync.WaitGroup
+	if elastic {
+		following.Add(2)
+		go func() {
+			defer following.Done()
+			reportScopeReady(leaseID, job.Pid(), opts.Unit+".scope", stopFollowing)
+		}()
+		go func() {
+			defer following.Done()
+			signal := func(int) error { return job.Signal(notifySignal) }
+			if notifySignal == nil {
+				signal = nil
+			}
+			followGrant(leaseID, job.Pid(), leaseFile, info, a.NotifySignal, stopFollowing,
+				time.Duration(Poll*float64(time.Second)), signal)
+		}()
+	}
 	code := job.Wait()
+	close(stopFollowing)
+	following.Wait()
 	mu.Lock()
 	running = false
 	mu.Unlock()
@@ -359,7 +411,11 @@ func detachedRun(a *Args, command []string) error {
 	if err != nil {
 		return wrap(err)
 	}
-	worker := []string{exe, "--as=" + a.Agent, "run", "--label=" + a.Label, "--cores=" + floatArg(a.cores()),
+	coresArg := floatArg(a.cores())
+	if a.MaxCores != nil {
+		coresArg += ":" + floatArg(*a.MaxCores)
+	}
+	worker := []string{exe, "--as=" + a.Agent, "run", "--label=" + a.Label, "--cores=" + coresArg,
 		fmt.Sprintf("--mem=%d", a.mem()), "--headroom=" + floatArg(a.Headroom), "--managed-unit=" + unit}
 	for _, f := range []struct {
 		on   bool
@@ -387,6 +443,9 @@ func detachedRun(a *Args, command []string) error {
 	}
 	if a.FromReservation != "" {
 		worker = append(worker, "--from-reservation="+a.FromReservation)
+	}
+	if a.Project != "" && a.Project != a.Repo {
+		worker = append(worker, "--project="+a.Project)
 	}
 	for _, name := range a.Lock {
 		worker = append(worker, "--lock="+name)

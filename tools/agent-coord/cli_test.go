@@ -127,7 +127,7 @@ func TestValidationMessages(t *testing.T) {
 		"send hi":                                         "the following arguments are required: --to",
 		"phase":                                           "one of the arguments --exclusive-lock --release is required",
 		"check --io --priority=urgent":                    "argument --priority: invalid choice: 'urgent'",
-		"check --io --cores=x":                            "argument --cores: invalid float value: 'x'",
+		"check --io --cores=x":                            "argument --cores: not cores: x",
 		"check --io --expect=0":                           "positive",
 	} {
 		_, errs := captureOutput(t)
@@ -292,6 +292,7 @@ func runCLI(t *testing.T, code int, flags ...string) (int, []map[string]any, []s
 	t.Helper()
 	tmp := filepath.Join(t.TempDir(), "L1")
 	os.Mkdir(tmp, 0o700)
+	setConst(t, &RuntimeDir, t.TempDir()) // the lease file: never the live service's directory
 	calls := fakeCall(t, func(req map[string]any) map[string]any {
 		if req["op"] == "acquire" {
 			return map[string]any{"id": "L1", "state": "granted", "tmp": tmp}
@@ -360,6 +361,7 @@ func TestRunGivesUpAfterMaxWait(t *testing.T) {
 	old := Poll
 	Poll = 0.01
 	t.Cleanup(func() { Poll = old })
+	setConst(t, &RuntimeDir, t.TempDir())
 	_, errs := captureOutput(t)
 	if code := run([]string{"--as", "a", "run", "--io", "--label=x", "--max-wait=0.05s", "--", "true"}); code != 75 {
 		t.Fatalf("exit %d", code)

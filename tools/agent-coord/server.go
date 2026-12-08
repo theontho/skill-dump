@@ -32,6 +32,15 @@ func serve(socketPath, stateFile string, opts Options) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	// The service resizes elastic leases' scopes itself, on its worker, and
+	// reads the optional elastic-lease configuration.
+	if opts.ConfigFile == "" {
+		opts.ConfigFile = ConfigFile
+	}
+	if opts.Resize == nil {
+		opts.Resize = resizeScope
+		opts.ResizeAsync = true
+	}
 	return serveContext(ctx, socketPath, stateFile, opts, nil)
 }
 
@@ -109,6 +118,10 @@ func serveContext(ctx context.Context, socketPath, stateFile string, opts Option
 		measureNow = func() Sample { return measure(1.0) }
 	}
 	coordinator.Prime(measureNow())
+	sweepLeaseFiles(filepath.Join(filepath.Dir(socketPath), "leases"))
+	if opts.ResizeAsync {
+		go coordinator.runResizer(ctx.Done())
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)

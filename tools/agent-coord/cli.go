@@ -18,15 +18,15 @@ import (
 const helpText = `agent-coord - share this computer's CPU and RAM between agents, and message them
 
 QUOTA
-  agent-coord check [--io] [--cores N] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
+  agent-coord check [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
       Exit 0 if a lease that size would start now, else 1 with the reason.
       --json adds free cores and memory and the line's length.
       --hosts H1,H2,local asks each machine (over ssh; local is this one)
       and ranks them: those that could start it first, then by free cores.
-  agent-coord run [--io] [--cores N] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
+  agent-coord run [--io] [--cores N|MIN:MAX] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps]
-                  [--notify-on-fail AGENT|all] -- CMD ...
+                  [--notify-on-fail AGENT|all] [--notify-signal] [--project NAME] -- CMD ...
       Wait in line until N cores and SIZE of RAM are free, then run CMD capped
       at them (systemd scope: CPUQuota, MemoryMax; exceeding MemoryMax kills
       CMD) at nice 19 and idle IO priority. On macOS the client samples CMD's
@@ -42,6 +42,26 @@ QUOTA
       --reserve holds capacity for later work (it needs --expect); a run or
       hold with --from-reservation ID then starts at once in part of that
       capacity, which goes back to the reservation when it ends.
+  --cores MIN:MAX  Elastic lease (prefer it for builds and test suites; Linux
+                with a systemd user session): starts as soon as MIN cores are
+                free, with as many up to MAX as are free then (within its
+                project's fair share). While it runs the service may shrink
+                its cap toward MIN (when others wait, or when it uses under
+                half for 2 min) and grow it back toward MAX; never below MIN,
+                never killed for this. COMPUTE_LEASE_FILE names a file
+                rewritten atomically on each change: line 1 the cores to use
+                now, line 2 JSON (lease, min, max, granted, reason, time); poll
+                it. Also COMPUTE_LEASE_MIN/_MAX. Without a systemd scope (macOS,
+                Windows, --detach) it is granted MIN and fixed. A single N is a
+                fixed lease, never resized: keep fixed leases for timing runs.
+  --notify-signal  Also send SIGUSR1 to CMD (only the process run starts) when
+                its elastic grant changes. It TERMINATES a command without a
+                SIGUSR1 handler, including sh -c, make and other wrappers:
+                prefer polling the lease file.
+  --project NAME   Fair-share group: counts on its own only if NAME is listed
+                under [projects.NAME] in the config; otherwise the project is
+                the git repository (its main checkout's folder, worktrees
+                included; for hold, the held process's where readable).
   agent-coord hold [--io] [--cores N] [--mem SIZE] --label TEXT
                    [--pid PID] [--pidfile PATH] [--unit NAME] [--exclusive]
       Register a job that is already running (no waiting: it is running),
@@ -111,10 +131,11 @@ MESSAGES
   agent-coord inbox [--wait D] [--all]     Unread messages (then marked read).
   agent-coord agents                       Agents seen, newest first.
 
-  agent-coord status [--json]              Leases, line, warnings, free capacity.
+  agent-coord status [--json]              Leases, line, warnings, free capacity,
+                                           active projects and their shares.
   agent-coord history [--since D] [--json] Lease events (requested, waiting,
-                                           started, ended, cancelled) with
-                                           wait/run times and measured peaks
+                                           started, resized, ended, cancelled)
+                                           with wait/run times and measured peaks
                                            (memory, cores); default last 24h.
   agent-coord history --peaks [PREFIX] [--last N] [--since D] [--json]
       Per label starting with PREFIX: measured memory and CPU peaks of its
@@ -123,6 +144,17 @@ MESSAGES
       Per label (or agent, or repo) over the last N (30) days: jobs, queue
       wait, run time, reserved vs used cores and memory, OOM kills and crash
       signals, CPU efficiency, and suggested --cores/--mem.
+
+PROJECTS
+  Use MIN:MAX for everything except timing runs. Fairness between projects
+  applies to elastic (MIN:MAX) leases: a waiting request shrinks other
+  projects' elastic leases (never below MIN) as far as its project's fair
+  share (cores x weight / active projects' weights, weight 1 by default), and
+  elastic leases even out toward those shares; a timing run may take them down
+  to their MIN, whatever its share. Fixed and timing leases are never shrunk.
+  The line stays first come, first served. Optional
+  ~/.config/agent-coord/config.toml: resize timings, [projects.NAME] weight = 2
+  (bad values are ignored and shown in status).
 
 SERVICE (Windows; on Linux use systemctl --user ... agent-coord)
   agent-coord service install|uninstall|start|stop|restart|status
@@ -180,6 +212,31 @@ func parseDuration(text string) (float64, error) {
 	return value * map[string]float64{"": 1, "s": 1, "m": 60, "h": 3600}[m[2]], nil
 }
 
+var coresPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)(?::(\d+(?:\.\d+)?))?$`)
+
+// parseCores is N (fixed) or MIN:MAX (elastic); MAX is nil for a fixed size.
+func parseCores(text string) (float64, *float64, error) {
+	m := coresPattern.FindStringSubmatch(strings.TrimSpace(text))
+	if m == nil {
+		return 0, nil, fmt.Errorf("not cores: %s (e.g. 4, or 2:8 for MIN:MAX)", text)
+	}
+	low, _ := strconv.ParseFloat(m[1], 64)
+	if low <= 0 {
+		return 0, nil, errors.New("cores must be positive")
+	}
+	if m[2] == "" {
+		return low, nil, nil
+	}
+	high, _ := strconv.ParseFloat(m[2], 64)
+	if high < low {
+		return 0, nil, fmt.Errorf("MAX below MIN in %s", text)
+	}
+	if high == low {
+		return low, nil, nil
+	}
+	return low, &high, nil
+}
+
 func parseExpect(text string) (float64, error) {
 	value, err := parseDuration(text)
 	if err != nil {
@@ -216,7 +273,11 @@ type Args struct {
 	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
 
-	Cores           *float64
+	Cores           *float64 // MIN of a MIN:MAX range
+	MaxCores        *float64 // MAX of a MIN:MAX range, else nil
+	Project         string
+	Repo            string // the repository the job runs in (set by validate)
+	NotifySignal    bool
 	Mem             *int64
 	Peak            *int64
 	Hosts           string
@@ -328,7 +389,14 @@ func optionsFor(action string) ([]option, []string) {
 	case "run", "hold", "check":
 		opts = append(opts,
 			flagOpt("--io", func(a *Args) *bool { return &a.IO }),
-			floatOpt("--cores", func(a *Args) **float64 { return &a.Cores }),
+			option{name: "--cores", set: func(a *Args, v string) error {
+				low, high, err := parseCores(v)
+				if err == nil {
+					a.Cores, a.MaxCores = &low, high
+				}
+				return err
+			}},
+			strOpt("--project", func(a *Args) *string { return &a.Project }),
 			option{name: "--mem", set: func(a *Args, v string) error {
 				n, err := parseSize(v)
 				if err == nil {
@@ -406,6 +474,7 @@ func optionsFor(action string) ([]option, []string) {
 				flagOpt("--shared-tmp", func(a *Args) *bool { return &a.SharedTmp }),
 				flagOpt("--core-dumps", func(a *Args) *bool { return &a.CoreDumps }),
 				strOpt("--notify-on-fail", func(a *Args) *string { return &a.NotifyOnFail }),
+				flagOpt("--notify-signal", func(a *Args) *bool { return &a.NotifySignal }),
 			)
 		}
 	case "status", "poll":
@@ -658,8 +727,28 @@ func validate(a *Args) error {
 			a.Mem = ptr(IODefaultMem)
 		}
 	}
+	if a.MaxCores != nil && (a.Action == "hold" || a.IO || a.Exclusive || len(a.ExclusiveLock) > 0 ||
+		a.Headroom != 0 || a.Reserve || a.FromReservation != "") {
+		return perr("--cores MIN:MAX is for ordinary run leases; timing runs (--exclusive, " +
+			"--exclusive-lock, --headroom), --io, --reserve, --from-reservation and hold take a fixed --cores")
+	}
 	if a.Agent == "" {
 		a.Agent = defaultAgent()
+	}
+	if isLease && a.OwnerPID == nil {
+		// The repository is what fair shares go by (for hold, the held
+		// process's, where readable); a --project name counts on its own
+		// only when the service's config lists it.
+		dir := cwd()
+		if a.Action == "hold" && a.PID != nil {
+			if held := processCwd(*a.PID); held != "" {
+				dir = held
+			}
+		}
+		a.Repo = gitRepo(dir)
+		if a.Project == "" {
+			a.Project = a.Repo
+		}
 	}
 	if a.Exclusive && len(a.ExclusiveLock) > 0 {
 		return perr("--exclusive already excludes everything; drop --exclusive-lock")
@@ -828,12 +917,17 @@ func leaseRequest(a *Args, pid int) map[string]any {
 	for _, d := range a.Disk {
 		disk[d.path] = d.size
 	}
+	repo := a.Repo
+	if repo == "" {
+		repo = gitRepo(dir)
+	}
 	return map[string]any{"op": "acquire", "agent": a.Agent, "cwd": dir, "pid": pid,
-		"cores": a.cores(), "mem": a.mem(), "label": a.Label, "io": a.IO,
+		"cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "label": a.Label, "io": a.IO,
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
-		"priority": nilIfEmpty(a.Priority), "repo": gitRepo(dir), "peak": nilOr(a.Peak),
+		"priority": nilIfEmpty(a.Priority), "repo": repo, "project": nilIfEmpty(a.Project),
+		"client": ClientVersion, "peak": nilOr(a.Peak),
 		"from_reservation": nilIfEmpty(a.FromReservation)}
 }
 
@@ -907,11 +1001,13 @@ func checkRequest(a *Args) map[string]any {
 	if agent == "" {
 		agent = defaultAgent()
 	}
-	return map[string]any{"op": "check", "cores": a.cores(), "mem": a.mem(), "io": a.IO,
+	return map[string]any{"op": "check", "cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "io": a.IO,
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
-		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak)}
+		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak),
+		"project": nilIfEmpty(a.Project), "repo": nilIfEmpty(a.Repo), "client": ClientVersion,
+		"resizable": a.MaxCores != nil && hasScopesFn()}
 }
 
 func cmdCheck(a *Args) (int, error) {
@@ -926,6 +1022,8 @@ func cmdCheck(a *Args) (int, error) {
 	if a.JSON {
 		data, _ := marshal(reply)
 		out("%s", data)
+	} else if cores, ok := num(reply["cores"]); truthy(reply["ok"]) && ok && a.MaxCores != nil {
+		out("ok (%s cores)", g(cores))
 	} else if truthy(reply["ok"]) {
 		out("ok")
 	} else {
@@ -1153,6 +1251,24 @@ func cmdStatus(a *Args) error {
 			why = " -- " + detail
 		}
 		cpu := fmt.Sprintf("%4s cores", gv(x["cores"]))
+		if truthy(x["max_cores"]) {
+			cpu = fmt.Sprintf("%4s of %s:%s cores", gv(x["cores"]), gv(x["min_cores"]), gv(x["max_cores"]))
+			if r.state == "held" && !truthy(x["elastic"]) {
+				if x["resize_kind"] == "fixed" {
+					flag += " fixed: scope not resizable"
+				} else {
+					flag += " fixed at its start size (no systemd scope)"
+				}
+			}
+			if truthy(x["shrunk"]) {
+				flag += " SHRUNK (" + str(x["resize_note"]) + ")"
+			} else if truthy(x["resize_note"]) && r.state == "held" {
+				flag += " (" + str(x["resize_note"]) + ")"
+			}
+		}
+		if truthy(x["holding_back"]) {
+			flag += " HOLDS BACK project " + strings.Join(strList(x["holding_back"]), ", ") + " (fixed: never shrunk)"
+		}
 		mem := x["mem"]
 		if v, ok := x["claimed_mem"]; ok {
 			mem = v
@@ -1167,6 +1283,9 @@ func cmdStatus(a *Args) error {
 				cpu += fmt.Sprintf(", %s used", gv(x["measured_cores"]))
 			}
 		}
+		if truthy(x["project"]) {
+			flag += " [project " + str(x["project"]) + "]"
+		}
 		tracking := ""
 		if has(x, "missing_since") {
 			tracking = " restarting"
@@ -1180,6 +1299,30 @@ func cmdStatus(a *Args) error {
 				out("    warning: %s", str(warnings[k]))
 			}
 		}
+	}
+	projects, _ := s["projects"].([]any)
+	warned := false
+	for _, item := range projects {
+		p, _ := item.(map[string]any)
+		warned = warned || truthy(p["warning"])
+	}
+	if len(projects) > 1 || warned {
+		out("projects (active; fair share = cores x weight / active weights; applies to elastic leases):")
+		for _, item := range projects {
+			p, _ := item.(map[string]any)
+			line := fmt.Sprintf("  %-24s weight %s  share %.1f  holds %s  waiting %s", str(p["name"]), gv(p["weight"]),
+				fv(p["share"]), gv(p["held"]), gv(p["waiting"]))
+			if truthy(p["waiting"]) {
+				line += fmt.Sprintf(" (%s cores)", gv(p["waiting_cores"]))
+			}
+			if truthy(p["warning"]) {
+				line += "  WARNING: " + str(p["warning"])
+			}
+			out("%s", line)
+		}
+	}
+	for _, e := range strList(s["config_errors"]) {
+		out("config: %s", e)
 	}
 	if has(s, "busy_cores") {
 		out("cores busy now (measured): %s of %s; CPU admission uses this; memory admission uses lease sizes, or measured use plus growth allowances when those do not fit",
@@ -1305,6 +1448,12 @@ func cmdHistory(a *Args) error {
 		if truthy(e["priority"]) {
 			flag += " priority " + str(e["priority"])
 		}
+		if truthy(e["max_cores"]) {
+			flag += fmt.Sprintf(" %s:%s", gv(e["min_cores"]), gv(e["max_cores"]))
+		}
+		if truthy(e["project"]) {
+			flag += " [project " + str(e["project"]) + "]"
+		}
 		var times []string
 		for _, key := range []string{"wait", "waited", "run"} {
 			if v, ok := e[key]; ok {
@@ -1317,6 +1466,9 @@ func cmdHistory(a *Args) error {
 		}
 		if v, ok := e["code"]; ok {
 			times = append(times, "exit "+gv(v))
+		}
+		if e["event"] == "resized" {
+			times = append(times, fmt.Sprintf("%s->%s cores", gv(e["from"]), gv(e["cores"])))
 		}
 		if has(e, "mem_peak") || has(e, "cores_peak") {
 			var peak []string
