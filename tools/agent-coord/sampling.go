@@ -457,6 +457,9 @@ func (c *Coordinator) Tick() {
 	if c.hintIO(now) {
 		changed = true
 	}
+	if c.capExclusive(c.now()) {
+		changed = true
+	}
 	if c.admit() {
 		changed = true
 	}

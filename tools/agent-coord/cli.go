@@ -45,6 +45,10 @@ QUOTA
       Register a watcher without a compute lease. D is a hard expiry.
   agent-coord poll ID [--json]   Track a lease across process restarts.
   agent-coord release ID
+  agent-coord demote ID [--headroom N]
+      Turn a running --exclusive lease into a --headroom lease (default 2
+      cores kept unclaimed) so other work can start beside it. Happens by
+      itself once one is held an hour while others wait.
   --io          For downloads, uploads and disk streaming: start without
                 waiting for free cores (memory, disk, locks, headroom and a
                 whole-machine --exclusive still apply) and count measured CPU
@@ -306,7 +310,7 @@ func unitOpt(name string, dest func(a *Args) *string) option {
 }
 
 var subcommands = []string{"run", "hold", "check", "status", "poll", "phase", "history", "report",
-	"send", "inbox", "agents", "lock", "unlock", "release", "serve", "service"}
+	"send", "inbox", "agents", "lock", "unlock", "release", "demote", "serve", "service"}
 
 // optionsFor lists a subcommand's options and its required ones.
 func optionsFor(action string) ([]option, []string) {
@@ -395,6 +399,15 @@ func optionsFor(action string) ([]option, []string) {
 		}
 	case "status", "poll":
 		opts = append(opts, flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
+	case "demote":
+		opts = append(opts, option{name: "--headroom", set: func(a *Args, v string) error {
+			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil {
+				return fmt.Errorf("invalid float value: '%s'", v)
+			}
+			a.Headroom = f
+			return nil
+		}})
 	case "phase":
 		opts = append(opts,
 			strOpt("--exclusive-lock", func(a *Args) *string { return &a.PhaseLock }),
@@ -571,7 +584,7 @@ func parseArgs(argv []string) (*Args, error) {
 		}
 	}
 	switch a.Action {
-	case "poll", "release":
+	case "poll", "release", "demote":
 		take(&a.ID, "id", true)
 	case "phase":
 		take(&a.ID, "id", false)
@@ -728,6 +741,11 @@ func dispatch(a *Args) error {
 		err = cmdAgents(a)
 	case "release":
 		_, err = request(map[string]any{"op": "release", "id": a.ID})
+	case "demote":
+		var r map[string]any
+		if r, err = request(map[string]any{"op": "demote", "id": a.ID, "agent": a.Agent, "headroom": a.Headroom}); err == nil {
+			out("%s: counts %s cores, keeps %s unclaimed", a.ID, gv(r["cores"]), gv(r["headroom"]))
+		}
 	case "lock":
 		err = cmdLock(a)
 	case "unlock":

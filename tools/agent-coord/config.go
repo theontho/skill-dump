@@ -196,6 +196,15 @@ var (
 	ScopePrefix        = "agent-coord-"
 	CgroupRoot         = "/sys/fs/cgroup"
 	PeakSizingMargin   = 0.15
+	// Whole-machine --exclusive is for short runs: a request expecting more
+	// than ExclusiveMaxExpect is refused, and a lease held past
+	// ExclusiveMaxHold while others wait becomes a --headroom lease keeping
+	// ExclusiveDemoteHeadroom cores (or its own headroom) unclaimed. Its holder
+	// and everyone are told once it has kept work waiting ExclusiveBlockTell.
+	ExclusiveMaxExpect      = 60 * 60.0
+	ExclusiveMaxHold        = 60 * 60.0
+	ExclusiveDemoteHeadroom = 2.0
+	ExclusiveBlockTell      = 30 * 60.0
 	// A request over OversizeFactor times its label's measured peak (and at
 	// least OversizeMin above it) is warned about, with a suggested --mem.
 	OversizeFactor      = 2.0
