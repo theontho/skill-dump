@@ -20,6 +20,9 @@ const helpText = `agent-coord - share this computer's CPU and RAM between agents
 QUOTA
   agent-coord check [--io] [--cores N] [--mem SIZE] [--peak SIZE] [--exclusive | --exclusive-lock NAME]
       Exit 0 if a lease that size would start now, else 1 with the reason.
+      --json adds free cores and memory and the line's length.
+      --hosts H1,H2,local asks each machine (over ssh; local is this one)
+      and ranks them: those that could start it first, then by free cores.
   agent-coord run [--io] [--cores N] [--mem SIZE] [--peak SIZE] --label TEXT [--exclusive | --exclusive-lock NAME]
                   [--headroom N] [--expect D] [--max-wait D] [--priority ship]
                   [--detach --unit NAME] [--shared-tmp] [--core-dumps]
@@ -216,6 +219,7 @@ type Args struct {
 	Cores           *float64
 	Mem             *int64
 	Peak            *int64
+	Hosts           string
 	FromReservation string
 	Headroom        float64
 	ExclusiveLock   []string
@@ -377,6 +381,8 @@ func optionsFor(action string) ([]option, []string) {
 		}
 		opts = append(opts, strOpt("--label", func(a *Args) *string { return &a.Label }))
 		if action == "check" {
+			opts = append(opts, strOpt("--hosts", func(a *Args) *string { return &a.Hosts }),
+				flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 			break
 		}
 		required = append(required, "--label")
@@ -892,7 +898,7 @@ func cmdPhase(a *Args) error {
 	return nil
 }
 
-func cmdCheck(a *Args) (int, error) {
+func checkRequest(a *Args) map[string]any {
 	disk := map[string]any{}
 	for _, d := range a.Disk {
 		disk[mountOf(d.path)] = d.size
@@ -901,20 +907,33 @@ func cmdCheck(a *Args) (int, error) {
 	if agent == "" {
 		agent = defaultAgent()
 	}
-	reply, err := request(map[string]any{"op": "check", "cores": a.cores(), "mem": a.mem(), "io": a.IO,
+	return map[string]any{"op": "check", "cores": a.cores(), "mem": a.mem(), "io": a.IO,
 		"exclusive": a.Exclusive, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
-		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak)})
+		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak)}
+}
+
+func cmdCheck(a *Args) (int, error) {
+	if a.Hosts != "" {
+		return checkHosts(a)
+	}
+	reply, err := request(checkRequest(a))
 	if err != nil {
 		return 0, err
 	}
 	warnSize(reply)
-	if truthy(reply["ok"]) {
+	if a.JSON {
+		data, _ := marshal(reply)
+		out("%s", data)
+	} else if truthy(reply["ok"]) {
 		out("ok")
+	} else {
+		out("no: %s", str(reply["reason"]))
+	}
+	if truthy(reply["ok"]) {
 		return 0, nil
 	}
-	out("no: %s", str(reply["reason"]))
 	return 1, nil
 }
 

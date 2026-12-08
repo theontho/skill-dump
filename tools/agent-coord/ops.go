@@ -521,10 +521,17 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 			reason = fmt.Sprintf("%d request(s) already waiting", len(c.State.Queue))
 		}
 	}
-	out := reply{"ok": reason == "", "reason": nil}
+	out := reply{"ok": reason == "", "reason": nil, "queue": len(c.State.Queue)}
 	if reason != "" {
 		out["reason"] = reason
 	}
+	cores, mem := c.capacity()
+	usedCores, usedMem := c.usage(nil)
+	freeMem := mem - usedMem
+	if room, over, ok := c.memRoom(nil); ok {
+		freeMem = max(freeMem, min(room, over))
+	}
+	out["free"] = map[string]any{"cores": math.Max(cores-usedCores, 0), "mem": max(freeMem, 0)}
 	if warning := c.oversized(probe); warning != "" {
 		out["warning"] = warning
 	}
