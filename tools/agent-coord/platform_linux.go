@@ -103,6 +103,9 @@ func signalProcess(pid int, start string, sig os.Signal, scope string) {
 	if processStart(pid) != start || (scope != "" && !inAgentScope(cgroupOf(pid), scope)) {
 		return
 	}
+	if checkSignal(pid, start) != nil {
+		return
+	}
 	if fd < 0 {
 		_ = killProcess(pid, s)
 	} else {

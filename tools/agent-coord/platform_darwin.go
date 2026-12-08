@@ -422,9 +422,7 @@ func (c *darwinCaps) signal(sig syscall.Signal) {
 		if key.pid <= 1 || key.pid == os.Getpid() {
 			continue // never launchd or this client, whatever was tracked
 		}
-		if k, ok := processInfo(key.pid); ok && k.start == key.start {
-			_ = syscall.Kill(key.pid, sig)
-		}
+		_ = safeSignal(key.pid, darwinIdentity(key.start), sig)
 	}
 }
 

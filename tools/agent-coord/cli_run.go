@@ -26,11 +26,26 @@ type child interface {
 	Pid() int
 }
 
-type procChild struct{ p *os.Process }
+// procChild is a job this client started, pinned by its os.Process (which
+// never signals a reaped, reused PID) and checked by checkSignal.
+type procChild struct {
+	p     *os.Process
+	start string // processIdentity at spawn
+}
 
-func (c procChild) Pid() int                   { return c.p.Pid }
-func (c procChild) Signal(sig os.Signal) error { return c.p.Signal(sig) }
-func (c procChild) Kill() error                { return c.p.Kill() }
+func (c procChild) Pid() int { return c.p.Pid }
+func (c procChild) Signal(sig os.Signal) error {
+	if err := checkSignal(c.p.Pid, c.start); err != nil {
+		return err
+	}
+	return c.p.Signal(sig)
+}
+func (c procChild) Kill() error {
+	if err := checkSignal(c.p.Pid, c.start); err != nil {
+		return err
+	}
+	return c.p.Kill()
+}
 func (c procChild) Wait() int {
 	state, err := c.p.Wait()
 	if err != nil || state == nil {
@@ -54,7 +69,7 @@ var spawnFn = func(cmd []string, cores float64, mem int64, env []string, opts Sp
 	if p == nil {
 		return nil, closer, errors.New("no process started")
 	}
-	return procChild{p}, closer, nil
+	return procChild{p, processIdentity(p.Pid)}, closer, nil
 }
 
 // Commands of detached runs, replaceable in tests.

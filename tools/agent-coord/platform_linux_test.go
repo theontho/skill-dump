@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -193,14 +194,32 @@ func TestAgentScopeFiltersLeaseProcessesAndRechecksBeforeSignalling(t *testing.T
 	if killed {
 		t.Fatal("signalled a process in a lease scope")
 	}
+	// Matching the fake tree is not enough: checkSignal reads the real /proc,
+	// where 1001 is not a child of this test.
 	signalProcess(1001, "123", syscall.SIGTERM, "")
-	if !killed {
-		t.Fatal("did not signal a matching process")
+	if killed {
+		t.Fatal("signalled a PID that only the fake /proc knows")
 	}
-	killed = false
 	signalProcess(1001, "999", syscall.SIGTERM, "")
 	if killed {
 		t.Fatal("signalled a reused PID")
+	}
+
+	// A real child of this test with its recorded start is signalled.
+	procRoot = "/proc"
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	pid := cmd.Process.Pid
+	signalProcess(pid, processStart(pid)+"0", syscall.SIGTERM, "")
+	if killed {
+		t.Fatal("signalled a child whose start did not match")
+	}
+	signalProcess(pid, processStart(pid), syscall.SIGTERM, "")
+	if !killed {
+		t.Fatal("did not signal a matching child")
 	}
 }
 

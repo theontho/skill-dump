@@ -68,9 +68,7 @@ func stopService() bool {
 	}
 	_, _ = callFn(map[string]any{"op": "shutdown"}, "", 0, false)
 	if !waitUntil(func() bool { return !alive(pid) }, 15) {
-		if p, err := os.FindProcess(pid); err == nil {
-			_ = p.Kill() // TerminateProcess
-		}
+		_ = safeSignal(pid, "", os.Kill) // TerminateProcess
 		waitUntil(func() bool { return !alive(pid) }, 5)
 	}
 	return true
