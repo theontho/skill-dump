@@ -91,10 +91,17 @@ func (c *Coordinator) sampleTelemetry(mono float64, every map[string]float64) {
 			}
 			cpu = float64(usec) / 1e6
 		} else if seconds, ok := every[l.id]; ok {
+			// A process tree's CPU time drops when a child exits and its time
+			// leaves the tree (never reaped into it, or not counted on this
+			// platform): add only increases, so the total never goes back.
 			if tel.CPU0 == nil {
 				tel.CPU0 = ptr(seconds)
 			}
-			cpu = seconds - *tel.CPU0
+			if tel.CPU != nil {
+				cpu = *tel.CPU
+			}
+			cpu += math.Max(0, seconds-*tel.CPU0)
+			*tel.CPU0 = seconds
 		} else {
 			continue
 		}
