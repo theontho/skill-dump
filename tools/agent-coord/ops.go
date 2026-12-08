@@ -31,10 +31,10 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	op := getStr(req, "op", "None")
 	agent := "unknown"
 	if truthy(req["agent"]) {
-		agent = pyStr(req["agent"])
+		agent = valueText(req["agent"])
 		cwd := ""
 		if truthy(req["cwd"]) {
-			cwd = pyStr(req["cwd"])
+			cwd = valueText(req["cwd"])
 		}
 		c.seen(agent, cwd)
 	}
@@ -46,7 +46,7 @@ func (c *Coordinator) Handle(req map[string]any) (out reply) {
 	}
 	handler, ok := handlers[op]
 	if !ok {
-		return errorReply("unknown op %s", pyRepr(op))
+		return errorReply("unknown op %s", quoteText(op))
 	}
 	if op == "poll" || op == "status" || op == "phase" {
 		c.prune()
@@ -109,8 +109,8 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	expect, hasExpect := req["expect"]
 	hasExpect = hasExpect && expect != nil
-	if truthy(req["priority"]) && !knownPriority(pyStr(req["priority"])) {
-		return errorReply("unknown priority %s (known: %s)", pyRepr(pyStr(req["priority"])), strings.Join(Priorities, ", "))
+	if truthy(req["priority"]) && !knownPriority(valueText(req["priority"])) {
+		return errorReply("unknown priority %s (known: %s)", quoteText(valueText(req["priority"])), strings.Join(Priorities, ", "))
 	}
 	if truthy(req["reserve"]) && truthy(req["io"]) {
 		return errorReply("--reserve counts cores in full; drop --io")
@@ -133,7 +133,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		}
 		peak = int64(p)
 	}
-	label := pyStr(req["label"])
+	label := valueText(req["label"])
 	var estimate float64
 	var source string
 	if hasExpect {
@@ -161,10 +161,10 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	lease.Reserve = truthy(req["reserve"])
 	lease.Peak = peak
 	if truthy(req["repo"]) {
-		lease.Repo = truncateRunes(pyStr(req["repo"]), 100)
+		lease.Repo = truncateRunes(valueText(req["repo"]), 100)
 	}
 	if truthy(req["project"]) {
-		lease.Project = truncateRunes(pyStr(req["project"]), 100)
+		lease.Project = truncateRunes(valueText(req["project"]), 100)
 	}
 	if isInt(req["client"]) {
 		v, _ := num(req["client"])
@@ -187,12 +187,12 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	lease.PrivateTmp = truthy(req["private_tmp"]) && !running
 	if truthy(req["priority"]) && !running {
-		lease.Priority = pyStr(req["priority"])
+		lease.Priority = valueText(req["priority"])
 	}
 	lease.Headroom = headroom
 	for _, key := range []string{"pidfile", "unit", "run_unit"} {
 		if truthy(req[key]) {
-			v := pyStr(req[key])
+			v := valueText(req[key])
 			switch key {
 			case "pidfile":
 				lease.Pidfile = v
@@ -245,7 +245,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	}
 	c.State.Next++
 	if truthy(req["from_reservation"]) {
-		return c.fromReservation(lease, pyStr(req["from_reservation"]), running)
+		return c.fromReservation(lease, valueText(req["from_reservation"]), running)
 	}
 	tooBig := c.tooBig(lease)
 	if tooBig != "" && !running {
@@ -437,7 +437,7 @@ func (c *Coordinator) phaseRelease(x *Lease, name string) {
 func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 	id := ""
 	if truthy(req["id"]) {
-		id = pyStr(req["id"])
+		id = valueText(req["id"])
 	}
 	reqPID, hasPID := num(req["pid"])
 	var lease *Lease
@@ -458,7 +458,7 @@ func (c *Coordinator) opPhase(req map[string]any, agent string) reply {
 	}
 	name := ""
 	if v, ok := req["name"]; ok && v != nil {
-		name = strings.TrimSpace(pyStr(v))
+		name = strings.TrimSpace(valueText(v))
 	}
 	if name == "" || exclusiveMode(lease) == "machine" {
 		return errorReply("phase requires a named lock on a non-machine-exclusive lease")
@@ -581,17 +581,17 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		probe.Peak = min(int64(getFloat(req, "peak", 0)), probe.Mem)
 	}
 	if truthy(req["priority"]) {
-		p := pyStr(req["priority"])
+		p := valueText(req["priority"])
 		if !knownPriority(p) {
-			return errorReply("unknown priority %s (known: %s)", pyRepr(p), strings.Join(Priorities, ", "))
+			return errorReply("unknown priority %s (known: %s)", quoteText(p), strings.Join(Priorities, ", "))
 		}
 		probe.Priority = p
 	}
 	if truthy(req["project"]) {
-		probe.Project = truncateRunes(pyStr(req["project"]), 100)
+		probe.Project = truncateRunes(valueText(req["project"]), 100)
 	}
 	if truthy(req["repo"]) {
-		probe.Repo = truncateRunes(pyStr(req["repo"]), 100)
+		probe.Repo = truncateRunes(valueText(req["repo"]), 100)
 	}
 	if isInt(req["client"]) {
 		v, _ := num(req["client"])

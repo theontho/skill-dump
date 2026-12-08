@@ -1,7 +1,6 @@
 package main
 
-// Helpers for coordinator4_test.go: the Go counterparts of
-// test_agent_coord.py's MeasuredMemoryTest and JobTelemetryTest setUp.
+// Helpers for coordinator4_test.go: measured-memory and job-telemetry fixtures.
 
 import (
 	"compress/gzip"
@@ -320,5 +319,5 @@ func dirNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// trunc is Python int() of a float (not a constant conversion).
+// trunc truncates x toward zero (a runtime conversion, not a constant one).
 func trunc(x float64) int64 { return int64(x) }

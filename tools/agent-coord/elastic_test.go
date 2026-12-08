@@ -1,7 +1,6 @@
 package main
 
-// MIN:MAX leases, preemption and fair shares: the Go counterparts of
-// test_agent_coord.py's ElasticTest (elastic-leases branch).
+// MIN:MAX leases, preemption and fair shares.
 
 import (
 	"os"

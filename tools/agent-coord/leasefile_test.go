@@ -1,8 +1,7 @@
 package main
 
 // The run client's side of elastic leases: the lease file, the grant
-// follower, the scope report, and run with MIN:MAX (LeaseFileTest of the
-// Python branch).
+// follower, the scope report, and run with MIN:MAX.
 
 import (
 	"encoding/json"

@@ -782,7 +782,7 @@ func sameExe(a, b int) bool {
 	return err1 == nil && err2 == nil && os.SameFile(x, y)
 }
 
-// shellQuote quotes like Python's shlex.quote.
+// shellQuote quotes s for a POSIX shell (single quotes unless s is all safe characters).
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -800,8 +800,8 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
-// printable escapes characters Python would not print (keeping raw
-// terminal controls, including newlines in args, out of the inbox).
+// printable escapes unprintable characters (keeping raw terminal controls,
+// including newlines in args, out of the inbox).
 func printable(s string) string {
 	var b strings.Builder
 	for len(s) > 0 {
