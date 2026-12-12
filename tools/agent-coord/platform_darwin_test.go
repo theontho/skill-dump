@@ -4,6 +4,8 @@ package main
 
 import (
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -113,4 +115,45 @@ func TestCapsNeverCoverLaunchdOrThisProcess(t *testing.T) {
 	// Even a tracked launchd (or this process) is never signalled.
 	c := &darwinCaps{procs: map[procKey]bool{{1, 0}: true, {os.Getpid(), 0}: true}}
 	c.signal(syscall.SIGCONT)
+}
+
+func processState(t *testing.T, pid int) string {
+	t.Helper()
+	out, err := exec.Command("ps", "-o", "stat=", "-p", itoa(pid)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// A throttled tree is stopped for part of each period; once its throttle
+// lifts (duty back to 1.0) the next step must resume it, not leave it stopped.
+func TestDarwinCapsResumeATreeWhenTheThrottleLifts(t *testing.T) {
+	proc := exec.Command("sleep", "60")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := proc.Process.Pid
+	defer func() { _ = proc.Process.Kill(); _ = proc.Wait() }()
+	start := processTable()[pid].start
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	c := &darwinCaps{root: pid, caps: newLeaseCaps(4, 4*GiB, 0), notify: func(string, string) {},
+		procs: map[procKey]bool{{pid, start}: true}, stopped: true,
+		done: make(chan struct{}), exited: make(chan struct{}), epoch: time.Now()}
+	if c.caps.Duty < 1.0 {
+		t.Fatalf("duty %.2f", c.caps.Duty)
+	}
+	go c.loop()
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.HasPrefix(processState(t, pid), "T") && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	state := processState(t, pid)
+	c.once.Do(func() { close(c.done) })
+	<-c.exited
+	if strings.HasPrefix(state, "T") {
+		t.Fatalf("still stopped: %s", state)
+	}
 }

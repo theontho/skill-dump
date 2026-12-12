@@ -489,7 +489,11 @@ func (c *darwinCaps) loop() {
 			}
 		}
 		duty := c.caps.Duty
-		if duty < 1.0 && c.stopped {
+		// Resume at every step, whatever the new duty: a stopped tree uses no
+		// CPU, so its measured demand falls and Step lifts the duty to 1.0,
+		// which skips the stop/resume half of the loop below. Resuming only
+		// below 1.0 left such a tree stopped for good.
+		if c.stopped {
 			c.signal(syscall.SIGCONT)
 			c.stopped = false
 		}
