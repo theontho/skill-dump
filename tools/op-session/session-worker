@@ -54,8 +54,7 @@ auth_failure() {
 trap auth_failure EXIT
 auth_status "$auth_stage"
 
-while ! tmux -L "$SOCKET" list-clients -t "$SESSION" -F '#{client_pid}' \
-  2>/dev/null | grep -q .; do
+while [[ -z $(tmux -L "$SOCKET" list-clients -t "$SESSION" -F '#{client_pid}' 2>/dev/null) ]]; do
   sleep 0.1
 done
 

@@ -216,7 +216,7 @@ install_windows_bin() { # install_windows_bin SCRIPT NAME
   local src=$1 name=$2 head="rem $MARKER; edits are overwritten." interp winterp script winscript bindir
   script=$(cygpath -m "$src")
   winscript=$(cygpath -w "$src")
-  if [[ $src == *.py ]] || head -n1 "$src" | grep -q python; then
+  if [[ $src == *.py || $(head -n1 "$src") == *python* ]]; then
     find_python || { warn "no Python 3.10+ for $name; set SKILL_DUMP_PYTHON"; return 0; }
     interp=$(cygpath -m "$PYTHON")
     winterp=$(cygpath -w "$PYTHON")
