@@ -60,11 +60,11 @@ class InstallTests(unittest.TestCase):
                                         text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-            skill_dump("install", "--only", "agent-coord,cli-launchers",
+            skill_dump("install", "--only", "agent-coord",
                        "--no-skills", "--no-agent-instructions", "--no-git-hooks")
             unit = home / "config/systemd/user/agents.slice"
             self.assertTrue(unit.is_file())
-            self.assertTrue((home / "bin/copilot").is_symlink())
+            self.assertTrue((home / "bin/agent-coord").exists())
             skill_dump("uninstall")
             self.assertFalse(unit.exists())
             jobs = (home / "systemctl.log").read_text()

@@ -18,7 +18,6 @@
   "executionEnvironments": [
     {"root": "tools/agent-wait"},
     {"root": "tools/cdp-session"},
-    {"root": "tools/cli-launchers"},
     {"root": "tools/hf-op"},
     {"root": "tools/op-session"},
     {"root": "tools/sudo-session"}

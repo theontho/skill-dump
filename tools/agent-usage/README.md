@@ -6,7 +6,8 @@ merged-PR counts; nothing installs dependencies or authenticates on your behalf.
 
 ## Install and opt in
 
-After the PR lands, on **lin-mid only**:
+`skill-dump update` installs the command on every computer but enables nothing.
+Opt in on **lin-mid only**:
 
 ```sh
 skill-dump update
