@@ -12,10 +12,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 if sys.version_info < (3, 11):  # noqa: UP036 -- deployed hosts need an actionable prerequisite check
@@ -26,12 +28,22 @@ import tomllib
 # Resolve the installed symlink before importing the adjacent modules.
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from sources import claude, copilot, opencode
-from usage import aggregate, document, gh, merged_counts, summarize
+from sources import Config, claude, copilot, opencode
+from usage import (
+    DailyDocument,
+    Rates,
+    RepositorySummary,
+    aggregate,
+    document,
+    gh,
+    merged_counts,
+    summarize,
+)
 
 
-def config_at(path):
-    config: dict[str, Any] = {
+def config_at(path: Path) -> Config:
+    # TOML values are only spot-checked below, as before typing.
+    defaults: dict[str, Any] = {
         "storage": "~/.local/state/agent-usage",
         "timezone": "UTC",
         "machine": platform.node().split(".")[0],
@@ -42,7 +54,8 @@ def config_at(path):
     }
     if path.exists():
         with path.open("rb") as stream:
-            config.update(tomllib.load(stream))
+            defaults.update(tomllib.load(stream))
+    config = cast(Config, defaults)
     if (
         not re.fullmatch(r"[A-Za-z0-9_. ()-]{1,100}", config["machine"])
         or config["machine"] in (".", "..")
@@ -60,14 +73,14 @@ def config_at(path):
 
 
 @contextmanager
-def locked(state):
+def locked(state: Path) -> Generator[None, None, None]:
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state / ".lock").open("a") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         yield
 
 
-def collect(args, config):
+def collect(args: argparse.Namespace, config: Config) -> None:
     if not config["repositories"]:
         raise ValueError(
             "configure at least one [[repositories]] entry first (see README)"
@@ -76,7 +89,7 @@ def collect(args, config):
     end = args.end or datetime.now(zone).date() - timedelta(days=1)
     start = end - timedelta(days=args.days - 1)
     state = Path(config["storage"]).expanduser()
-    rates = json.loads((ROOT / "rates.json").read_text())
+    rates: Rates = json.loads((ROOT / "rates.json").read_text())
     rates["models"].update(config.get("rates", {}))
     repos = [repo["name"] for repo in config["repositories"]]
     with locked(state):
@@ -84,7 +97,7 @@ def collect(args, config):
             copilot(config), opencode(config, state), claude(config)
         )
         days = aggregate(records, start, end, zone, rates)
-        merges = {
+        merges: dict[str, Counter[str] | None] = {
             repo: None if args.no_github else merged_counts(repo, start, end, zone)
             for repo in repos
         }
@@ -110,7 +123,7 @@ def collect(args, config):
             print(destination)
 
 
-def weekly(args, config):
+def weekly(args: argparse.Namespace, config: Config) -> None:
     if args.post_issue is not None and (
         args.repo.casefold() != "wgsextract/wgsextract-cli" or args.post_issue != 765
     ):
@@ -121,9 +134,9 @@ def weekly(args, config):
     end = args.end or datetime.now(zone).date() - timedelta(days=1)
     start = end - timedelta(days=13)
     state = Path(config["storage"]).expanduser()
-    groups: dict[str, list[list[dict[str, Any]]]] = {}
+    groups: dict[str, list[list[RepositorySummary]]] = {}
     with locked(state):
-        documents = [
+        documents: list[DailyDocument] = [
             json.loads(path.read_text())
             for path in sorted(state.glob("*/*.json"))
             if start.isoformat() <= path.stem <= end.isoformat()
@@ -151,11 +164,9 @@ def weekly(args, config):
             last = end - timedelta(days=7 * index)
             first = last - timedelta(days=6)
             complete = len(rows) == 7
-            merged = (
-                sum(row["merged_prs"] for row in rows)
-                if complete and all(row.get("merged_prs") is not None for row in rows)
-                else None
-            )
+            merges = [row.get("merged_prs") for row in rows]
+            known = [count for count in merges if count is not None]
+            merged = sum(known) if complete and len(known) == len(merges) else None
             total = (
                 summary["prompt_uncached"]
                 + summary["prompt_cached"]
@@ -226,7 +237,7 @@ def weekly(args, config):
         )
 
 
-def timer(args):
+def timer(args: argparse.Namespace) -> None:
     if platform.system() == "Linux":
         command = ["systemctl", "--user"]
         command += (
@@ -264,7 +275,7 @@ def timer(args):
     subprocess.run(command, check=True)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config", type=Path, default=Path.home() / ".config/agent-usage/config.toml"

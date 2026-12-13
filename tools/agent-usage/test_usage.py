@@ -47,7 +47,9 @@ class UsageTests(UsageFixture):
         self.assertEqual(total["prompt_cached"], 40)
         self.assertEqual(total["prompt_mean"], 200)
         self.assertEqual(total["prompt_p90"], 300)
-        self.assertAlmostEqual(total["estimated_usd"], 0.000934)
+        cost = total["estimated_usd"]
+        assert cost is not None
+        self.assertAlmostEqual(cost, 0.000934)
         self.assertIsNone(total["merged_prs"])
         self.assertEqual(
             {row["role"] for row in doc["agents"]}, {"supervisor", "implementer"}
@@ -146,7 +148,9 @@ class UsageTests(UsageFixture):
         self.assertEqual(total["prompt_uncached"], 30)
         self.assertEqual(total["prompt_cached"], 70)
         self.assertIsNone(total["prompt_p90"])
-        self.assertAlmostEqual(total["estimated_usd"], 0.000344)
+        cost = total["estimated_usd"]
+        assert cost is not None
+        self.assertAlmostEqual(cost, 0.000344)
         self.assertFalse(list(self.state.glob(".opencode-*")))
         self.assertNotIn("PRIVATE", json.dumps(doc))
         self.assertEqual(
@@ -154,7 +158,7 @@ class UsageTests(UsageFixture):
         )
 
     def test_opencode_activity_dates_replace_inflated_session_creation_totals(self):
-        def stamp(day):
+        def stamp(day: str) -> int:
             return int(datetime.fromisoformat(day).timestamp() * 1000)
 
         with sqlite3.connect(self.db) as connection:

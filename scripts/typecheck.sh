@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Type-check the Python tools with pyright in basic mode.
+# Type-check the Python tools with pyright: strict for the small tools, basic for the rest.
 #
 # Pyright reads standard-library stubs with one project-wide Python version and
 # platform, so each target gets its own pass: the root pyrightconfig.json covers

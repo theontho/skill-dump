@@ -31,7 +31,7 @@ durations over 12 hours, or with `--cli`, `start` skips the desktop app and sign
 account password in the terminal (`OP_BIOMETRIC_UNLOCK_ENABLED=false`). The
 first time, it runs `op account add`, which asks for the sign-in address,
 email, Secret Key and password. `signin` aliases `start --cli`; no desktop app
-is started or needed. It runs a worker script in the terminal, rather than
+is started or needed. It runs a worker (`session_worker.py`) in the terminal, rather than
 pasting multiple shell commands that could be consumed as prompt answers.
 `--terminal --cli` preserves CLI-only mode in the new terminal window.
 `OP_ACCOUNT` (or legacy `OP_SESSION_ACCOUNT`) selects a configured account.

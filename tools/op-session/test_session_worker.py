@@ -12,14 +12,23 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable, TypedDict, cast
 import unittest
 
 
 ROOT = Path(__file__).resolve().parent
 
 
+class Call(TypedDict):
+    """One invocation recorded by the fake op."""
+
+    args: list[str]
+    tty: str | None
+    app: str
+
+
 class WorkerTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.temporary = Path(self.directory.name)
@@ -96,33 +105,27 @@ else:
     sys.exit(64)
 """)
         self.fake_op.chmod(0o755)
-        sleep = self.bin / "sleep"
-        sleep.write_text("""#!/usr/bin/env python3
-import sys,time
-seconds=float(sys.argv[1])
-time.sleep(0.2 if seconds==45 else seconds)
-""")
-        sleep.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
                         TERM="xterm-256color", TEST_ROOT=str(self.temporary),
                         AGENT_SESSION_STATE_HOME=str(self.temporary / "state"),
-                        AGENT_SESSION_TMUX_SOCKET=self.socket)
+                        AGENT_SESSION_TMUX_SOCKET=self.socket,
+                        AGENT_SESSION_KEEPALIVE_SECONDS="0.2")
         for name in ("SSH_CONNECTION", "SSH_TTY", "OP_ACCOUNT", "OP_SESSION_ACCOUNT",
                      "OP_BIOMETRIC_UNLOCK_ENABLED", "DISPLAY"):
             self.env.pop(name, None)
         self.env["WAYLAND_DISPLAY"] = "wayland-test"
-        self.worker = Path(os.environ.get("TEST_SESSION_WORKER", ROOT / "session-worker"))
-        self.helper = Path(os.environ.get("TEST_SESSION_HELPER", ROOT / "op-session"))
+        self.worker = Path(os.environ.get("TEST_SESSION_WORKER", ROOT / "session_worker.py"))
+        self.helper = Path(os.environ.get("TEST_SESSION_HELPER", ROOT / "op_session.py"))
         self.env["AGENT_SESSION_WORKER"] = str(self.worker)
         self.started_pid = None
         self.terminal = None
         self.addCleanup(self.close_terminal)
 
-    def stop_server(self):
+    def stop_server(self) -> None:
         subprocess.run(["tmux", "-L", self.socket, "kill-server"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def close_terminal(self):
+    def close_terminal(self) -> None:
         if self.started_pid is not None:
             try:
                 pid, _ = os.waitpid(self.started_pid, os.WNOHANG)
@@ -136,14 +139,14 @@ time.sleep(0.2 if seconds==45 else seconds)
             os.close(self.terminal)
             self.terminal = None
 
-    def begin_start(self, *arguments, action="start"):
+    def begin_start(self, *arguments: str, action: str = "start") -> None:
         pid, terminal = pty.fork()
         if pid == 0:
             os.execve(str(self.helper), [str(self.helper), action, *arguments], self.env)
         self.started_pid = pid
         self.terminal = terminal
 
-    def finish_start(self, expected_status=0):
+    def finish_start(self, expected_status: int = 0) -> str:
         terminal, pid = self.terminal, self.started_pid
         assert terminal is not None and pid is not None, "begin_start() first"
         output = bytearray()
@@ -168,7 +171,7 @@ time.sleep(0.2 if seconds==45 else seconds)
                          output.decode(errors="replace"))
         return output.decode(errors="replace")
 
-    def answer_prompt(self, prompt, answer):
+    def answer_prompt(self, prompt: str, answer: str) -> None:
         terminal = self.terminal
         assert terminal is not None, "begin_start() first"
         output = bytearray()
@@ -180,12 +183,12 @@ time.sleep(0.2 if seconds==45 else seconds)
                 output.extend(os.read(terminal, 65536))
         os.write(terminal, answer.encode() + b"\n")
 
-    def calls(self):
+    def calls(self) -> list[Call]:
         if not self.log.exists():
             return []
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [cast(Call, json.loads(line)) for line in self.log.read_text().splitlines()]
 
-    def wait_for(self, predicate, message):
+    def wait_for(self, predicate: Callable[[], object], message: str) -> None:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             if predicate():
@@ -193,11 +196,11 @@ time.sleep(0.2 if seconds==45 else seconds)
             time.sleep(0.05)
         self.fail(message)
 
-    def run_helper(self, *arguments):
+    def run_helper(self, *arguments: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.run([str(self.helper), *arguments], env=self.env,
                               text=True, capture_output=True, timeout=15)
 
-    def test_keepalive_reuses_authorized_tty_and_grant_across_fresh_shells(self):
+    def test_keepalive_reuses_authorized_tty_and_grant_across_fresh_shells(self) -> None:
         self.begin_start()
         self.finish_start()
         expiry = self.temporary / "state/op/expires"
@@ -217,7 +220,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertEqual(len({c["tty"] for c in calls}), 1, calls)
         self.assertIsNotNone(calls[0]["tty"])
 
-    def test_status_does_not_cancel_pending_authorization(self):
+    def test_status_does_not_cancel_pending_authorization(self) -> None:
         self.env["TEST_SIGNIN_DELAY"] = "1"
         self.begin_start()
         self.wait_for(lambda: any(c["args"][:1] == ["signin"] for c in self.calls()),
@@ -228,7 +231,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.finish_start()
         self.assertEqual(self.run_helper("vault", "list").returncode, 0)
 
-    def test_revocation_is_reported_without_starting_another_signin(self):
+    def test_revocation_is_reported_without_starting_another_signin(self) -> None:
         self.begin_start()
         self.finish_start()
         (self.temporary / "revoked").touch()
@@ -239,7 +242,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertNotIn("authenticated\n", result.stdout)
         self.assertEqual(sum(c["args"][:1] == ["signin"] for c in self.calls()), 1)
 
-    def test_expiry_stops_the_worker(self):
+    def test_expiry_stops_the_worker(self) -> None:
         short_worker = self.temporary / "short-worker"
         short_worker.write_text("#!/bin/bash\nexec " + shlex.quote(str(self.worker)) +
                                 ' "$1" "$2" "$3" 2 "$5"\n')
@@ -251,7 +254,7 @@ time.sleep(0.2 if seconds==45 else seconds)
                       "Expired grant remained usable")
         self.assertNotEqual(self.run_helper("vault", "list").returncode, 0)
 
-    def test_symlink_install_and_legacy_exec_preserve_arguments_cwd_and_status(self):
+    def test_symlink_install_and_legacy_exec_preserve_arguments_cwd_and_status(self) -> None:
         installed = self.bin / "op-session"
         installed.symlink_to(self.helper)
         self.helper = installed
@@ -268,7 +271,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertEqual(self.run_helper("run", "--", "vault", "list").returncode, 0)
         self.assertEqual(self.run_helper("run", "--", "op", "vault", "list").returncode, 0)
 
-    def test_extend_and_start_duration_lengthen_but_never_shorten(self):
+    def test_extend_and_start_duration_lengthen_but_never_shorten(self) -> None:
         self.begin_start()
         self.finish_start()
         expiry = self.temporary / "state/op/expires"
@@ -290,13 +293,13 @@ time.sleep(0.2 if seconds==45 else seconds)
         for bad in ("0", "1.5h", "forever"):
             self.assertEqual(self.run_helper("extend", "-d", bad).returncode, 64)
 
-    def test_extend_without_session_falls_back_to_start(self):
+    def test_extend_without_session_falls_back_to_start(self) -> None:
         result = self.run_helper("extend", "-d", "12h")
         self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
         self.assertIn("starting one", result.stderr)
         self.assertIn("start --terminal --duration 43200s", result.stderr)
 
-    def test_start_launches_unreachable_desktop_app(self):
+    def test_start_launches_unreachable_desktop_app(self) -> None:
         marker = self.temporary / "app-running"
         self.env["TEST_APP_MARKER"] = str(marker)
         self.env["AGENT_SESSION_OP_APP"] = f"touch {marker}"
@@ -305,7 +308,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertTrue(marker.exists())
         self.assertEqual(self.run_helper("vault", "list").returncode, 0)
 
-    def test_ssh_start_uses_cli_password_signin_and_adds_account_once(self):
+    def test_ssh_start_uses_cli_password_signin_and_adds_account_once(self) -> None:
         self.env["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
         self.env["TEST_APP_MARKER"] = str(self.temporary / "never")
         self.begin_start()
@@ -317,7 +320,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertIn(["vault", "list"], [c["args"] for c in worker_calls])
         self.assertFalse((self.temporary / "never").exists())
 
-    def test_start_longer_than_app_limit_uses_cli_password_signin(self):
+    def test_start_longer_than_app_limit_uses_cli_password_signin(self) -> None:
         self.env["TEST_APP_MARKER"] = str(self.temporary / "never")
         self.begin_start("-d", "24h")
         self.assertIn("account password", self.finish_start())
@@ -326,7 +329,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertFalse((self.temporary / "never").exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux text console")
-    def test_linux_text_console_start_uses_cli_password_signin(self):
+    def test_linux_text_console_start_uses_cli_password_signin(self) -> None:
         self.env.pop("WAYLAND_DISPLAY")
         self.env["TEST_APP_MARKER"] = str(self.temporary / "never")
         self.begin_start("-d", "2h")
@@ -336,7 +339,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertEqual(sum(c["args"][:1] == ["signin"] for c in worker_calls), 1)
         self.assertFalse((self.temporary / "never").exists())
 
-    def test_cli_start_does_not_wait_for_a_daemon_spawned_by_op(self):
+    def test_cli_start_does_not_wait_for_a_daemon_spawned_by_op(self) -> None:
         self.env["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
         self.env["TEST_SPAWN_DAEMON"] = "1"
         self.addCleanup(self.stop_fake_daemon)
@@ -344,7 +347,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.finish_start()
         self.assertEqual(self.run_helper("vault", "list").returncode, 0)
 
-    def stop_fake_daemon(self):
+    def stop_fake_daemon(self) -> None:
         pid_file = self.temporary / "daemon.pid"
         if pid_file.exists():
             try:
@@ -352,7 +355,7 @@ time.sleep(0.2 if seconds==45 else seconds)
             except ProcessLookupError:
                 pass
 
-    def test_signin_enrolls_interactively_then_reuses_cli_token_without_desktop(self):
+    def test_signin_enrolls_interactively_then_reuses_cli_token_without_desktop(self) -> None:
         self.env.pop("SSH_CONNECTION", None)
         self.env.pop("SSH_TTY", None)
         self.env["TEST_INTERACTIVE_CLI"] = "1"
@@ -387,7 +390,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertEqual(sum(c["args"][:2] == ["account", "add"] for c in self.calls()), 1)
         self.assertFalse((self.temporary / "never").exists())
 
-    def test_cli_enrollment_failure_is_reported_without_attempting_signin(self):
+    def test_cli_enrollment_failure_is_reported_without_attempting_signin(self) -> None:
         self.env["TEST_ADD_FAILURE"] = "1"
         self.begin_start("--cli")
         self.finish_start(expected_status=77)
@@ -396,7 +399,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertIn("adding 1Password account to the CLI failed (exit 23)", status.stdout)
         self.assertFalse(any(c["args"][:1] == ["signin"] for c in self.calls()))
 
-    def test_signin_stderr_survives_closed_pane_and_is_shown_by_start_and_logs(self):
+    def test_signin_stderr_survives_closed_pane_and_is_shown_by_start_and_logs(self) -> None:
         self.env["TEST_SIGNIN_FAILURE"] = "1"
         self.begin_start("--cli")
         output = self.finish_start(expected_status=77)
@@ -408,7 +411,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertIn("1Password sign-in failed (exit 7)", log.stdout)
         self.assertNotIn("fake-test-session", log.stdout)
 
-    def test_cli_account_override_is_forwarded_to_worker(self):
+    def test_cli_account_override_is_forwarded_to_worker(self) -> None:
         self.env["OP_SESSION_ACCOUNT"] = "selected.1password.test"
         self.begin_start("--cli")
         self.finish_start()
@@ -416,14 +419,14 @@ time.sleep(0.2 if seconds==45 else seconds)
                       [c["args"] for c in self.calls()])
         self.assertEqual(self.run_helper("whoami").returncode, 0)
 
-    def test_cli_signin_requires_a_session_assignment(self):
+    def test_cli_signin_requires_a_session_assignment(self) -> None:
         self.env["TEST_EMPTY_SESSION"] = "1"
         self.begin_start("--cli")
         output = self.finish_start(expected_status=77)
         self.assertIn("1Password returned no session token", output)
         self.assertFalse(any(c["args"] == ["whoami"] for c in self.calls()))
 
-    def test_invalid_export_is_rejected_without_logging_its_value(self):
+    def test_invalid_export_is_rejected_without_logging_its_value(self) -> None:
         self.env["TEST_INVALID_SESSION"] = "1"
         self.begin_start("--cli")
         output = self.finish_start(expected_status=77)
@@ -432,7 +435,7 @@ time.sleep(0.2 if seconds==45 else seconds)
         self.assertNotIn("$(exit 0)", self.run_helper("logs").stdout)
         self.assertFalse(any(c["args"] == ["whoami"] for c in self.calls()))
 
-    def test_terminal_launch_preserves_explicit_cli_mode_in_either_flag_order(self):
+    def test_terminal_launch_preserves_explicit_cli_mode_in_either_flag_order(self) -> None:
         launcher = self.bin / "fake-terminal"
         launcher.write_text(
             "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$TEST_ROOT/terminal-args\"\n"
@@ -450,7 +453,7 @@ time.sleep(0.2 if seconds==45 else seconds)
                 recorded.unlink()
         self.assertEqual(self.calls(), [])
 
-    def test_noninteractive_start_explains_terminal_flow(self):
+    def test_noninteractive_start_explains_terminal_flow(self) -> None:
         result = self.run_helper("start")
         self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
         self.assertIn("start --terminal", result.stderr)

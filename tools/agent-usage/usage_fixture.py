@@ -5,14 +5,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from usage import DailyDocument
 
 ROOT = Path(__file__).resolve().parent
 REPO = "WGSExtract/wgsextract-cli"
 
 
 class UsageFixture(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         output = ROOT.parents[1] / "out"
         output.mkdir(exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(dir=output)
@@ -32,7 +35,9 @@ class UsageFixture(unittest.TestCase):
             f'[[repositories]]\nname = "{REPO}"\npaths = ["/work/repo"]\n'
         )
 
-    def run_cli(self, *args, ok=True, env=None):
+    def run_cli(
+        self, *args: str, ok: bool = True, env: Mapping[str, str] | None = None
+    ) -> str:
         result = subprocess.run(
             [
                 sys.executable,
@@ -52,7 +57,14 @@ class UsageFixture(unittest.TestCase):
         )
         return result.stdout + result.stderr
 
-    def events(self, name, rows, repo=REPO, cwd="/work/repo", git_root=None):
+    def events(
+        self,
+        name: str,
+        rows: Sequence[Mapping[str, object]],
+        repo: str = REPO,
+        cwd: str = "/work/repo",
+        git_root: str | None = None,
+    ) -> None:
         folder = self.copilot / name
         folder.mkdir(parents=True)
         workspace = f"repository: {repo}\ncwd: {cwd}\n"
@@ -63,8 +75,8 @@ class UsageFixture(unittest.TestCase):
             "".join(json.dumps(row) + "\n" for row in rows)
         )
 
-    def usage(self, identifier="one", **changes):
-        usage = {
+    def usage(self, identifier: str = "one", **changes: object) -> dict[str, object]:
+        usage: dict[str, object] = {
             "inputTokens": 100,
             "cacheReadTokens": 40,
             "cacheWriteTokens": 20,
@@ -82,5 +94,5 @@ class UsageFixture(unittest.TestCase):
             "data": {"usage": usage},
         }
 
-    def daily(self, day="2026-11-12"):
+    def daily(self, day: str = "2026-11-12") -> DailyDocument:
         return json.loads((self.state / "fixture-machine" / f"{day}.json").read_text())

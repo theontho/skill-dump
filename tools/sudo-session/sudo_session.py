@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Private-terminal sudo authentication shared with fresh agent shells."""
 
+from __future__ import annotations
+
 import argparse
 import array
 import errno
@@ -18,6 +20,7 @@ import struct
 import subprocess
 import sys
 import time
+from typing import Mapping, Sequence, TypedDict, cast
 
 
 ROOT = Path(__file__).resolve()
@@ -118,7 +121,7 @@ EXIT STATUS
 """
 
 
-def parse_duration(value):
+def parse_duration(value: str) -> int:
     match = re.fullmatch(r"([0-9]+)([smhd]?)", value)
     if not match:
         raise argparse.ArgumentTypeError("Use a positive whole-number duration, such as 30m or 12h")
@@ -131,8 +134,8 @@ def parse_duration(value):
     return seconds
 
 
-def format_duration(seconds):
-    parts = []
+def format_duration(seconds: float) -> str:
+    parts: list[str] = []
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
         count, seconds = divmod(int(seconds), size)
         if count:
@@ -140,7 +143,7 @@ def format_duration(seconds):
     return " ".join(parts) or "0s"
 
 
-def start_parser(prog="sudo-session start"):
+def start_parser(prog: str = "sudo-session start") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Authenticate in a private terminal; it is released once sudo accepts the password.",
@@ -161,7 +164,7 @@ def start_parser(prog="sudo-session start"):
     return parser
 
 
-def extend_parser():
+def extend_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sudo-session extend",
         description="Give an active session at least the requested time remaining from now.",
@@ -180,7 +183,7 @@ def extend_parser():
     return parser
 
 
-def audit(message):
+def audit(message: str) -> None:
     STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor = os.open(STATE_ROOT / "audit.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(descriptor, "a") as stream:
@@ -189,14 +192,14 @@ def audit(message):
         subprocess.run(["logger", "-t", "sudo-session", "--", message], check=True)
 
 
-def prepare_runtime():
+def prepare_runtime() -> None:
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = RUNTIME.lstat()
     if RUNTIME.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RuntimeError(f"Unsafe runtime directory: {RUNTIME}")
 
 
-def receive_exact(connection, size):
+def receive_exact(connection: socket.socket, size: int) -> bytes:
     data = bytearray()
     while len(data) < size:
         chunk = connection.recv(size - len(data))
@@ -206,11 +209,13 @@ def receive_exact(connection, size):
     return bytes(data)
 
 
-def send_payload(connection, payload, descriptors=()):
+def send_payload(
+    connection: socket.socket, payload: Mapping[str, object], descriptors: Sequence[int] = (),
+) -> None:
     data = json.dumps(payload).encode()
     if len(data) > 65536:
         raise ValueError("Command request exceeds 64 KiB")
-    ancillary = []
+    ancillary: list[tuple[int, int, array.array[int]]] = []
     if descriptors:
         ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors))]
     header = struct.pack("!I", len(data))
@@ -218,7 +223,7 @@ def send_payload(connection, payload, descriptors=()):
     connection.sendall(header[sent:] + data)
 
 
-def receive_payload(connection, descriptors):
+def receive_payload(connection: socket.socket, descriptors: array.array[int]) -> object:
     header, ancillary, flags, _ = connection.recvmsg(4, socket.CMSG_SPACE(3 * descriptors.itemsize))
     for level, kind, value in ancillary:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
@@ -229,10 +234,50 @@ def receive_payload(connection, descriptors):
     size = struct.unpack("!I", header)[0]
     if size > 65536:
         raise ValueError("Command request exceeds 64 KiB")
-    return json.loads(receive_exact(connection, size))
+    payload: object = json.loads(receive_exact(connection, size))
+    return payload
 
 
-def request(payload, descriptors=()):
+class _ReplyRequired(TypedDict):
+    code: int
+
+
+class Reply(_ReplyRequired, total=False):
+    remaining: int
+    error: str
+
+
+def parse_reply(value: object) -> Reply:
+    """Check the shape of a broker reply before trusting its fields."""
+    if not isinstance(value, dict):
+        raise RuntimeError("Invalid reply from credential session")
+    fields = cast("dict[str, object]", value)  # JSON object keys are always strings
+    if (not isinstance(fields.get("code"), int)
+            or ("remaining" in fields and not isinstance(fields["remaining"], int))
+            or ("error" in fields and not isinstance(fields["error"], str))):
+        raise RuntimeError("Invalid reply from credential session")
+    return cast(Reply, fields)
+
+
+def remaining(reply: Reply) -> int:
+    if "remaining" not in reply:
+        raise RuntimeError("Credential session reply is missing the remaining time")
+    return reply["remaining"]
+
+
+def command_arguments(value: object) -> list[str] | None:
+    """Return a non-empty list of NUL-free strings, or None if value is not one."""
+    if not isinstance(value, list) or not value:
+        return None
+    arguments: list[str] = []
+    for item in cast("list[object]", value):
+        if not isinstance(item, str) or "\0" in item:
+            return None
+        arguments.append(item)
+    return arguments
+
+
+def request(payload: Mapping[str, object], descriptors: Sequence[int] = ()) -> Reply:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         try:
             connection.connect(str(ADDRESS))
@@ -245,24 +290,24 @@ def request(payload, descriptors=()):
                 data = json.dumps(payload).encode()
                 if len(data) > 65536:
                     raise ValueError("Command request exceeds 64 KiB")
-                ancillary = []
+                ancillary: list[tuple[int, int, array.array[int]]] = []
                 if descriptors:
                     ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors))]
                 legacy.sendmsg([data], ancillary)
                 reply = legacy.recv(65536)
                 if not reply:
                     raise RuntimeError("Credential session disconnected before returning a result")
-                return json.loads(reply)
+                return parse_reply(json.loads(reply))
         send_payload(connection, payload, descriptors)
         received = array.array("i")
         try:
-            return receive_payload(connection, received)
+            return parse_reply(receive_payload(connection, received))
         finally:
             for descriptor in received:
                 os.close(descriptor)
 
 
-def respond(connection, payload):
+def respond(connection: socket.socket, payload: Mapping[str, object]) -> None:
     try:
         send_payload(connection, payload)
     except (BrokenPipeError, ConnectionResetError):
@@ -271,7 +316,7 @@ def respond(connection, payload):
         connection.close()
 
 
-def remove_legacy_grant():
+def remove_legacy_grant() -> None:
     if not sys.platform.startswith("linux"):
         return
     unit = f"sudo-session-expire-{os.getuid()}.timer"
@@ -288,14 +333,14 @@ def remove_legacy_grant():
             raise RuntimeError("Sudo authentication failed after removing the legacy grant")
 
 
-def detach_clients():
+def detach_clients() -> None:
     """Release the authenticating terminal; the pane keeps the sudo credential."""
     if os.environ.get("TMUX"):
         subprocess.run([*TMUX, "detach-client", "-s", "auth"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def serve(duration=None):
+def serve(duration: float | None = None) -> None:
     if duration is None:
         duration = DURATION
     prepare_runtime()
@@ -311,7 +356,7 @@ def serve(duration=None):
         remove_legacy_grant()
         deadline = time.monotonic() + duration
         refresh = time.monotonic() + 30
-        jobs = []
+        jobs: list[tuple[subprocess.Popen[bytes], socket.socket, str]] = []
         active = True
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -349,9 +394,11 @@ def serve(duration=None):
                 connection.settimeout(2)
                 descriptors = array.array("i")
                 try:
-                    payload = receive_payload(connection, descriptors)
-                    if not isinstance(payload, dict):
+                    received = receive_payload(connection, descriptors)
+                    if not isinstance(received, dict):
                         raise ValueError("Invalid command request")
+                    # JSON object keys are always strings.
+                    payload = cast("dict[str, object]", received)
                     action = payload.get("action")
                     if time.monotonic() >= deadline:
                         active = False
@@ -367,8 +414,8 @@ def serve(duration=None):
                         active = False
                         respond(connection, {"code": 0})
                     elif action == "extend":
-                        duration = payload.get("duration")
-                        if type(duration) is not int or not 0 < duration <= sys.maxsize:
+                        extension = payload.get("duration")
+                        if type(extension) is not int or not 0 < extension <= sys.maxsize:
                             raise ValueError("Invalid extension duration")
                         active = subprocess.run([SUDO, "-n", "-v"]).returncode == 0
                         if not active:
@@ -377,16 +424,14 @@ def serve(duration=None):
                             active = False
                             respond(connection, {"code": 1, "error": "Credential session expired"})
                         else:
-                            deadline = max(deadline, time.monotonic() + duration)
+                            deadline = max(deadline, time.monotonic() + extension)
                             remaining = max(0, int(deadline - time.monotonic()))
                             audit(f"Extended authenticated terminal session: {remaining} seconds remaining")
                             respond(connection, {"code": 0, "remaining": remaining})
                     elif action == "exec":
-                        args = payload.get("args")
+                        args = command_arguments(payload.get("args"))
                         cwd = payload.get("cwd")
-                        if (not isinstance(args, list) or not args
-                                or not all(isinstance(arg, str) and "\0" not in arg for arg in args)
-                                or not isinstance(cwd, str) or len(descriptors) != 3):
+                        if args is None or not isinstance(cwd, str) or len(descriptors) != 3:
                             raise ValueError("Invalid command arguments or standard streams")
                         process = subprocess.Popen(
                             [SUDO, "-n", "--", *args], cwd=cwd,
@@ -407,7 +452,7 @@ def serve(duration=None):
             audit("Closed authenticated terminal session")
 
 
-def extend(duration):
+def extend(duration: int) -> Reply | None:
     """Return the reply, or None when no session is running."""
     try:
         reply = request({"action": "extend", "duration": duration})
@@ -422,16 +467,16 @@ def extend(duration):
         )
     if reply.get("error") in ("Credential session expired", "Sudo credential is no longer valid"):
         return None
-    if reply.get("error"):
-        raise RuntimeError(reply["error"])
+    if error := reply.get("error"):
+        raise RuntimeError(error)
     return reply
 
 
-def start(duration=None):
+def start(duration: int | None = None) -> int:
     if duration is not None:
         reply = extend(duration)
         if reply is not None:
-            print(f"active ({format_duration(reply['remaining'])} remaining)")
+            print(f"active ({format_duration(remaining(reply))} remaining)")
             return reply["code"]
     duration = duration or DURATION
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -446,10 +491,10 @@ def start(duration=None):
     try:
         result = request({"action": "status"})
     except (FileNotFoundError, ConnectionRefusedError):
-        result = {"code": 1}
+        result = Reply(code=1)
     if result["code"] == 0:
         print(
-            f"Sudo session already active ({format_duration(result['remaining'])} remaining).\n"
+            f"Sudo session already active ({format_duration(remaining(result))} remaining).\n"
             "Existing session unchanged. To extend it, run:\n"
             f"  sudo-session extend --duration {duration}s\n"
             "To shorten it, stop the session and authenticate again."
@@ -460,9 +505,9 @@ def start(duration=None):
     try:
         result = request({"action": "status"})
     except (FileNotFoundError, ConnectionRefusedError):
-        result = {"code": 1}
+        result = Reply(code=1)
     if result["code"] == 0:
-        print(f"Sudo session active ({format_duration(result['remaining'])} remaining); "
+        print(f"Sudo session active ({format_duration(remaining(result))} remaining); "
               "this terminal is free to close.")
         return 0
     if pending():
@@ -472,21 +517,21 @@ def start(duration=None):
     return 1
 
 
-def terminal_unit_active():
+def terminal_unit_active() -> bool:
     return sys.platform != "darwin" and bool(shutil.which("systemctl")) and subprocess.run(
         ["systemctl", "--user", "is-active", "--quiet", TERMINAL_UNIT],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode == 0
 
 
-def pending():
+def pending() -> bool:
     return subprocess.run(
         [*TMUX, "has-session", "-t", "auth"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode == 0 or terminal_unit_active()
 
 
-def launch_terminal(duration):
+def launch_terminal(duration: int) -> bool:
     """Open a real terminal running start; return True if it runs as a systemd unit."""
     arguments = [sys.executable, str(ROOT), "start", "--duration", f"{duration}s"]
     environment = [f"{name}={os.environ[name]}" for name in TERMINAL_ENVIRONMENT if name in os.environ]
@@ -531,19 +576,19 @@ def launch_terminal(duration):
     return False
 
 
-def start_in_terminal(duration=None):
+def start_in_terminal(duration: int | None = None) -> int:
     if duration is not None:
         reply = extend(duration)
         if reply is not None:
-            print(f"active ({format_duration(reply['remaining'])} remaining)")
+            print(f"active ({format_duration(remaining(reply))} remaining)")
             return reply["code"]
     duration = duration or DURATION
     try:
         result = request({"action": "status"})
     except (FileNotFoundError, ConnectionRefusedError):
-        result = {"code": 1}
+        result = Reply(code=1)
     if result["code"] == 0:
-        print(f"active ({format_duration(result['remaining'])} remaining)")
+        print(f"active ({format_duration(remaining(result))} remaining)")
         return 0
     wait = os.environ.get("AGENT_SESSION_TERMINAL_WAIT", "300")
     if not wait.isdecimal():
@@ -557,9 +602,9 @@ def start_in_terminal(duration=None):
         try:
             result = request({"action": "status"})
         except (FileNotFoundError, ConnectionRefusedError):
-            result = {"code": 1}
+            result = Reply(code=1)
         if result["code"] == 0:
-            print(f"active ({format_duration(result['remaining'])} remaining)")
+            print(f"active ({format_duration(remaining(result))} remaining)")
             return 0
         if supervised and not pending():
             raise RuntimeError(
@@ -572,7 +617,7 @@ def start_in_terminal(duration=None):
         time.sleep(0.2)
 
 
-def main():
+def main() -> int:
     args = sys.argv[1:]
     action = args.pop(0) if args else "help"
     if action == "help" and args in (["start"], ["extend"]):
@@ -596,7 +641,7 @@ def main():
             if options.terminal:
                 return start_in_terminal(options.duration)
             return start(options.duration)
-        print(f"active ({format_duration(reply['remaining'])} remaining)")
+        print(f"active ({format_duration(remaining(reply))} remaining)")
         return reply["code"]
     if action in ("status", "stop"):
         if args:
@@ -611,10 +656,10 @@ def main():
                 subprocess.run([*TMUX, "kill-session", "-t", "auth"], check=True)
             print("stopped")
             return 1 if action == "status" else 0
-        if reply.get("error"):
-            raise RuntimeError(reply["error"])
+        if error := reply.get("error"):
+            raise RuntimeError(error)
         if action == "status":
-            print(f"active ({format_duration(reply['remaining'])} remaining)" if reply["code"] == 0 else "stopped")
+            print(f"active ({format_duration(remaining(reply))} remaining)" if reply["code"] == 0 else "stopped")
         else:
             print("sudo session stopped")
         return reply["code"]
@@ -636,8 +681,8 @@ def main():
         )
     except (FileNotFoundError, ConnectionRefusedError):
         raise RuntimeError("No active sudo session; authenticate over SSH with sudo-session start --ssh") from None
-    if reply.get("error"):
-        raise RuntimeError(reply["error"])
+    if error := reply.get("error"):
+        raise RuntimeError(error)
     return reply["code"] if reply["code"] >= 0 else 128 - reply["code"]
 
 

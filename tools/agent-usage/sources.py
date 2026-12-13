@@ -6,14 +6,58 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Literal, NotRequired, TypedDict, cast
 
-from metadata import project
+from metadata import Fields, project
 
-USAGE_FIELDS: dict[str, object] = dict.fromkeys(
+
+class RepositoryConfig(TypedDict):
+    name: str
+    aliases: NotRequired[list[str]]
+    paths: NotRequired[list[str]]
+
+
+class Config(TypedDict):
+    storage: str
+    timezone: str
+    machine: str
+    copilot: str
+    opencode: str
+    claude: str
+    repositories: list[RepositoryConfig]
+    rates: NotRequired[dict[str, list[float]]]
+
+
+class UsageRecord(TypedDict):
+    source: str
+    agent: str
+    repository: str
+    timestamp: str | None
+    model: str
+    role: str
+    calls: int
+    session_records: int
+    prompt_uncached: int
+    prompt_cached: int
+    cache_write: int
+    output: int
+    reasoning: int
+    cache_ttl_seconds: int
+
+
+PromptKey = Literal["prompt_uncached", "prompt_cached", "cache_write", "output"]
+CHUNK_MAXIMA: tuple[PromptKey, ...] = (
+    "prompt_uncached",
+    "prompt_cached",
+    "cache_write",
+    "output",
+)
+
+USAGE_FIELDS: Fields = dict.fromkeys(
     (
         "inputTokens",
         "outputTokens",
@@ -32,13 +76,13 @@ USAGE_FIELDS["accounting"] = {
     "sequence": True,
     "usageId": True,
 }
-COPILOT_FIELDS = {
+COPILOT_FIELDS: Fields = {
     "type": True,
     "timestamp": True,
     "id": True,
     "data": {"usage": USAGE_FIELDS},
 }
-CLAUDE_FIELDS = {
+CLAUDE_FIELDS: Fields = {
     "type": True,
     "timestamp": True,
     "cwd": True,
@@ -60,17 +104,28 @@ CLAUDE_FIELDS = {
 }
 
 
-def number(value):
+def mapping(value: object) -> dict[str, object]:
+    """A projected object; project() yields {} for absent or non-object values."""
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def number(value: object) -> int:
     if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
         return int(value)
     return 0
 
 
-def agent_key(source, identifier):
+def agent_key(source: str, identifier: object) -> str:
     return hashlib.sha256(f"{source}:{identifier}".encode()).hexdigest()[:16]
 
 
-def repository(config, directory="", name="", git_root=""):
+def repository(
+    config: Config, directory: str = "", name: str = "", git_root: str = ""
+) -> str | None:
     if name:
         normalized = name.casefold().removesuffix(".git")
         for repo in config["repositories"]:
@@ -92,8 +147,8 @@ def repository(config, directory="", name="", git_root=""):
     return None
 
 
-def workspace(path):
-    result = {}
+def workspace(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
     if path.exists():
         for line in path.read_text(errors="replace").splitlines():
             match = re.match(r"^(cwd|git_root|repository):\s*(.*?)\s*$", line)
@@ -103,20 +158,20 @@ def workspace(path):
 
 
 def record(
-    source,
-    identifier,
-    repo,
-    stamp,
-    model,
-    role,
-    uncached,
-    cached,
-    writes,
-    output,
-    reasoning=0,
-    calls=1,
-    ttl=300,
-):
+    source: str,
+    identifier: object,
+    repo: str,
+    stamp: str | None,
+    model: str | None,
+    role: str,
+    uncached: int,
+    cached: int,
+    writes: int,
+    output: int,
+    reasoning: int = 0,
+    calls: int = 1,
+    ttl: int = 300,
+) -> UsageRecord:
     return {
         "source": source,
         "agent": agent_key(source, identifier),
@@ -135,8 +190,8 @@ def record(
     }
 
 
-def copilot(config):
-    seen = set()
+def copilot(config: Config) -> Iterator[UsageRecord]:
+    seen: set[object] = set()
     for path in sorted(Path(config["copilot"]).expanduser().glob("*/events.jsonl")):
         ws = workspace(path.parent / "workspace.yaml")
         repo = repository(
@@ -154,8 +209,8 @@ def copilot(config):
                     continue  # An actively written final line may be incomplete.
                 if event.get("type") != "session.usage_record":
                     continue
-                usage = event.get("data", {}).get("usage", {})
-                accounting = usage.get("accounting", {})
+                usage = mapping(mapping(event.get("data")).get("usage"))
+                accounting = mapping(usage.get("accounting"))
                 identity = accounting.get("usageId") or event.get("id")
                 if identity and identity in seen:
                     continue
@@ -169,8 +224,8 @@ def copilot(config):
                     "copilot",
                     source_id,
                     repo,
-                    event.get("timestamp"),
-                    usage.get("model"),
+                    text(event.get("timestamp")),
+                    text(usage.get("model")),
                     "implementer" if child else "supervisor",
                     max(0, total - cached),
                     cached,
@@ -181,7 +236,7 @@ def copilot(config):
                 )
 
 
-def opencode(config, state):
+def opencode(config: Config, state: Path) -> Iterator[UsageRecord]:
     source = Path(config["opencode"]).expanduser()
     if not source.exists():
         return
@@ -191,7 +246,7 @@ def opencode(config, state):
         snapshot = Path(directory) / "usage.db"
         originals = [source, Path(str(source) + "-wal")]
 
-        def versions():
+        def versions() -> list[tuple[int, int, int] | None]:
             result: list[tuple[int, int, int] | None] = []
             for path in originals:
                 try:
@@ -229,7 +284,7 @@ def opencode(config, state):
                 row[1]
                 for row in connection.execute("PRAGMA table_info(session_message)")
             }
-            activity_sessions = set()
+            activity_sessions: set[object] = set()
             if {"session_id", "type", "time_created", "data"} <= message_columns:
                 # Project only usage and model metadata inside SQLite. Never select data
                 # itself: it also holds message text, commands and tool output.
@@ -264,7 +319,7 @@ def opencode(config, state):
                         continue
                     activity_sessions.add(sid)
                     if model and model.startswith("{"):
-                        model = project(model, {"id": True}).get("id")
+                        model = text(project(model, {"id": True}).get("id"))
                     yield record(
                         "opencode",
                         sid,
@@ -303,7 +358,7 @@ def opencode(config, state):
                 if not repo:
                     continue
                 if model and model.startswith("{"):
-                    model = project(model, {"id": True}).get("id")
+                    model = text(project(model, {"id": True}).get("id"))
                 stamp = datetime.fromtimestamp(stamp / 1000).astimezone().isoformat()
                 yield record(
                     "opencode",
@@ -321,8 +376,8 @@ def opencode(config, state):
                 )
 
 
-def claude(config):
-    records: dict[tuple[object, object], dict[str, Any]] = {}
+def claude(config: Config) -> Iterator[UsageRecord]:
+    records: dict[tuple[object, object], UsageRecord] = {}
     root = Path(config["claude"]).expanduser()
     for path in sorted(root.glob("**/*.jsonl")):
         with path.open(errors="replace") as stream:
@@ -335,14 +390,17 @@ def claude(config):
                     continue
                 if event.get("type") != "assistant":
                     continue
-                message = event.get("message", {})
-                usage = message.get("usage", {})
+                message = mapping(event.get("message"))
+                usage = mapping(message.get("usage"))
                 if not usage:
                     continue
-                repo = repository(config, event.get("cwd", ""))
+                repo = repository(config, text(event.get("cwd")) or "")
                 if not repo:
                     continue
-                identity = (event.get("requestId"), message.get("id"))
+                identity: tuple[object, object] = (
+                    event.get("requestId"),
+                    message.get("id"),
+                )
                 if not any(identity):
                     identity = (str(path), index)
                 writes = number(usage.get("cache_creation_input_tokens"))
@@ -350,8 +408,8 @@ def claude(config):
                     "claude",
                     path.stem,
                     repo,
-                    event.get("timestamp"),
-                    message.get("model"),
+                    text(event.get("timestamp")),
+                    text(message.get("model")),
                     "implementer"
                     if event.get("isSidechain") or "subagents" in path.parts
                     else "supervisor",
@@ -363,12 +421,7 @@ def claude(config):
                 if identity in records:
                     # Streaming message chunks can repeat cumulative usage.
                     previous = records[identity]
-                    for key in (
-                        "prompt_uncached",
-                        "prompt_cached",
-                        "cache_write",
-                        "output",
-                    ):
+                    for key in CHUNK_MAXIMA:
                         previous[key] = max(previous[key], item[key])
                 else:
                     records[identity] = item

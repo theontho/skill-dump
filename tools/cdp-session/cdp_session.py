@@ -15,7 +15,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import TypedDict, cast
 
 
 STATE_ROOT = Path(os.environ.get(
@@ -42,6 +42,40 @@ PROFILES = {
     "chromium": [MAC_SUPPORT / "Chromium", LINUX_CONFIG / "chromium"],
     "edge": [MAC_SUPPORT / "Microsoft Edge", LINUX_CONFIG / "microsoft-edge"],
 }
+
+JsonObject = dict[str, object]
+
+
+class State(TypedDict):
+    pid: int
+    port: int
+    status: str
+    browser: str
+    product: object
+    upstream: str
+    deadline: float | None
+
+
+class DaemonConfig(TypedDict):
+    port: int
+    upstream: str
+    browser: str
+    duration: int
+
+
+def json_object(value: object) -> JsonObject:
+    """Return value when it is a JSON object, otherwise an empty one."""
+    if isinstance(value, dict):
+        return cast(JsonObject, value)
+    return {}
+
+
+def parse_object(raw: str) -> JsonObject:
+    value: object = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return cast(JsonObject, value)
+
 
 HELP = f"""\
 cdp-session - share one approved browser DevTools (CDP) connection across agent shells
@@ -96,7 +130,7 @@ EXIT STATUS
 """
 
 
-def parse_duration(value):
+def parse_duration(value: str) -> int:
     match = re.fullmatch(r"([0-9]+)([smhd]?)", value)
     if not match:
         raise argparse.ArgumentTypeError("Use a positive whole-number duration, such as 30m or 12h")
@@ -106,8 +140,8 @@ def parse_duration(value):
     return seconds
 
 
-def format_duration(seconds):
-    parts = []
+def format_duration(seconds: float) -> str:
+    parts: list[str] = []
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
         count, seconds = divmod(int(seconds), size)
         if count:
@@ -115,27 +149,31 @@ def format_duration(seconds):
     return " ".join(parts) or "0s"
 
 
-def audit(message):
+def audit(message: str) -> None:
     STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(STATE_ROOT / "audit.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as log:
         log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} cdp-session[{os.getpid()}] {message}\n")
 
 
-def write_atomic(path, text):
+def write_atomic(path: Path, text: str) -> None:
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
 
 
-def read_state():
+def read_state() -> State | None:
     """Return the daemon state, or None when no live daemon owns it."""
     try:
-        state = json.loads(STATE_FILE.read_text())
-        os.kill(state["pid"], 0)
+        loaded = parse_object(STATE_FILE.read_text())
+        pid = loaded["pid"]
+        if not isinstance(pid, int):
+            return None
+        os.kill(pid, 0)
     except (OSError, ValueError, KeyError):
         return None
+    state = cast(State, loaded)
     try:
         state["deadline"] = float(DEADLINE_FILE.read_text())
     except (OSError, ValueError):
@@ -143,13 +181,13 @@ def read_state():
     return state
 
 
-def endpoint(state):
+def endpoint(state: State) -> str:
     return f"http://127.0.0.1:{state['port']}"
 
 
 # --- minimal RFC 6455 WebSocket framing ------------------------------------
 
-def mask_bytes(data, key):
+def mask_bytes(data: bytes, key: bytes) -> bytes:
     if not data:
         return data
     n = len(data)
@@ -157,7 +195,7 @@ def mask_bytes(data, key):
     return (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
 
 
-def encode_frame(opcode, data, masked):
+def encode_frame(opcode: int, data: bytes, masked: bool) -> bytes:
     head = bytearray([0x80 | opcode])
     n = len(data)
     bit = 0x80 if masked else 0
@@ -176,11 +214,11 @@ def encode_frame(opcode, data, masked):
 
 
 class WebSocket:
-    def __init__(self, reader, writer, masked):
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, masked: bool) -> None:
         self.reader, self.writer, self.masked = reader, writer, masked
         self.closed = False
 
-    async def send(self, text):
+    async def send(self, text: str) -> None:
         if self.closed:
             return
         try:
@@ -189,9 +227,9 @@ class WebSocket:
         except (ConnectionError, RuntimeError):
             self.closed = True
 
-    async def recv(self):
+    async def recv(self) -> str | None:
         """Return the next text message, or None when the peer closed."""
-        parts = []
+        parts: list[bytes] = []
         try:
             while True:
                 b1, b2 = await self.reader.readexactly(2)
@@ -219,7 +257,7 @@ class WebSocket:
             self.closed = True
             return None
 
-    def close(self):
+    def close(self) -> None:
         if not self.closed:
             self.closed = True
             try:
@@ -229,7 +267,7 @@ class WebSocket:
                 pass
 
 
-async def ws_connect(url):
+async def ws_connect(url: str) -> WebSocket:
     parsed = urllib.parse.urlsplit(url)
     reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port or 80, limit=1 << 20)
     key = base64.b64encode(os.urandom(16)).decode()
@@ -249,12 +287,15 @@ async def ws_connect(url):
 
 # --- upstream discovery ------------------------------------------------------
 
-def upstream_url(browser, upstream):
+def upstream_url(browser: str, upstream: str | None) -> str:
     if upstream:
         if upstream.startswith(("ws://", "wss://")):
             return upstream
         with urllib.request.urlopen(upstream.rstrip("/") + "/json/version", timeout=10) as response:
-            return json.load(response)["webSocketDebuggerUrl"]
+            url = json_object(json.load(response))["webSocketDebuggerUrl"]
+        if not isinstance(url, str):
+            raise OSError("webSocketDebuggerUrl is not a string")
+        return url
     for profile in PROFILES[browser]:
         try:
             port, path = (profile / "DevToolsActivePort").read_text().split("\n")[:2]
@@ -268,25 +309,29 @@ def upstream_url(browser, upstream):
 
 # --- daemon ------------------------------------------------------------------
 
+ClientRequest = tuple[WebSocket, object]   # (client, original id)
+Pending = ClientRequest | asyncio.Future[JsonObject]
+
+
 class Proxy:
-    def __init__(self, port, upstream, browser):
+    def __init__(self, port: int, upstream: str, browser: str) -> None:
         self.port, self.upstream_target, self.browser = port, upstream, browser
         self.upstream: WebSocket | None = None
-        self.version = {}
+        self.version: JsonObject = {}
         self.next_id = 1
-        self.pending = {}          # upstream id -> (client, original id) or Future
-        self.client = None
-        self.owned = set()
+        self.pending: dict[int, Pending] = {}          # upstream id -> (client, original id) or Future
+        self.client: WebSocket | None = None
+        self.owned: set[str] = set()
         self.lock = asyncio.Lock()
         self.done = asyncio.Event()
 
-    def write_state(self, status):
+    def write_state(self, status: str) -> None:
         write_atomic(STATE_FILE, json.dumps({
             "pid": os.getpid(), "port": self.port, "status": status, "browser": self.browser,
             "product": self.version.get("product"), "upstream": self.upstream_target,
         }))
 
-    def allocate(self, owner):
+    def allocate(self, owner: Pending) -> int:
         upstream_id = self.next_id
         self.next_id += 1
         self.pending[upstream_id] = owner
@@ -298,15 +343,21 @@ class Proxy:
             raise RuntimeError("the browser connection is not open")
         return self.upstream
 
-    async def call(self, method, params=None, wait=True) -> Any:
-        future = asyncio.get_running_loop().create_future()
+    async def send_call(self, method: str, params: JsonObject | None) -> asyncio.Future[JsonObject]:
+        future: asyncio.Future[JsonObject] = asyncio.get_running_loop().create_future()
         message = {"id": self.allocate(future), "method": method, "params": params or {}}
         await self.connected().send(json.dumps(message))
-        if wait:
-            return await asyncio.wait_for(future, 15)
-        return None
+        return future
 
-    async def pump_upstream(self):
+    async def call(self, method: str, params: JsonObject | None = None) -> JsonObject:
+        """Send a browser command and return its reply."""
+        return await asyncio.wait_for(await self.send_call(method, params), 15)
+
+    async def notify(self, method: str, params: JsonObject | None = None) -> None:
+        """Send a browser command without waiting for its reply."""
+        await self.send_call(method, params)
+
+    async def pump_upstream(self) -> None:
         upstream = self.connected()
         while True:
             raw = await upstream.recv()
@@ -314,30 +365,32 @@ class Proxy:
                 audit("Browser closed the DevTools connection")
                 self.done.set()
                 return
-            message = json.loads(raw)
+            message = parse_object(raw)
             if "id" in message:
-                owner = self.pending.pop(message["id"], None)
+                message_id = message["id"]
+                owner = self.pending.pop(message_id, None) if isinstance(message_id, int) else None
                 if isinstance(owner, asyncio.Future):
                     if not owner.done():
                         owner.set_result(message)
                 elif owner and owner[0] is self.client:
                     message["id"] = owner[1]
-                    session = (message.get("result") or {}).get("sessionId")
-                    if session:
+                    session = json_object(message.get("result")).get("sessionId")
+                    if isinstance(session, str) and session:
                         self.owned.add(session)
                     await owner[0].send(json.dumps(message))
                 continue
-            method, params = message.get("method"), message.get("params") or {}
+            method, params = message.get("method"), json_object(message.get("params"))
             session = message.get("sessionId")
             if self.client is None or (session and session not in self.owned):
                 continue
-            if method == "Target.attachedToTarget":
-                self.owned.add(params.get("sessionId"))
-            elif method == "Target.detachedFromTarget":
-                self.owned.discard(params.get("sessionId"))
+            target_session = params.get("sessionId")
+            if method == "Target.attachedToTarget" and isinstance(target_session, str):
+                self.owned.add(target_session)
+            elif method == "Target.detachedFromTarget" and isinstance(target_session, str):
+                self.owned.discard(target_session)
             await self.client.send(raw)
 
-    async def serve_client(self, socket):
+    async def serve_client(self, socket: WebSocket) -> None:
         upstream = self.connected()
         self.client, self.owned = socket, set()
         audit("Client connected")
@@ -346,7 +399,7 @@ class Proxy:
                 raw = await socket.recv()
                 if raw is None:
                     return
-                message = json.loads(raw)
+                message = parse_object(raw)
                 if message.get("method") in BLOCKED_METHODS:
                     await socket.send(json.dumps({"id": message.get("id"), "error": {
                         "code": -32000, "message": f"{message['method']} is blocked by cdp-session"}}))
@@ -358,13 +411,13 @@ class Proxy:
             owned, self.owned = self.owned, set()
             if not upstream.closed:
                 for session in owned:
-                    await self.call("Target.detachFromTarget", {"sessionId": session}, wait=False)
-                await self.call("Target.setAutoAttach", {
-                    "autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}, wait=False)
-                await self.call("Target.setDiscoverTargets", {"discover": False}, wait=False)
+                    await self.notify("Target.detachFromTarget", {"sessionId": session})
+                await self.notify("Target.setAutoAttach", {
+                    "autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True})
+                await self.notify("Target.setDiscoverTargets", {"discover": False})
             audit(f"Client disconnected; detached {len(owned)} session(s)")
 
-    async def http(self, writer, status, body):
+    async def http(self, writer: asyncio.StreamWriter, status: str, body: str) -> None:
         data = body.encode()
         writer.write(
             f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
@@ -372,7 +425,7 @@ class Proxy:
         await writer.drain()
         writer.close()
 
-    async def handle(self, reader, writer):
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode(errors="replace")
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
@@ -415,26 +468,29 @@ class Proxy:
             }
             await self.http(writer, "200 OK", json.dumps(body))
         elif route in ("/json", "/json/list"):
-            targets = (await self.call("Target.getTargets"))["result"]["targetInfos"]
-            body = [{"id": t["targetId"], "type": t["type"], "title": t["title"], "url": t["url"]}
-                    for t in targets]
-            await self.http(writer, "200 OK", json.dumps(body))
+            infos = json_object((await self.call("Target.getTargets"))["result"])["targetInfos"]
+            if not isinstance(infos, list):
+                raise ValueError("Target.getTargets returned no target list")
+            targets = [json_object(t) for t in cast(list[object], infos)]
+            listing = [{"id": t["targetId"], "type": t["type"], "title": t["title"], "url": t["url"]}
+                       for t in targets]
+            await self.http(writer, "200 OK", json.dumps(listing))
         else:
             await self.http(writer, "404 Not Found", '{"error":"use /json/version"}')
 
-    async def watch_deadline(self):
+    async def watch_deadline(self) -> None:
         while not self.done.is_set():
             try:
                 deadline = float(DEADLINE_FILE.read_text())
             except (OSError, ValueError):
-                deadline = 0
+                deadline = 0.0
             if time.time() >= deadline:
                 audit("Session expired")
                 self.done.set()
                 return
             await asyncio.sleep(1)
 
-    async def run(self, duration):
+    async def run(self, duration: int) -> None:
         server = await asyncio.start_server(self.handle, "127.0.0.1", self.port, limit=1 << 20)
         self.write_state("pending")
         audit(f"Waiting for browser approval ({self.browser}, {self.upstream_target})")
@@ -451,7 +507,7 @@ class Proxy:
         stop.cancel()
         self.upstream = connect.result()
         pump = asyncio.create_task(self.pump_upstream())
-        self.version = (await self.call("Browser.getVersion"))["result"]
+        self.version = json_object((await self.call("Browser.getVersion"))["result"])
         write_atomic(DEADLINE_FILE, str(time.time() + duration))
         self.write_state("active")
         audit(f"Started {format_duration(duration)} session for {self.version.get('product')} on port {self.port}")
@@ -465,7 +521,7 @@ class Proxy:
         server.close()
 
 
-def daemon(config):
+def daemon(config: DaemonConfig) -> None:
     proxy = Proxy(config["port"], config["upstream"], config["browser"])
     loop = asyncio.new_event_loop()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -483,7 +539,7 @@ def daemon(config):
 
 # --- CLI ---------------------------------------------------------------------
 
-def print_status(state):
+def print_status(state: State) -> int:
     if state["status"] == "pending":
         print(f"cdp-session: waiting for approval in {state['browser']} (pid {state['pid']}). "
               "Approve the remote-debugging prompt; do not restart.")
@@ -493,7 +549,7 @@ def print_status(state):
     return 0
 
 
-def start(args):
+def start(args: argparse.Namespace) -> int:
     state = read_state()
     if state:
         return print_status(state)
@@ -525,7 +581,7 @@ def start(args):
     return print_status(state) if state else 1
 
 
-def start_parser(command):
+def start_parser(command: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"cdp-session {command}")
     parser.add_argument("-d", "--duration", type=parse_duration, default=DURATION,
                         required=command == "extend", help="lifetime such as 30m, 12h (default 1h)")
@@ -537,13 +593,13 @@ def start_parser(command):
     return parser
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP, end="")
         return 0
     command, rest = argv[0], argv[1:]
     if command == "_daemon":
-        daemon(json.loads(rest[0]))
+        daemon(cast(DaemonConfig, json.loads(rest[0])))
         return 0
     if command in ("start", "extend"):
         args = start_parser(command).parse_args(rest)
@@ -552,7 +608,8 @@ def main(argv):
             deadline = max(state["deadline"] or 0, time.time() + args.duration)
             write_atomic(DEADLINE_FILE, str(deadline))
             audit(f"Extended session: {format_duration(deadline - time.time())} remaining")
-            return print_status(read_state())
+            extended = read_state()
+            return print_status(extended) if extended else 1
         return start(args)
     if command == "status":
         state = read_state()

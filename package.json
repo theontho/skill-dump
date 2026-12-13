@@ -21,7 +21,7 @@
     "tools:test:hf-op": "cd tools/hf-op && python3 -m unittest -q test_hf_op",
     "tools:test:credentials": "cd tools/sudo-session && python3 -m unittest -q test_sudo_session && cd ../op-session && python3 -m unittest -q test_session_worker",
     "tools:test:install": "python3 -m unittest -q scripts/test_install.py scripts/test_usage_install.py",
-    "tools:lint": "shellcheck bin/skill-dump install.sh scripts/typecheck.sh githooks/* tools/op-session/op-session tools/op-session/session-helper tools/op-session/session-worker tools/hf-op/hf-op tools/agent-coord/e2e_elastic.sh && python3 -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py tools/agent-wait/agent-wait tools/agent-wait/*.py tools/worktree-cleanup/scripts/*.py",
+    "tools:lint": "shellcheck bin/skill-dump install.sh scripts/typecheck.sh githooks/* tools/agent-coord/e2e_elastic.sh && python3 -m py_compile tools/pr-coordinator/pr-coord tools/pr-coordinator/*.py tools/agent-wait/agent-wait tools/agent-wait/*.py tools/worktree-cleanup/scripts/*.py tools/op-session/*.py tools/hf-op/*.py tools/sudo-session/*.py tools/cdp-session/*.py",
     "tools:typecheck": "scripts/typecheck.sh",
     "tools:test:coordinator": "cd tools/pr-coordinator && python3 -m unittest discover -q",
     "tools:test:go": "if command -v go >/dev/null 2>&1; then cd tools/agent-coord && go vet ./... && go test ./...; else echo 'skipping Go tests (no go on PATH)'; fi"

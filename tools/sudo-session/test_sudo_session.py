@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Generator
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -17,23 +18,29 @@ import sudo_session as session
 REAL_POPEN = subprocess.Popen
 
 
+def which_without_ghostty(name: str) -> str | None:
+    return None if name == "ghostty" else f"/usr/bin/{name}"
+
+
 class SessionTests(unittest.TestCase):
     @contextlib.contextmanager
-    def broker(self, duration: float = 60):
+    def broker(self, duration: float = 60) -> Generator[Path, None, None]:
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             runtime = Path(directory).resolve() / "runtime"
-            errors = []
+            errors: list[Exception] = []
 
-            def run_sudo(args, **kwargs):
+            def run_sudo(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
                 self.assertEqual(args[0], session.SUDO)
                 self.assertIn(args[1:], (["-v"], ["-n", "-v"], ["-k"]))
                 return subprocess.CompletedProcess(args, 0)
 
-            def launch(args, **kwargs):
+            def launch(
+                args: list[str], *, cwd: str, stdin: int, stdout: int, stderr: int,
+            ) -> subprocess.Popen[bytes]:
                 self.assertEqual(args[:3], [session.SUDO, "-n", "--"])
-                return REAL_POPEN(args[3:], **kwargs)
+                return REAL_POPEN(args[3:], cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr)
 
-            def worker():
+            def worker() -> None:
                 try:
                     session.serve()
                 except Exception as error:
@@ -104,13 +111,13 @@ class SessionTests(unittest.TestCase):
         with self.broker():
             reply = session.request({"action": "exec", "args": "not an argument array"})
             self.assertEqual(reply["code"], 1)
-            self.assertIn("Invalid command", reply["error"])
+            self.assertIn("Invalid command", reply.get("error", ""))
             with open(os.devnull, "r+b") as stream:
                 reply = session.request({
                     "action": "exec", "args": ["true"], "cwd": "/nonexistent-sudo-session-test",
                 }, [stream.fileno()] * 3)
             self.assertEqual(reply["code"], 1)
-            self.assertIn("No such file", reply["error"])
+            self.assertIn("No such file", reply.get("error", ""))
             self.assertEqual(session.request({"action": "status"})["code"], 0)
 
     def test_expiry_closes_socket_and_invalidates_credential(self):
@@ -119,10 +126,9 @@ class SessionTests(unittest.TestCase):
             while session.ADDRESS.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertFalse(session.ADDRESS.exists())
-            self.assertIn(
-                call([session.SUDO, "-k"], check=True),
-                session.subprocess.run.call_args_list,
-            )
+            run = session.subprocess.run
+            assert isinstance(run, Mock)
+            self.assertIn(call([session.SUDO, "-k"], check=True), run.call_args_list)
             with self.assertRaises(FileNotFoundError):
                 session.request({"action": "status"})
 
@@ -130,16 +136,18 @@ class SessionTests(unittest.TestCase):
         with self.broker(duration=0.2):
             reply = session.request({"action": "extend", "duration": session.parse_duration("12h")})
             self.assertEqual(reply["code"], 0)
-            self.assertGreaterEqual(reply["remaining"], 43199)
-            self.assertLessEqual(reply["remaining"], 43200)
+            self.assertGreaterEqual(session.remaining(reply), 43199)
+            self.assertLessEqual(session.remaining(reply), 43200)
             time.sleep(0.3)
             reply = session.request({"action": "extend", "duration": 60})
             self.assertEqual(reply["code"], 0)
-            self.assertGreaterEqual(reply["remaining"], 43199)
-            self.assertGreaterEqual(session.request({"action": "status"})["remaining"], 43199)
+            self.assertGreaterEqual(session.remaining(reply), 43199)
+            self.assertGreaterEqual(session.remaining(session.request({"action": "status"})), 43199)
+            audit = session.audit
+            assert isinstance(audit, Mock)
             self.assertTrue(any(
                 "Extended authenticated terminal session" in call.args[0]
-                for call in session.audit.call_args_list
+                for call in audit.call_args_list
             ))
 
     def test_extension_rejects_invalid_duration_and_revoked_credential(self):
@@ -148,14 +156,14 @@ class SessionTests(unittest.TestCase):
                 with self.subTest(duration=duration):
                     reply = session.request({"action": "extend", "duration": duration})
                     self.assertEqual(reply["code"], 1)
-                    self.assertIn("Invalid extension duration", reply["error"])
+                    self.assertIn("Invalid extension duration", reply.get("error", ""))
             with patch.object(
                 session.subprocess, "run",
                 return_value=subprocess.CompletedProcess([], 1),
             ):
                 reply = session.request({"action": "extend", "duration": 43200})
             self.assertEqual(reply["code"], 1)
-            self.assertIn("no longer valid", reply["error"])
+            self.assertIn("no longer valid", reply.get("error", ""))
 
     def test_duration_units_validation_and_startup_propagation(self):
         for text, seconds in (("90s", 90), ("30m", 1800), ("12h", 43200), ("1d", 86400), ("60", 60)):
@@ -281,7 +289,7 @@ class SessionTests(unittest.TestCase):
         with (patch.object(session.sys, "platform", "linux"),
               patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=True),
               patch.object(session.shutil, "which",
-                           side_effect=lambda name: None if name == "ghostty" else f"/usr/bin/{name}"),
+                           side_effect=which_without_ghostty),
               patch.object(session.subprocess, "run",
                            return_value=subprocess.CompletedProcess([], 0)) as run):
             self.assertTrue(session.launch_terminal(43200))
@@ -320,9 +328,9 @@ class SessionTests(unittest.TestCase):
             with session.socket.socket(session.socket.AF_UNIX, session.socket.SOCK_SEQPACKET) as server:
                 server.bind(str(address))
                 server.listen(1)
-                requests = []
+                requests: list[object] = []
 
-                def legacy():
+                def legacy() -> None:
                     connection, _ = server.accept()
                     with connection:
                         requests.append(session.json.loads(connection.recv(65536)))
@@ -338,9 +346,9 @@ class SessionTests(unittest.TestCase):
 
     def test_stop_remains_responsive_during_command_and_allows_it_to_finish(self):
         with self.broker():
-            replies = []
+            replies: list[session.Reply] = []
             with open(os.devnull, "r+b") as stream:
-                def run():
+                def run() -> None:
                     replies.append(session.request({
                         "action": "exec", "args": [sys.executable, "-c", "import time; time.sleep(0.5)"],
                         "cwd": os.getcwd(),

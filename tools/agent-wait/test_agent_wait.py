@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any, Callable, TypedDict, cast
 
 TOOLS = Path(__file__).resolve().parents[1]
 WAIT = TOOLS / "agent-wait/agent-wait"
@@ -18,34 +19,39 @@ LINUX = sys.platform.startswith("linux")
 WINDOWS = sys.platform == "win32"
 
 
-_COORD = None
+_coord: Path | None = None
 
 
-def coord_binary():
+class HistoryEvent(TypedDict):
+    event: str
+    why: str
+
+
+def coord_binary() -> Path:
     """Build the Go agent-coord once per test run."""
-    global _COORD
-    if _COORD is None:
+    global _coord
+    if _coord is None:
         if not shutil.which("go"):
             raise unittest.SkipTest("go is needed to build agent-coord")
         out = Path(tempfile.mkdtemp(prefix="agent-coord-"))
-        _COORD = out / "agent-coord"
+        _coord = out / "agent-coord"
         subprocess.run(
-            ["go", "build", "-o", str(_COORD), "."],
+            ["go", "build", "-o", str(_coord), "."],
             cwd=COORD_SRC,
             env={**os.environ, "CGO_ENABLED": "0"},
             check=True,
             timeout=300,
         )
-    return _COORD
+    return _coord
 
 
-def tearDownModule():
-    if _COORD is not None:
-        shutil.rmtree(_COORD.parent, ignore_errors=True)
+def tearDownModule() -> None:
+    if _coord is not None:
+        shutil.rmtree(_coord.parent, ignore_errors=True)
 
 
 class WaitTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         scratch = TOOLS.parent / "out"
         scratch.mkdir(exist_ok=True)
         tmp = tempfile.TemporaryDirectory(dir=scratch)
@@ -54,8 +60,8 @@ class WaitTest(unittest.TestCase):
         self.env = {
             **os.environ,
             "PATH": f"{self.root}{os.pathsep}{os.defpath}",
-            "AGENT_COORD_RUNTIME_DIR": str(self.root / "runtime"),
-            "AGENT_COORD_STATE_DIR": str(self.root / "state"),
+            "AGENT_coord_RUNTIME_DIR": str(self.root / "runtime"),
+            "AGENT_coord_STATE_DIR": str(self.root / "state"),
         }
         if WINDOWS:
             # The gh.exe fixture is a copy of the native Python executable.
@@ -71,13 +77,13 @@ class WaitTest(unittest.TestCase):
             self.spawn([str(coord), "serve"], stdout=log, stderr=log)
             self.until(lambda: (self.root / "runtime/sock").exists())
 
-    def spawn(self, argv, **options):
+    def spawn(self, argv: list[str], **options: Any) -> subprocess.Popen[str]:
         proc = subprocess.Popen(argv, cwd=self.root, env=self.env, text=True, **options)
         self.addCleanup(self.stop, proc)
         return proc
 
     @staticmethod
-    def stop(proc):
+    def stop(proc: subprocess.Popen[str]) -> None:
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -86,14 +92,14 @@ class WaitTest(unittest.TestCase):
                 proc.kill()
         proc.communicate(timeout=3)
 
-    def until(self, predicate, *, timeout=5):
+    def until(self, predicate: Callable[[], object], *, timeout: float = 5) -> None:
         deadline = time.monotonic() + timeout
         while not predicate():
             if time.monotonic() >= deadline:
                 self.fail("condition did not occur")
             time.sleep(0.025)
 
-    def stub(self, name, body):
+    def stub(self, name: str, body: str) -> None:
         source = f"#!{sys.executable}\nimport json, os, sys, time\nfrom pathlib import Path\n{body}"
         if WINDOWS:
             shutil.copy2(sys.executable, self.root / f"{name}.exe")
@@ -104,11 +110,11 @@ class WaitTest(unittest.TestCase):
             path.write_text(source)
             path.chmod(0o755)
 
-    def assert_pid_exited(self, pid):
+    def assert_pid_exited(self, pid: int) -> None:
         # os.kill(pid, 0) is a terminating operation on Windows.
         self.result(self.watcher("pid", str(pid), timeout="1s"), 0, f"exited pid={pid}")
 
-    def coord(self, *args):
+    def coord(self, *args: str) -> str:
         return subprocess.check_output(
             [str(coord_binary()), *args],
             cwd=self.root,
@@ -117,13 +123,19 @@ class WaitTest(unittest.TestCase):
             timeout=3,
         )
 
-    def history(self):
+    def history(self) -> list[HistoryEvent]:
         return [
-            json.loads(line) for line in self.coord("history", "--json").splitlines()
+            cast(HistoryEvent, json.loads(line)) for line in self.coord("history", "--json").splitlines()
         ]
 
-    def watcher(self, *args, timeout="4s", owner=None, notify=False):
-        argv = [sys.executable, WAIT, "--timeout", timeout, "--interval", "0.05s"]
+    def watcher(
+        self,
+        *args: str,
+        timeout: str = "4s",
+        owner: int | None = None,
+        notify: bool = False,
+    ) -> subprocess.Popen[str]:
+        argv = [sys.executable, str(WAIT), "--timeout", timeout, "--interval", "0.05s"]
         if owner is not None:
             argv.extend(["--owner-pid", str(owner)])
         if notify:
@@ -132,7 +144,7 @@ class WaitTest(unittest.TestCase):
             [*argv, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
 
-    def result(self, proc, code, suffix):
+    def result(self, proc: subprocess.Popen[str], code: int, suffix: str) -> str:
         out, err = proc.communicate(timeout=6)
         self.assertEqual(proc.returncode, code, (out, err))
         self.assertEqual(len(out.splitlines()), 1, out)
@@ -140,7 +152,7 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(err, "")
         return out.strip()
 
-    def test_file_watch_is_listed_and_notifies_without_allocating_compute(self):
+    def test_file_watch_is_listed_and_notifies_without_allocating_compute(self) -> None:
         proc = self.watcher("file", "done", notify=LINUX)
         if LINUX:
             before = json.loads(self.coord("status", "--json"))
@@ -154,23 +166,23 @@ class WaitTest(unittest.TestCase):
             self.assertIn(line, self.coord("--as", "test-owner", "inbox"))
             self.assertEqual(json.loads(self.coord("status", "--json"))["watchers"], [])
 
-    def test_pidfile_waits_for_pid_and_then_handles_unreaped_exit(self):
+    def test_pidfile_waits_for_pid_and_then_handles_unreaped_exit(self) -> None:
         target = self.spawn([sys.executable, "-c", "import time; time.sleep(30)"])
         proc = self.watcher("pidfile", "job.pid")
         (self.root / "job.pid").write_text(str(target.pid))
         target.terminate()
         self.result(proc, 0, f"exited pid={target.pid}")
 
-    def test_missing_pid_is_already_done(self):
+    def test_missing_pid_is_already_done(self) -> None:
         target = self.spawn([sys.executable, "-c", "pass"])
         target.wait(timeout=3)
         self.result(self.watcher("pid", str(target.pid)), 0, f"exited pid={target.pid}")
 
-    def test_missing_file_has_a_hard_deadline(self):
+    def test_missing_file_has_a_hard_deadline(self) -> None:
         proc = self.watcher("file", "not-created", timeout="0.2s")
         self.result(proc, 124, "timeout")
 
-    def test_orphan_stops_even_during_an_external_probe(self):
+    def test_orphan_stops_even_during_an_external_probe(self) -> None:
         self.stub(
             "gh", "Path('child.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n"
         )
@@ -182,7 +194,7 @@ class WaitTest(unittest.TestCase):
         self.result(proc, 125, "orphaned")
         self.assert_pid_exited(int((self.root / "child.pid").read_text()))
 
-    def test_hard_timeout_kills_a_hung_github_probe(self):
+    def test_hard_timeout_kills_a_hung_github_probe(self) -> None:
         self.stub(
             "gh",
             """
@@ -199,7 +211,7 @@ time.sleep(30)
         for pid in (self.root / "child.pid").read_text().split():
             self.assert_pid_exited(int(pid))
 
-    def test_github_run_waits_for_completion_and_preserves_failed_conclusion(self):
+    def test_github_run_waits_for_completion_and_preserves_failed_conclusion(self) -> None:
         self.stub(
             "gh",
             """
@@ -217,7 +229,7 @@ else:
             self.watcher("run", "23456789012", "-R", "owner/repo"), 1, "cancelled"
         )
 
-    def test_pr_lifecycle_and_checks(self):
+    def test_pr_lifecycle_and_checks(self) -> None:
         self.stub(
             "gh",
             """
@@ -242,7 +254,7 @@ else:
         self.assertTrue((self.root / "pending").exists())
 
     @unittest.skipIf(WINDOWS, "systemd waits are not supported on native Windows")
-    def test_systemd_distinguishes_unit_failure_from_manager_error(self):
+    def test_systemd_distinguishes_unit_failure_from_manager_error(self) -> None:
         self.stub(
             "systemctl",
             """
@@ -262,7 +274,7 @@ else:
         )
 
     @unittest.skipIf(WINDOWS, "launchd waits are not supported on native Windows")
-    def test_launchd_stops_when_job_unloads(self):
+    def test_launchd_stops_when_job_unloads(self) -> None:
         self.stub(
             "launchctl",
             """
@@ -277,7 +289,7 @@ seen.touch()
         self.result(self.watcher("launchd", "gui/501/org.example.job"), 0, "unloaded")
 
     @unittest.skipUnless(LINUX, "agent-coord ships on Linux")
-    def test_lease_wait_returns_after_existing_lease_is_released(self):
+    def test_lease_wait_returns_after_existing_lease_is_released(self) -> None:
         lease = self.coord(
             "hold",
             "--cores",
@@ -296,7 +308,7 @@ seen.touch()
         self.result(proc, 0, "ended")
 
     @unittest.skipUnless(LINUX, "agent-coord ships on Linux")
-    def test_watcher_reaping_does_not_remove_restarted_pidfile_lease(self):
+    def test_watcher_reaping_does_not_remove_restarted_pidfile_lease(self) -> None:
         argv = [sys.executable, "-c", "import time; time.sleep(30)"]
         driver, replacement = self.spawn(argv), self.spawn(argv)
         watch, owner = self.spawn(argv), self.spawn(argv)
@@ -315,7 +327,7 @@ seen.touch()
         next_pidfile.write_text(str(replacement.pid))
         next_pidfile.replace(pidfile)
 
-        def reattached():
+        def reattached() -> bool:
             snapshot = json.loads(self.coord("status", "--json"))
             return (not snapshot["watchers"] and any(
                 row["id"] == lease and row["pid"] == replacement.pid
@@ -327,7 +339,7 @@ seen.touch()
         self.coord("--as", "driver", "phase", lease, "--release", "gpu")
 
     @unittest.skipUnless(LINUX, "agent-coord ships on Linux")
-    def test_coordinator_reaps_an_expired_watcher_that_ignores_term(self):
+    def test_coordinator_reaps_an_expired_watcher_that_ignores_term(self) -> None:
         proc = self.spawn(
             [
                 sys.executable,
@@ -362,7 +374,7 @@ seen.touch()
         )
 
     @unittest.skipUnless(LINUX, "agent-coord ships on Linux")
-    def test_coordinator_detects_owner_death_independent_of_helper(self):
+    def test_coordinator_detects_owner_death_independent_of_helper(self) -> None:
         argv = [sys.executable, "-c", "import time; time.sleep(30)"]
         proc, owner = self.spawn(argv), self.spawn(argv)
         self.coord(

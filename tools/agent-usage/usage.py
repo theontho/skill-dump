@@ -5,10 +5,22 @@ import math
 import re
 import subprocess
 from collections import Counter, defaultdict
-from datetime import UTC, datetime, timedelta
-from typing import Any
+from collections.abc import Iterable, Mapping
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from typing import Literal, NotRequired, TypedDict
 
-COUNTS = (
+from sources import UsageRecord
+
+CountKey = Literal[
+    "calls",
+    "session_records",
+    "prompt_uncached",
+    "prompt_cached",
+    "cache_write",
+    "output",
+    "reasoning",
+]
+COUNTS: tuple[CountKey, ...] = (
     "calls",
     "session_records",
     "prompt_uncached",
@@ -19,12 +31,87 @@ COUNTS = (
 )
 
 
-def canonical_model(model):
+class Rates(TypedDict):
+    as_of: str
+    models: dict[str, list[float]]
+
+
+class Tally(TypedDict):
+    """The summable part of an agent row or a repository summary."""
+
+    calls: int
+    session_records: int
+    prompt_uncached: int
+    prompt_cached: int
+    cache_write: int
+    output: int
+    reasoning: int
+    prompt_histogram: dict[str, int]
+    estimated_usd_known: float
+    unpriced_records: int
+
+
+class Summary(Tally):
+    prompt_mean: float | None
+    prompt_p90: int | None
+    estimated_usd: float | None
+
+
+class AgentRow(Summary):
+    repository: str
+    source: str
+    agent: str
+    role: str
+    model: str
+
+
+class RepositorySummary(Summary):
+    merged_prs: int | None
+    tokens_per_merged_pr: float | None
+
+
+class DailyDocument(TypedDict):
+    schema_version: int
+    day: str
+    machine: str
+    timezone: str
+    collected_at: str
+    rates_as_of: str
+    repositories: dict[str, RepositorySummary]
+    agents: list[AgentRow]
+    limitations: list[str]
+
+
+class PageInfo(TypedDict):
+    hasNextPage: bool
+    endCursor: str | None
+
+
+class PullRequestNode(TypedDict, total=False):
+    mergedAt: str | None
+
+
+class SearchResult(TypedDict):
+    issueCount: int
+    pageInfo: PageInfo
+    nodes: list[PullRequestNode | None]
+
+
+class SearchData(TypedDict):
+    search: SearchResult
+
+
+class GraphQLResponse(TypedDict):
+    data: SearchData
+    errors: NotRequired[list[object]]
+
+
+def canonical_model(model: str) -> str:
     model = re.sub(r"(claude-(?:opus|sonnet|haiku)-\d+)-(\d+)", r"\1.\2", model)
     return re.sub(r"-\d{8}$", "", model)
 
 
-def estimate(record, rates):
+def estimate(record: UsageRecord, rates: Rates) -> float | None:
     model = canonical_model(record["model"])
     rate = rates["models"].get(model)
     if rate is None:
@@ -54,38 +141,53 @@ def estimate(record, rates):
     ) / 1_000_000
 
 
-def summarize(rows):
-    totals: dict[str, Any] = {
-        key: sum(row.get(key, 0) for row in rows) for key in COUNTS
-    }
+def summarize(rows: Iterable[Tally]) -> Summary:
+    rows = list(rows)
+
+    def total(key: CountKey) -> int:
+        return sum(row.get(key, 0) for row in rows)
+
     sizes: Counter[str] = Counter()
     for row in rows:
         sizes.update(row.get("prompt_histogram", {}))
     count = sum(sizes.values())
-    totals["prompt_mean"] = (
+    prompt_mean = (
         sum(int(size) * n for size, n in sizes.items()) / count if count else None
     )
     rank = math.ceil(count * 0.9)
     cumulative = 0
-    totals["prompt_p90"] = None
+    prompt_p90 = None
     for size, n in sorted(sizes.items(), key=lambda item: int(item[0])):
         cumulative += n
         if cumulative >= rank:
-            totals["prompt_p90"] = int(size)
+            prompt_p90 = int(size)
             break
-    totals["estimated_usd_known"] = sum(
-        row.get("estimated_usd_known", 0) for row in rows
-    )
-    totals["unpriced_records"] = sum(row.get("unpriced_records", 0) for row in rows)
-    totals["estimated_usd"] = (
-        None if totals["unpriced_records"] else totals["estimated_usd_known"]
-    )
-    totals["prompt_histogram"] = dict(sizes)
-    return totals
+    estimated_usd_known = sum(row.get("estimated_usd_known", 0) for row in rows)
+    unpriced_records = sum(row.get("unpriced_records", 0) for row in rows)
+    # Key order matches the daily JSON written before these were typed.
+    return {
+        "calls": total("calls"),
+        "session_records": total("session_records"),
+        "prompt_uncached": total("prompt_uncached"),
+        "prompt_cached": total("prompt_cached"),
+        "cache_write": total("cache_write"),
+        "output": total("output"),
+        "reasoning": total("reasoning"),
+        "prompt_mean": prompt_mean,
+        "prompt_p90": prompt_p90,
+        "estimated_usd_known": estimated_usd_known,
+        "unpriced_records": unpriced_records,
+        "estimated_usd": None if unpriced_records else estimated_usd_known,
+        "prompt_histogram": dict(sizes),
+    }
 
 
-def aggregate(records, start, end, zone, rates):
-    groups = defaultdict(list)
+def aggregate(
+    records: Iterable[UsageRecord], start: date, end: date, zone: tzinfo, rates: Rates
+) -> dict[str, list[AgentRow]]:
+    groups: defaultdict[tuple[str, str, str, str, str, str], list[UsageRecord]] = (
+        defaultdict(list)
+    )
     for record in records:
         if not record["timestamp"]:
             continue
@@ -104,36 +206,63 @@ def aggregate(records, start, end, zone, rates):
             canonical_model(record["model"]),
         )
         groups[key].append(record)
-    days = defaultdict(list)
+    days: defaultdict[str, list[AgentRow]] = defaultdict(list)
     for (day, repo, source, agent, role, model), items in sorted(groups.items()):
-        row = {
-            "repository": repo,
-            "source": source,
-            "agent": agent,
-            "role": role,
-            "model": model,
-        }
-        row.update({key: sum(item[key] for item in items) for key in COUNTS})
-        row["prompt_histogram"] = dict(
-            Counter(
-                str(item["prompt_uncached"] + item["prompt_cached"])
-                for item in items
-                if item["calls"]
-            )
-        )
+
+        def total(key: CountKey) -> int:
+            return sum(item[key] for item in items)
+
         costs = [estimate(item, rates) for item in items]
-        row["unpriced_records"] = sum(cost is None for cost in costs)
-        row["estimated_usd_known"] = sum(cost for cost in costs if cost is not None)
-        row.update(summarize([row]))
-        days[day].append(row)
+        tally: Tally = {
+            "calls": total("calls"),
+            "session_records": total("session_records"),
+            "prompt_uncached": total("prompt_uncached"),
+            "prompt_cached": total("prompt_cached"),
+            "cache_write": total("cache_write"),
+            "output": total("output"),
+            "reasoning": total("reasoning"),
+            "prompt_histogram": dict(
+                Counter(
+                    str(item["prompt_uncached"] + item["prompt_cached"])
+                    for item in items
+                    if item["calls"]
+                )
+            ),
+            "unpriced_records": sum(cost is None for cost in costs),
+            "estimated_usd_known": sum(cost for cost in costs if cost is not None),
+        }
+        summary = summarize([tally])
+        # Key order matches the daily JSON written before these were typed.
+        days[day].append(
+            {
+                "repository": repo,
+                "source": source,
+                "agent": agent,
+                "role": role,
+                "model": model,
+                "calls": summary["calls"],
+                "session_records": summary["session_records"],
+                "prompt_uncached": summary["prompt_uncached"],
+                "prompt_cached": summary["prompt_cached"],
+                "cache_write": summary["cache_write"],
+                "output": summary["output"],
+                "reasoning": summary["reasoning"],
+                "prompt_histogram": summary["prompt_histogram"],
+                "unpriced_records": summary["unpriced_records"],
+                "estimated_usd_known": summary["estimated_usd_known"],
+                "prompt_mean": summary["prompt_mean"],
+                "prompt_p90": summary["prompt_p90"],
+                "estimated_usd": summary["estimated_usd"],
+            }
+        )
     return days
 
 
-def gh(*arguments):
+def gh(*arguments: str) -> str:
     return subprocess.check_output(["gh", *arguments], text=True, timeout=120)
 
 
-def merged_counts(repo, start, end, zone):
+def merged_counts(repo: str, start: date, end: date, zone: tzinfo) -> Counter[str]:
     # Search in UTC with a one-day margin, then bucket mergedAt in the same zone
     # as usage. Fetch metadata only, never titles, bodies, or comments.
     search = (
@@ -152,15 +281,16 @@ def merged_counts(repo, start, end, zone):
         args = ["api", "graphql", "-f", f"query={query}", "-f", f"search={search}"]
         if cursor:
             args += ["-f", f"cursor={cursor}"]
-        payload = json.loads(gh(*args))
+        payload: GraphQLResponse = json.loads(gh(*args))
         if payload.get("errors"):
             raise ValueError("GitHub merged-PR query failed")
         result = payload["data"]["search"]
         if result["issueCount"] > 1000:
             raise ValueError("merged-PR search exceeds GitHub's 1000-result limit")
         for node in result["nodes"]:
-            if node and node.get("mergedAt"):
-                day = datetime.fromisoformat(node["mergedAt"]).astimezone(zone).date()
+            merged_at = node.get("mergedAt") if node else None
+            if merged_at:
+                day = datetime.fromisoformat(merged_at).astimezone(zone).date()
                 if start <= day <= end:
                     counts[day.isoformat()] += 1
         if not result["pageInfo"]["hasNextPage"]:
@@ -169,17 +299,28 @@ def merged_counts(repo, start, end, zone):
     return counts
 
 
-def document(day, machine, zone, rows, repositories, merges, rates):
-    repos = {}
+def document(
+    day: str,
+    machine: str,
+    zone: tzinfo,
+    rows: list[AgentRow],
+    repositories: list[str],
+    merges: Mapping[str, Counter[str] | None],
+    rates: Rates,
+) -> DailyDocument:
+    repos: dict[str, RepositorySummary] = {}
     for repo in repositories:
         summary = summarize([row for row in rows if row["repository"] == repo])
-        merged = merges[repo].get(day, 0) if merges[repo] is not None else None
+        counts = merges[repo]
+        merged = counts.get(day, 0) if counts is not None else None
         total = (
             summary["prompt_uncached"] + summary["prompt_cached"] + summary["output"]
         )
-        summary["merged_prs"] = merged
-        summary["tokens_per_merged_pr"] = total / merged if merged else None
-        repos[repo] = summary
+        repos[repo] = {
+            **summary,
+            "merged_prs": merged,
+            "tokens_per_merged_pr": total / merged if merged else None,
+        }
     return {
         "schema_version": 1,
         "day": day,
