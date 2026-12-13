@@ -1,10 +1,12 @@
 # Adopt skill-dump on a computer
 
 skill-dump (github.com/theontho/skill-dump) installs shared agent tooling on every computer:
-`tools/<name>/` programs are linked into `~/.local/bin`, their systemd user units are installed, `skills/` are linked into
+`tools/<name>/` programs (its own and those of the tool sources in `sources.conf`, such as
+[agent-coord](https://github.com/theontho/agent-coord), cloned to `~/.local/share/<name>`) are linked into
+`~/.local/bin`, their systemd user units are installed, `skills/` are linked into
 `~/.agents/skills` and `~/.claude/skills`, and a managed block of usage notes is written into each agent's global
 instruction file. Git hooks in the installed clone reinstall after every `git pull` or checkout there; `skill-dump update` pulls
-(fast-forward only) and reinstalls. There is no background update service.
+the clone and every source checkout (fast-forward only) and reinstalls. There is no background update service.
 
 Adopting it on a computer has two goals:
 
@@ -15,9 +17,11 @@ Adopting it on a computer has two goals:
 
 ## Ground rules
 
-- The installed clone (`~/.local/share/skill-dump`) is a deployment. Never edit it, `~/.local/bin` links, rendered unit
+- The installed clones (`~/.local/share/skill-dump` and the sources beside it, such as `~/.local/share/agent-coord`)
+  are deployments. Never edit them, `~/.local/bin` links, rendered unit
   files or the managed instruction blocks; `skill-dump update` won't pull while the clone has local changes. Make changes in a separate dev
-  checkout (for example `~/src/skill-dump`).
+  checkout (for example `~/src/skill-dump`, or `~/src/agent-coord` for agent-coord and pr-coord, which live in
+  github.com/theontho/agent-coord).
 - Commit improvements, but **do not push without the user's approval**. Every computer gets `main` the next time it syncs.
 - Move rather than copy-and-keep: once something is in the repo and installed, delete the old copy. Don't leave
   compatibility symlinks. Back up configuration before deleting it.
@@ -28,7 +32,8 @@ Adopting it on a computer has two goals:
 Record what you find. Change nothing yet.
 
 - Platform: `uname -s` (MINGW/MSYS/CYGWIN means Windows: see the README's Windows section), `uname -n`, whether a systemd user session works (`systemctl --user show-environment`), and
-  which of `python3 tmux mise sudo git` exist. Compare with each tool's `REQUIRES`/`OS` in `tools/*/tool.conf`.
+  which of `python3 tmux mise sudo git` exist. Compare with each tool's `REQUIRES`/`OS` in `tools/*/tool.conf`
+  (here and in each source repository).
 - Existing copies: `type -a skill-dump agent-coord sudo-session op-session`. List `~/.local/bin`,
   `~/.local/libexec`, `~/.config/systemd/user/` and `~/Library/LaunchAgents/`. Follow wrappers to their real
   sources (for example `exec python3 /some/dir/tool.py`), which may live in a project folder.
@@ -44,7 +49,8 @@ Record what you find. Change nothing yet.
 
 ## 2. Compare each local copy with the repo
 
-For each tool, `diff` the local source against `tools/<name>/` and classify it:
+For each tool, `diff` the local source against `tools/<name>/` (in skill-dump, or in the source repository it
+comes from) and classify it:
 
 | Finding | Action |
 | --- | --- |
@@ -60,7 +66,8 @@ When the two versions differ in behavior, keep both behaviors where possible. As
 
 Work in the dev checkout:
 
-- Port features and fixes into `tools/<name>/` and add focused tests to the tool's existing test file.
+- Port features and fixes into `tools/<name>/` of the repository the tool comes from (agent-coord and pr-coord:
+  github.com/theontho/agent-coord) and add focused tests to the tool's existing test file.
 - Generalize as you port. No hard-coded users, hosts or home paths: use `{{HOME}}`, `{{USER}}`, `{{HOST}}` and
   `{{SKILL_DUMP_HOME}}` in units and `agents.md`, and environment variables or runtime detection in code.
 - Platform support: widen `OS`/`REQUIRES` in `tool.conf` only when the tool really works there. Keep scripts portable:
@@ -106,8 +113,9 @@ Work in the dev checkout:
 ## 5. Verify
 
 - `skill-dump status`: correct commit, tools installed, and `hooks: reinstall on git pull/checkout`.
+- `skill-dump status` lists each source with its commit (for example `agent-coord` at `~/.local/share/agent-coord`).
 - `systemctl --user is-active agent-coord` (only if installed). Unit
-  `ExecStart` lines point into `~/.local/share/skill-dump`.
+  `ExecStart` lines point into `~/.local/bin`, `~/.local/share/skill-dump` or a source checkout.
 - Each command works: `agent-coord status` still shows its earlier leases, `sudo-session status` and `op-session status`.
 - Each instruction file contains exactly one skill-dump block and no duplicated old sections. Skills are linked.
 - `skill-dump update` reports `up to date`.

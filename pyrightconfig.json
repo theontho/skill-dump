@@ -7,9 +7,7 @@
   "reportPossiblyUnboundVariable": "error",
   "include": ["tools"],
   "exclude": [
-    "tools/agent-coord",
     "tools/agent-usage",
-    "tools/pr-coordinator",
     "tools/worktree-cleanup",
     "**/__pycache__",
     "**/node_modules"

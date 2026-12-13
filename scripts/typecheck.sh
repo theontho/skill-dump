@@ -6,7 +6,7 @@
 # the tools that run on Python 3.10, and tools that need 3.11 or Linux have their
 # own pyrightconfig.json. Cross-platform tools are checked for Linux and macOS.
 # Pyright only collects *.py files, so extensionless Python entry points are
-# named explicitly. tools/agent-coord is not checked here.
+# named explicitly.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 pyright=node_modules/.bin/pyright
@@ -20,8 +20,6 @@ check() {
 
 for platform in Linux Darwin; do
   check --pythonplatform "$platform" tools tools/agent-wait/agent-wait
-  check --pythonplatform "$platform" -p tools/pr-coordinator \
-    tools/pr-coordinator tools/pr-coordinator/pr-coord
   check --pythonplatform "$platform" -p tools/agent-usage \
     tools/agent-usage tools/agent-usage/agent-usage
 done

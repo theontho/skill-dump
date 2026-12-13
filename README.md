@@ -9,8 +9,11 @@ curl -fsSL https://raw.githubusercontent.com/theontho/skill-dump/main/install.sh
 
 This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install`, which:
 
-- links each tool in `tools/` into `~/.local/bin` and installs its systemd user units;
-- links every skill in `skills/` into `~/.agents/skills` and `~/.claude/skills`;
+- clones each tool source listed in [`sources.conf`](sources.conf) beside it (today
+  [`theontho/agent-coord`](https://github.com/theontho/agent-coord) at `~/.local/share/agent-coord`; see
+  [Tool sources](#tool-sources));
+- links each tool in `tools/` (its own and the sources') into `~/.local/bin` and installs its systemd user units;
+- links every skill in `skills/` (its own and the sources') into `~/.agents/skills` and `~/.claude/skills`;
 - links each Pi extension in `pi-extensions/` into `~/.pi/agent/extensions` when Pi is installed
   (`compact-tool-output.ts`: compact tool rows; Ctrl+O expands them);
 - writes a managed block of usage notes for the installed tools into the agents' global instruction files
@@ -19,20 +22,24 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
   `agents/shell-commands.md` (how to write `rm` commands that agent permission checks can resolve)
   and `agents/hosts/<hostname>.md` when one exists for that computer;
 - sets git hooks in the clone (`core.hooksPath=githooks`), so every `git pull` or checkout there reinstalls. Hooks in other checkouts of the repository (a `git worktree` or a second clone) do nothing, so working on skill-dump never repoints your install; run `skill-dump install` in a checkout by hand to install from it.
-  There is no background update service: sync a computer with `skill-dump update` (or `git pull` in the clone).
+  There is no background update service: sync a computer with `skill-dump update`, which also fast-forwards the
+  source checkouts (`git pull` in the clone reinstalls but leaves the sources where they are).
   Services whose tool changed are restarted.
 
 | Tool | What it does | Needs |
 | --- | --- | --- |
-| [`agent-coord`](tools/agent-coord/README.md) | Linux agent RAM ceilings, CPU/RAM/disk leases, locks and messages | Linux (systemd), macOS or Windows; a prebuilt Go binary (no Python) |
+| [`agent-coord`](https://github.com/theontho/agent-coord/blob/main/tools/agent-coord/README.md) | Linux agent RAM ceilings, CPU/RAM/disk leases, locks and messages | Linux (systemd), macOS or Windows; a prebuilt Go binary (no Python) |
 | [`agent-wait`](tools/agent-wait/README.md) | One-shot waits with hard expiry and optional inbox notification | Python 3 on Linux, macOS or Windows; agent-coord on Linux |
-| [`pr-coord`](tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
+| [`pr-coord`](https://github.com/theontho/agent-coord/blob/main/tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
 | [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
 | `sudo-session` | Share a time-limited, audited sudo credential with fresh agent shells | macOS/Linux, python3, tmux, sudo |
 | `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux, python3, tmux, op |
 | [`cdp-session`](tools/cdp-session/README.md) | Share one approved browser DevTools (CDP) connection with fresh agent shells | macOS/Linux, python3, a Chromium browser |
 | `hf-op` | Hugging Face token routing through op-session or an existing hf login | python3 |
 | [`agent-usage`](tools/agent-usage/README.md) | Counts-only daily agent tokens, API-rate estimates and weekly tokens per merged PR | Python 3.11+, gh for PR counts |
+
+`agent-coord` and `pr-coord` (and the `pr-coordinator` skill) come from the
+[agent-coord](https://github.com/theontho/agent-coord) tool source; the rest live in this repository.
 
 ### Windows
 
@@ -42,7 +49,7 @@ Run the same installer from Git Bash or MSYS2 (Developer Mode on, so `ln -s` mak
 curl -fsSL https://raw.githubusercontent.com/theontho/skill-dump/main/install.sh | bash
 ```
 
-Only tools whose `OS` lists `Windows` install there (today: `agent-coord`, installed as the prebuilt
+Only tools whose `OS` lists `Windows` install there (today: `agent-coord` from its tool source, installed as the prebuilt
 `~/.local/bin/agent-coord.exe`; put that directory on the user PATH). Each script command gets a `sh`
 launcher and a `.cmd` launcher there, both naming a real Python 3.10+ interpreter: `SKILL_DUMP_PYTHON`, else `uv python find`, else `py -3`, else a `python3`/`python` that is not
 the Microsoft Store stub. There are no systemd units; `agent-coord` starts at logon (an HKCU Run entry) and on
@@ -67,8 +74,9 @@ The credential helpers share one implementation per tool across macOS and Linux:
 pending approval is preserved, and grants default to one hour. Sudo retains
 command streams, working directories and active-session extension; 1Password
 keepalives use the authorized foreground TTY. Run `npm run tools:test:credentials`
-on either platform; `npm run tools:test` runs agent-coord's Go tests (`go test ./...` in
-`tools/agent-coord`) when Go is installed.
+on either platform. agent-coord's and pr-coord's tests live in their own repository.
+`agent-wait`'s Linux service tests need an agent-coord binary: they use `AGENT_COORD_BIN`, else build
+`AGENT_COORD_SRC` or the source checkout beside this one (`../agent-coord`) with Go, else skip.
 
 ### Adopting it on a computer that already has these tools
 
@@ -93,18 +101,41 @@ INSTALL_ONLY=yes                       # optional; install units without enablin
 PLISTS="com.example.job.plist"          # optional macOS LaunchAgents; with RESTART_ON_CHANGE, (re)loaded when they or the tool change
 ```
 
-Unit files may use `{{SKILL_DUMP_HOME}}`, `{{HOME}}`, `{{USER}}`, `{{HOST}}` and `{{BIN_DIR}}`.
+Unit files may use `{{SKILL_DUMP_HOME}}` (the checkout the file comes from: this one, or a tool
+source's), `{{HOME}}`, `{{USER}}`, `{{HOST}}` and `{{BIN_DIR}}`.
 
-`RELEASE_BINS` tools are Go programs. On every push to `main`, `.github/workflows/release-tools.yml`
-cross-compiles them (Linux/macOS amd64+arm64, Windows amd64) into a GitHub release tagged
-`<tool>-<source hash>` (`skill-dump release-tag TOOL`; the hash covers only `*.go` without tests,
-`go.mod` and `go.sum`). Install downloads the binary for this computer into
+`RELEASE_BINS` tools are Go programs. None live in this repository today; agent-coord's are built by its
+own repository's CI, which cross-compiles them (Linux/macOS amd64+arm64, Windows amd64) on every push to
+`main` into a GitHub release of that repository tagged `<tool>-<source hash>` (`skill-dump release-tag TOOL`;
+the hash covers only `*.go` without tests, `go.mod` and `go.sum`, and the source's release script must
+compute it the same way). Install downloads the binary for this computer from the releases of the
+repository the tool comes from (`skill-dump release-base TOOL`, derived from that checkout's `origin`) into
 `~/.local/state/skill-dump/bin/<tool>/<tag>/`, checks it against the release's `SHA256SUMS` and links it.
 Without a published release it builds with a local Go toolchain, else keeps the binary it installed last
 (and warns), so a host that pulls right after a merge picks up the new binary on its next update.
-`SKILL_DUMP_RELEASE_BASE` overrides the download location (tests use a `file://` directory). An optional `agents.md`
-is added to the agents' global instructions on computers that install the tool. Run `npm run tools:test` and
-`npm run tools:lint` before pushing.
+`SKILL_DUMP_RELEASE_BASE` overrides the download location for every tool and `SKILL_DUMP_RELEASE_BASE_<SOURCE>`
+(the source's name upper-cased, `-` and `.` as `_`) for one source's tools (tests use a `file://` directory).
+An optional `agents.md` is added to the agents' global instructions on computers that install the tool.
+Run `npm run tools:test` and `npm run tools:lint` before pushing.
+
+### Tool sources
+
+A tool source is another repository with the same layout (`tools/<name>/tool.conf`, optional
+`skills/<name>/SKILL.md`), listed in [`sources.conf`](sources.conf) as a `NAME URL` line:
+
+```text
+agent-coord https://github.com/theontho/agent-coord.git
+```
+
+Install clones each one to `NAME` beside the skill-dump checkout (`~/.local/share/agent-coord`;
+`SKILL_DUMP_SOURCES_DIR` moves them, `SKILL_DUMP_SOURCES_CONF` replaces the list) and installs its tools,
+units, `agents.md` notes and skills exactly like this repository's own; `--only`/`--skip` take their names
+too. `skill-dump update` fast-forwards each source checkout under the same rules as this one (no local changes,
+fast-forward only) and logs the result per source; `skill-dump status` shows each source's path and commit,
+and `skill-dump list` which checkout each tool comes from. A tool or skill named like one of this repository's
+own is ignored, with a warning. If a source cannot be cloned (offline), install keeps everything the last
+install put in place and leaves the agent instructions as they are until the source is back.
+Change a source's tools in its own repository, never in the installed checkout.
 
 ## Use with agent skill CLIs
 

@@ -14,7 +14,13 @@ from typing import Any, Callable, TypedDict, cast
 
 TOOLS = Path(__file__).resolve().parents[1]
 WAIT = TOOLS / "agent-wait/agent-wait"
-COORD_SRC = TOOLS / "agent-coord"
+# agent-coord lives in github.com/theontho/agent-coord, a skill-dump tool
+# source: use AGENT_COORD_BIN, else build AGENT_COORD_SRC or the source
+# checkout beside this one (where `skill-dump install` clones it).
+COORD_SRC = Path(
+    os.environ.get("AGENT_COORD_SRC")
+    or TOOLS.parents[1] / "agent-coord/tools/agent-coord"
+)
 LINUX = sys.platform.startswith("linux")
 WINDOWS = sys.platform == "win32"
 
@@ -28,9 +34,16 @@ class HistoryEvent(TypedDict):
 
 
 def coord_binary() -> Path:
-    """Build the Go agent-coord once per test run."""
+    """A prebuilt agent-coord, or one built from its source once per test run."""
     global _coord
     if _coord is None:
+        prebuilt = os.environ.get("AGENT_COORD_BIN")
+        if prebuilt:
+            return Path(prebuilt)
+        if not (COORD_SRC / "go.mod").is_file():
+            raise unittest.SkipTest(
+                "no agent-coord: set AGENT_COORD_BIN or AGENT_COORD_SRC"
+            )
         if not shutil.which("go"):
             raise unittest.SkipTest("go is needed to build agent-coord")
         out = Path(tempfile.mkdtemp(prefix="agent-coord-"))

@@ -25,10 +25,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: tools/agent-coord/go.mod
-          cache-dependency-path: tools/agent-coord/go.mod
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -44,11 +40,20 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run -s tools:typecheck
-      - name: Go cross-compile (Windows)
-        working-directory: tools/agent-coord
+      - name: agent-coord for agent-wait's service tests (Linux)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          GOOS=windows GOARCH=amd64 go vet ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null .
+          # agent-coord is a tool source (sources.conf): use its published release binary.
+          git clone -q --depth 1 https://github.com/theontho/agent-coord.git "$RUNNER_TEMP/agent-coord"
+          tag=$("$RUNNER_TEMP/agent-coord/scripts/release-tag" agent-coord)
+          if gh release download "$tag" -R theontho/agent-coord -p agent-coord-linux-amd64 -D "$RUNNER_TEMP/coord-bin"; then
+            chmod +x "$RUNNER_TEMP/coord-bin/agent-coord-linux-amd64"
+            echo "AGENT_COORD_BIN=$RUNNER_TEMP/coord-bin/agent-coord-linux-amd64" >>"$GITHUB_ENV"
+          else
+            echo "::warning::no agent-coord release $tag yet; agent-wait's Linux service tests will skip"
+          fi
       - name: Tool tests
         run: npm run -s tools:test
       - name: Install tests

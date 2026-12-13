@@ -16,6 +16,8 @@ CONFIG=$CONFIG_DIR/config
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/skill-dump
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 LAUNCH_DIR=$HOME/Library/LaunchAgents
+SOURCES_CONF=${SKILL_DUMP_SOURCES_CONF:-$SD_HOME/sources.conf}
+SOURCES_DIR=${SKILL_DUMP_SOURCES_DIR:-$(dirname "$SD_HOME")}
 MARKER="Managed by skill-dump"
 BEGIN_MARK="<!-- BEGIN skill-dump: generated from github.com/theontho/skill-dump; edits inside this block are overwritten -->"
 END_MARK="<!-- END skill-dump -->"
@@ -27,11 +29,13 @@ skill-dump - install this repository's tools, skills and agent instructions
 USAGE
   skill-dump install [--skip TOOL,...] [--only TOOL,...] [--no-skills]
                      [--no-agent-instructions] [--no-git-hooks] [--force]
-  skill-dump update [--no-pull]   Pull the latest commits (fast-forward only), then install.
-  skill-dump status               Show the install, its tools and the update schedule.
-  skill-dump list                 List the tools in this repository.
+  skill-dump update [--no-pull]   Pull the latest commits of this checkout and of every
+                                  tool source (fast-forward only), then install.
+  skill-dump status               Show the install, its sources, tools and last update.
+  skill-dump list                 List the tools in this repository and its sources.
   skill-dump source-hash TOOL     Hash of TOOL's Go build inputs (release binaries).
-  skill-dump release-tag TOOL     Release tag of TOOL's binaries for this checkout.
+  skill-dump release-tag TOOL     Release tag of TOOL's binaries for its checkout.
+  skill-dump release-base TOOL    URL that TOOL's releases are downloaded from.
   skill-dump uninstall            Remove everything skill-dump installed (keeps this checkout).
 
 Install sets this checkout's git hooks (core.hooksPath=githooks), so every
@@ -40,6 +44,11 @@ Install options are saved in $CONFIG and reused by those reinstalls.
 Use "--skip ''" or "--only ''" to clear a saved choice. --force replaces
 unmanaged files that are in the way (they are kept as NAME.skill-dump-bak.TIME).
 --no-skills also skips linking pi-extensions/ into Pi.
+
+Tool sources: other repositories listed as "NAME URL" lines in
+$SOURCES_CONF are cloned to $SOURCES_DIR/NAME
+(SKILL_DUMP_SOURCES_DIR moves them) and their tools/ and skills/ install
+alongside this repository's; on a name clash this repository's own tool wins.
 
 Installed from: $SD_HOME
 EOF
@@ -150,7 +159,12 @@ ours() { # is PATH something we may replace or remove?
   local path=$1
   was_managed "$path" && return 0
   if [[ -L $path ]]; then
-    case $(readlink "$path") in "$SD_HOME"/*) return 0 ;; esac
+    local target home
+    target=$(readlink "$path")
+    case $target in "$SD_HOME"/*) return 0 ;; esac
+    while IFS= read -r home; do
+      case $target in "$home"/*) return 0 ;; esac
+    done < <(source_entries | while read -r name _; do source_dir "$name"; done)
   elif [[ -f $path ]] && grep -Fq "$MARKER" "$path" 2>/dev/null; then
     return 0
   fi
@@ -238,10 +252,11 @@ install_windows_bin() { # install_windows_bin SCRIPT NAME
 
 short_host() { local h; h=$(uname -n); echo "${h%%.*}"; }
 
-render() { # render FILE -> stdout with {{PLACEHOLDERS}} filled in
-  local text
+render() { # render FILE [HOME] -> stdout with {{PLACEHOLDERS}} filled in
+  # {{SKILL_DUMP_HOME}} is HOME, the checkout FILE comes from (this one, or a source's).
+  local text home=${2:-$SD_HOME}
   text=$(cat "$1")
-  text=${text//'{{SKILL_DUMP_HOME}}'/$SD_HOME}
+  text=${text//'{{SKILL_DUMP_HOME}}'/$home}
   text=${text//'{{HOME}}'/$HOME}
   text=${text//'{{USER}}'/$(id -un)}
   text=${text//'{{HOST}}'/$(short_host)}
@@ -250,13 +265,13 @@ render() { # render FILE -> stdout with {{PLACEHOLDERS}} filled in
 }
 
 CHANGED_UNITS=()
-write_rendered() { # write_rendered SOURCE DEST [COMMENT_PREFIX] (no prefix: SOURCE carries the marker)
-  local src=$1 dest=$2 prefix=${3-} tmp
+write_rendered() { # write_rendered SOURCE DEST HOME [COMMENT_PREFIX] (no prefix: SOURCE carries the marker)
+  local src=$1 dest=$2 home=$3 prefix=${4-} tmp
   mkdir -p "$(dirname "$dest")"
   tmp=$(mktemp)
   {
-    [[ -z $prefix ]] || printf '%s %s from %s; edits are overwritten.\n' "$prefix" "$MARKER" "${src#"$SD_HOME"/}"
-    render "$src"
+    [[ -z $prefix ]] || printf '%s %s from %s; edits are overwritten.\n' "$prefix" "$MARKER" "${src#"$home"/}"
+    render "$src" "$home"
   } >"$tmp"
   if [[ -f $dest ]] && cmp -s "$tmp" "$dest"; then
     rm -f "$tmp"
@@ -295,19 +310,141 @@ remove_stale() {
   done <"$MANIFEST"
 }
 
+# --- tool sources ----------------------------------------------------------
+# sources.conf lists other repositories ("NAME URL" lines) whose tools/ and
+# skills/ install like this repository's own. Each is a git checkout at
+# $SOURCES_DIR/NAME: install clones a missing one, update fast-forwards it.
+
+source_entries() { # prints "NAME URL" for each valid line of sources.conf
+  [[ -f $SOURCES_CONF ]] || return 0
+  local name url
+  while read -r name url _; do
+    [[ -n $name && $name != \#* ]] || continue
+    if [[ ! $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ || -z $url ]]; then
+      warn "ignoring malformed line in $SOURCES_CONF: $name $url"
+      continue
+    fi
+    echo "$name $url"
+  done <"$SOURCES_CONF"
+}
+
+source_dir() { echo "$SOURCES_DIR/$1"; }
+
+source_ready() { # source_ready DIR -> exit 0 if DIR is a usable source checkout
+  [[ -d $1/tools || -d $1/skills ]] || return 1
+  [[ $(cd "$1" && pwd -P) != "$SD_HOME" ]] # never this checkout itself
+}
+
+source_homes() { # the source checkouts that exist, in sources.conf order
+  local name url dir
+  while read -r name url; do
+    dir=$(source_dir "$name")
+    source_ready "$dir" && echo "$dir"
+  done < <(source_entries)
+  return 0
+}
+
+all_homes() { echo "$SD_HOME"; source_homes; }
+
+SOURCES_MISSING=()
+prepare_sources() { # prepare_sources [--pull]: clone missing sources (and fast-forward the rest)
+  local pull=${1-} name url dir result
+  SOURCES_MISSING=()
+  while read -r name url; do
+    dir=$(source_dir "$name")
+    if [[ ! -e $dir ]]; then
+      mkdir -p "$SOURCES_DIR"
+      if git -c core.hooksPath=/dev/null clone --quiet "$url" "$dir" 2>/dev/null; then
+        log "source $name: cloned $url into $dir"
+        [[ $pull != --pull ]] || echo "source $name: cloned $(git -C "$dir" rev-parse --short HEAD 2>/dev/null)" >>"$STATE_DIR/last-update"
+      else
+        rm -rf "${dir:?}"
+        warn "source $name: could not clone $url; its tools are not updated this time"
+        SOURCES_MISSING+=("$name")
+        continue
+      fi
+    elif ! source_ready "$dir"; then
+      warn "source $name: $dir is not a checkout with tools/ or skills/; ignoring it"
+      SOURCES_MISSING+=("$name")
+      continue
+    elif [[ $pull == --pull ]]; then
+      result=$(ff_pull "$dir")
+      log "source $name: $result"
+      echo "source $name: $result" >>"$STATE_DIR/last-update"
+    fi
+  done < <(source_entries)
+  return 0
+}
+
+ff_pull() { # ff_pull DIR -> prints the result of fetching and fast-forwarding DIR
+  local dir=$1 before after
+  if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "not a git checkout"
+  elif [[ -n $(git -C "$dir" status --porcelain --untracked-files=no) ]]; then
+    echo "local changes; not pulling"
+  elif ! git -C "$dir" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    echo "no upstream branch; not pulling"
+  elif ! git -C "$dir" fetch --quiet; then
+    echo "fetch failed"
+  else
+    before=$(git -C "$dir" rev-parse --short HEAD)
+    if git -C "$dir" -c core.hooksPath=/dev/null merge --ff-only --quiet '@{u}'; then
+      after=$(git -C "$dir" rev-parse --short HEAD)
+      if [[ $before == "$after" ]]; then echo "up to date at $after"; else echo "updated $before -> $after"; fi
+    else
+      echo "cannot fast-forward (branch has diverged)"
+    fi
+  fi
+}
+
 # --- tools -----------------------------------------------------------------
 
-tool_dirs() {
-  local dir
-  for dir in "$SD_HOME"/tools/*/; do
-    [[ -f $dir/tool.conf ]] && basename "$dir"
-  done
+tool_dirs() { # tool_dirs [--warn]: names of all tools; this repository's own win clashes
+  local home dir name seen=" "
+  while IFS= read -r home; do
+    for dir in "$home"/tools/*/; do
+      [[ -f $dir/tool.conf ]] || continue
+      name=$(basename "$dir")
+      if [[ $seen == *" $name "* ]]; then
+        [[ ${1-} != --warn ]] || warn "tool $name in $home is ignored: $(tool_home "$name") has a tool of that name"
+        continue
+      fi
+      seen+="$name "
+      echo "$name"
+    done
+  done < <(all_homes)
+}
+
+tool_home() { # tool_home TOOL -> the checkout TOOL comes from (exit 1 if none)
+  local home
+  [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || return 1
+  while IFS= read -r home; do
+    if [[ -f $home/tools/$1/tool.conf ]]; then
+      echo "$home"
+      return 0
+    fi
+  done < <(all_homes)
+  return 1
+}
+
+tool_root() { # tool_root TOOL -> TOOL's directory (exit 1 if none)
+  local home
+  home=$(tool_home "$1") || return 1
+  echo "$home/tools/$1"
+}
+
+tool_origin() { # tool_origin TOOL -> "skill-dump" or the name of its source
+  local home
+  home=$(tool_home "$1") || return 1
+  if [[ $home == "$SD_HOME" ]]; then echo skill-dump; else basename "$home"; fi
 }
 
 load_tool() { # sets tool.conf fields (schedules may be installed without activation)
   DESCRIPTION="" BINS="" RELEASE_BINS="" UNITS="" PLISTS="" INSTALL_ONLY=no RESTART_ON_CHANGE="" REQUIRES="" OS="" WINDOWS_SERVICE=""
+  local root
+  root=$(tool_root "$1") || die "no tool $1"
   # shellcheck source=/dev/null
-  . "$SD_HOME/tools/$1/tool.conf"
+  . "$root/tool.conf"
 }
 
 missing_requirement() { # prints the first unmet requirement of the loaded tool
@@ -336,23 +473,27 @@ missing_requirement() { # prints the first unmet requirement of the loaded tool
 }
 
 tool_hash() { # tool_hash TOOL [--no-go] (--no-go: leave out Go sources and tests)
-  (cd "$SD_HOME/tools/$1" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' |
+  local root
+  root=$(tool_root "$1") || die "no tool $1"
+  (cd "$root" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' |
     if [[ ${2-} == --no-go ]]; then grep -Ev '\.go$|/go\.(mod|sum)$'; else cat; fi | LC_ALL=C sort |
     while IFS= read -r f; do printf '%s ' "$f"; sha <"$f"; done) | sha
 }
 
 # --- release binaries ------------------------------------------------------
-# A tool's RELEASE_BINS ("NAME=PACKAGE_DIR ...") are Go programs. CI
-# (.github/workflows/release-tools.yml) cross-compiles them into a GitHub
-# release tagged TOOL-<source hash>; install downloads the binary for this
+# A tool's RELEASE_BINS ("NAME=PACKAGE_DIR ...") are Go programs. The CI of the
+# repository the tool comes from cross-compiles them into a GitHub release
+# tagged TOOL-<source hash>; install downloads the binary for this
 # platform, checks it against the release's SHA256SUMS and links it. Without
 # a release it builds with a local Go toolchain, else keeps the binary it
 # installed last time.
 
 source_hash() { # source_hash TOOL -> sha256 of its Go build inputs (no tests)
-  [[ -d $SD_HOME/tools/$1 ]] || die "no tool $1"
+  local root
+  root=$(tool_root "$1") || die "no tool $1"
   # Carriage returns are dropped so a CRLF checkout (Git for Windows) hashes the same.
-  (cd "$SD_HOME/tools/$1" && find . -type f \( \( -name '*.go' ! -name '*_test.go' \) -o -name go.mod -o -name go.sum \) \
+  # Sources that publish releases must compute the same hash (agent-coord: scripts/release-tag).
+  (cd "$root" && find . -type f \( \( -name '*.go' ! -name '*_test.go' \) -o -name go.mod -o -name go.sum \) \
     ! -path './testdata/*' ! -path '*/testdata/*' | LC_ALL=C sort |
     while IFS= read -r f; do printf '%s ' "$f"; tr -d '\r' <"$f" | sha; done) | sha
 }
@@ -373,20 +514,43 @@ go_platform() { # sets GOOS_NAME and GOARCH_NAME for this computer
   esac
 }
 
-release_base() { # URL that release tags are under
+github_slug() { # github_slug URL -> OWNER/REPO of a GitHub remote URL (exit 1 otherwise)
+  local found
+  case $1 in
+    https://github.com/* | git@github.com:* | ssh://git@github.com/*)
+      found=${1#*github.com[:/]}
+      found=${found%/}
+      found=${found%.git}
+      [[ $found =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && echo "$found" && return 0 ;;
+  esac
+  return 1
+}
+
+release_base() { # release_base TOOL -> URL that TOOL's release tags are under (empty: none)
+  # Overrides: SKILL_DUMP_RELEASE_BASE_<SOURCE> (source name upper-cased, - and . as _)
+  # for a source's tools, then SKILL_DUMP_RELEASE_BASE for every tool.
+  local home name var url slug
+  home=$(tool_home "$1") || return 0
+  if [[ $home != "$SD_HOME" ]]; then
+    name=$(basename "$home")
+    var=SKILL_DUMP_RELEASE_BASE_$(printf '%s' "$name" | tr 'a-z.-' 'A-Z__')
+    if [[ -n ${!var-} ]]; then
+      echo "${!var%/}"
+      return
+    fi
+  fi
   if [[ -n ${SKILL_DUMP_RELEASE_BASE-} ]]; then
     echo "${SKILL_DUMP_RELEASE_BASE%/}"
     return
   fi
-  local url slug=theontho/skill-dump found
-  url=$(git -C "$SD_HOME" remote get-url origin 2>/dev/null || true)
-  case $url in
-    https://github.com/* | git@github.com:* | ssh://git@github.com/*)
-      found=${url#*github.com[:/]}
-      found=${found%/}
-      found=${found%.git}
-      [[ $found =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && slug=$found ;;
-  esac
+  url=$(git -C "$home" remote get-url origin 2>/dev/null || true)
+  if ! slug=$(github_slug "$url"); then
+    if [[ $home == "$SD_HOME" ]]; then
+      slug=theontho/skill-dump
+    else # the URL sources.conf names, else no releases (a local Go build is the fallback)
+      slug=$(github_slug "$(source_entries | awk -v n="$name" '$1 == n { print $2; exit }')") || return 0
+    fi
+  fi
   echo "https://github.com/$slug/releases/download"
 }
 
@@ -400,12 +564,14 @@ fetch() { # fetch URL FILE
   fi
 }
 
-download_release_bin() { # download_release_bin TAG NAME DEST -> exit 0 if DEST is a verified binary
-  local tag=$1 name=$2 dest=$3 asset base tmp want got
+download_release_bin() { # download_release_bin TOOL TAG NAME DEST -> exit 0 if DEST is a verified binary
+  local tool=$1 tag=$2 name=$3 dest=$4 asset base tmp want got
   go_platform || return 1
   asset=$name-$GOOS_NAME-$GOARCH_NAME
   [[ $GOOS_NAME != windows ]] || asset+=.exe
-  base=$(release_base)/$tag
+  base=$(release_base "$tool")
+  [[ -n $base ]] || return 1
+  base+=/$tag
   tmp=$(mktemp -d)
   if ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || ! fetch "$base/$asset" "$tmp/$asset"; then
     rm -rf "${tmp:?}"
@@ -426,7 +592,8 @@ download_release_bin() { # download_release_bin TAG NAME DEST -> exit 0 if DEST 
 }
 
 build_release_bin() { # build_release_bin TOOL PACKAGE DEST -> exit 0 if built
-  local dir=$SD_HOME/tools/$1/$2 dest=$3
+  local dir dest=$3
+  dir=$(tool_root "$1")/$2
   command -v go >/dev/null 2>&1 || return 1
   mkdir -p "$(dirname "$dest")"
   if (cd "$dir" && CGO_ENABLED=0 go build -trimpath -o "$dest.tmp" .); then
@@ -500,7 +667,7 @@ install_release_bins() { # install_release_bins TOOL -> exit 1, RELEASE_REASON s
     [[ $OS_NAME != Windows ]] || exe+=.exe
     binary=$STATE_DIR/bin/$tool/$tag/$exe
     old=$(stored "$STATE_DIR/release-bins" "$tool/$name")
-    if [[ ! -x $binary ]] && ! download_release_bin "$tag" "$name" "$binary" &&
+    if [[ ! -x $binary ]] && ! download_release_bin "$tool" "$tag" "$name" "$binary" &&
       ! build_release_bin "$tool" "$pkg" "$binary"; then
       if [[ -n $old && -x $STATE_DIR/bin/$tool/$old/$exe ]]; then
         warn "$name release $tag not published yet; keeping $old"
@@ -531,11 +698,13 @@ WIN_SERVICES=()
 WIN_RESTART=()
 
 install_tools() {
-  local tool reason pair name file unit old_hash new_hash
+  local tool reason pair name file unit old_hash new_hash home root
   : >"$STATE_DIR/hashes.new"
   : >"$STATE_DIR/release-bins.new"
-  for tool in $(tool_dirs); do
+  for tool in $(tool_dirs --warn); do
     load_tool "$tool"
+    home=$(tool_home "$tool")
+    root=$home/tools/$tool
     if [[ -n $ONLY ]] && ! in_list "$tool" "$ONLY"; then
       log "skipping $tool (not in --only)"
       continue
@@ -567,11 +736,11 @@ install_tools() {
     INSTALLED_TOOLS+=("$tool")
     for pair in $BINS; do
       name=${pair%%=*} file=${pair#*=}
-      [[ -x $SD_HOME/tools/$tool/$file ]] || chmod +x "$SD_HOME/tools/$tool/$file"
+      [[ -x $root/$file ]] || chmod +x "$root/$file"
       if [[ $OS_NAME == Windows ]]; then
-        install_windows_bin "$SD_HOME/tools/$tool/$file" "$name"
+        install_windows_bin "$root/$file" "$name"
       else
-        ensure_link "$SD_HOME/tools/$tool/$file" "$BIN_DIR/$name"
+        ensure_link "$root/$file" "$BIN_DIR/$name"
       fi
     done
     old_hash=$(stored "$STATE_DIR/hashes" "$tool")
@@ -591,7 +760,7 @@ install_tools() {
       continue
     fi
     for unit in $UNITS; do
-      write_rendered "$SD_HOME/tools/$tool/$unit" "$UNIT_DIR/$unit" "#" || continue
+      write_rendered "$root/$unit" "$UNIT_DIR/$unit" "$home" "#" || continue
       [[ $unit != *.slice ]] || continue # Slices start on demand; never restart live sessions.
       [[ $INSTALL_ONLY == yes ]] || ENABLE_UNITS+=("$unit")
       if in_list "$unit" "$RESTART_ON_CHANGE" &&
@@ -600,7 +769,7 @@ install_tools() {
       fi
     done
     for file in $PLISTS; do
-      write_rendered "$SD_HOME/tools/$tool/$file" "$LAUNCH_DIR/$file" || continue
+      write_rendered "$root/$file" "$LAUNCH_DIR/$file" "$home" || continue
       [[ $INSTALL_ONLY != yes ]] || continue
       if [[ -n $RESTART_ON_CHANGE ]] &&
         { [[ -n $old_hash && $old_hash != "$new_hash" ]] || in_list "$file" "${CHANGED_UNITS[*]+"${CHANGED_UNITS[*]}"}"; }; then
@@ -646,6 +815,7 @@ apply_windows_services() {
     while IFS= read -r svc; do
       [[ -n $svc ]] || continue
       in_list "$svc" "${WIN_SERVICES[*]-}" && continue
+      [[ $DEGRADED != yes ]] || { WIN_SERVICES+=("$svc"); continue; }
       if [[ -f $BIN_DIR/$svc || -f $BIN_DIR/$svc.exe ]]; then
         "$BIN_DIR/$svc" service uninstall || warn "could not uninstall the $svc service"
       fi
@@ -701,15 +871,23 @@ skill_roots() {
   return 0
 }
 
-install_skills() {
+install_skills() { # this repository's skills/, then each source's (the first of a name wins)
   [[ $SKILLS == yes ]] || return 0
-  local dir root
-  for dir in "$SD_HOME"/skills/*/; do
-    [[ -f $dir/SKILL.md ]] || continue
-    for root in $(skill_roots); do
-      ensure_link "${dir%/}" "$root/$(basename "$dir")"
+  local home dir root name seen=" "
+  while IFS= read -r home; do
+    for dir in "$home"/skills/*/; do
+      [[ -f $dir/SKILL.md ]] || continue
+      name=$(basename "$dir")
+      if [[ $seen == *" $name "* ]]; then
+        warn "skill $name in $home is ignored: another checkout has a skill of that name"
+        continue
+      fi
+      seen+="$name "
+      for root in $(skill_roots); do
+        ensure_link "${dir%/}" "$root/$name"
+      done
     done
-  done
+  done < <(all_homes)
 }
 
 # --- pi extensions ---------------------------------------------------------
@@ -773,14 +951,19 @@ upsert_block() { # upsert_block FILE BLOCK_FILE (empty BLOCK_FILE removes the bl
 }
 
 install_agent_instructions() {
-  local block target tool host
+  local block target tool host root
+  if [[ $DEGRADED == yes && $AGENT_INSTRUCTIONS == yes ]]; then
+    warn "leaving the agent instructions as they are until every source is available"
+    return 0
+  fi
   block=$(mktemp)
   if [[ $AGENT_INSTRUCTIONS == yes ]]; then
     host=$(short_host)
     {
       echo "$BEGIN_MARK"
       for tool in "${INSTALLED_TOOLS[@]+"${INSTALLED_TOOLS[@]}"}"; do
-        [[ -f $SD_HOME/tools/$tool/agents.md ]] && { echo; render "$SD_HOME/tools/$tool/agents.md"; }
+        root=$(tool_root "$tool") || continue
+        [[ -f $root/agents.md ]] && { echo; render "$root/agents.md" "$(tool_home "$tool")"; }
       done
       [[ -f $SD_HOME/agents/hosts/$host.md ]] && { echo; render "$SD_HOME/agents/hosts/$host.md"; }
       echo
@@ -811,8 +994,20 @@ hook_owns_install() {
   [[ -z $home || $home == "$SD_HOME" ]]
 }
 
+# A source that could not be cloned (offline) or is broken: keep everything
+# the last install put in place (its tools' commands, units, hashes and
+# agent notes) instead of removing it as stale, until the source is back.
+DEGRADED=no
+carry_forward() { # carry_forward FILE: keep FILE's lines for tools this run did not install
+  [[ -f $1 ]] || return 0
+  awk -v new="$1.new" 'FILENAME == new { split($1, k, "/"); seen[k[1]] = 1; next }
+    { split($1, k, "/"); if (!(k[1] in seen)) print }' "$1.new" "$1" >"$1.carry"
+  cat "$1.carry" >>"$1.new"
+  rm -f "$1.carry"
+}
+
 cmd_install() {
-  local from_update=no from_hook=no
+  local from_update=no from_hook=no pull_sources=""
   load_config
   while (($#)); do
     case $1 in
@@ -829,6 +1024,7 @@ cmd_install() {
       --force) FORCE=yes ;;
       --from-update) from_update=yes ;;
       --from-git-hook) from_update=yes; from_hook=yes ;;
+      --pull-sources) pull_sources=--pull ;;
       -h | --help) usage; return 0 ;;
       *) die "unknown install option: $1" ;;
     esac
@@ -840,7 +1036,18 @@ cmd_install() {
   acquire_lock
   [[ $from_update == yes ]] || save_config
 
+  prepare_sources "$pull_sources"
+  if ((${#SOURCES_MISSING[@]})) && [[ -f $MANIFEST ]]; then
+    DEGRADED=yes
+    warn "source(s) ${SOURCES_MISSING[*]} unavailable: keeping what the last install put in place"
+  fi
   install_tools
+  if [[ $DEGRADED == yes ]]; then
+    local path
+    while IFS= read -r path; do [[ -z $path ]] || NEW_MANIFEST+=("$path"); done <"$MANIFEST"
+    carry_forward "$STATE_DIR/hashes"
+    carry_forward "$STATE_DIR/release-bins"
+  fi
   if [[ $OS_NAME == Windows ]]; then
     install_windows_bin "$SD_HOME/bin/skill-dump" skill-dump
   else
@@ -868,7 +1075,7 @@ cmd_install() {
 }
 
 cmd_update() {
-  local pull=yes result
+  local pull=yes result install_args=(install --from-update)
   while (($#)); do
     case $1 in
       --no-pull) pull=no ;;
@@ -880,29 +1087,14 @@ cmd_update() {
   mkdir -p "$STATE_DIR"
   result="no pull"
   if [[ $pull == yes ]]; then
-    if ! git -C "$SD_HOME" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      result="not a git checkout"
-    elif [[ -n $(git -C "$SD_HOME" status --porcelain --untracked-files=no) ]]; then
-      result="local changes; not pulling"
-    elif ! git -C "$SD_HOME" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
-      result="no upstream branch; not pulling"
-    elif ! git -C "$SD_HOME" fetch --quiet; then
-      result="fetch failed"
-    else
-      local before after
-      before=$(git -C "$SD_HOME" rev-parse --short HEAD)
-      if git -C "$SD_HOME" -c core.hooksPath=/dev/null merge --ff-only --quiet '@{u}'; then
-        after=$(git -C "$SD_HOME" rev-parse --short HEAD)
-        if [[ $before == "$after" ]]; then result="up to date at $after"; else result="updated $before -> $after"; fi
-      else
-        result="cannot fast-forward (branch has diverged)"
-      fi
-    fi
+    result=$(ff_pull "$SD_HOME")
+    install_args+=(--pull-sources)
   fi
   log "$result"
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') $result" >"$STATE_DIR/last-update"
-  # Run the (possibly new) installer from the updated checkout.
-  exec "$SD_HOME/bin/skill-dump" install --from-update
+  # Run the (possibly new) installer from the updated checkout; it pulls the
+  # sources its (possibly new) sources.conf lists and logs each result.
+  exec "$SD_HOME/bin/skill-dump" "${install_args[@]}"
 }
 
 cmd_status() {
@@ -912,21 +1104,31 @@ cmd_status() {
   [[ -f $STATE_DIR/last-update ]] && echo "update:   $(cat "$STATE_DIR/last-update")"
   echo "options:  skip=${SKIP:-none} only=${ONLY:-all} skills=$SKILLS agent-instructions=$AGENT_INSTRUCTIONS git-hooks=$GIT_HOOKS"
   echo "hooks:    $([[ $(git_hooks_path) == githooks ]] && echo "reinstall on git pull/checkout" || echo "not set")"
+  echo "sources:  ($SOURCES_CONF)"
+  local name url dir tool installed
+  while read -r name url; do
+    dir=$(source_dir "$name")
+    if source_ready "$dir"; then
+      printf '  %-20s %s (%s on %s) from %s\n' "$name" "$dir" "$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo '?')" \
+        "$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')" "$url"
+    else
+      printf '  %-20s %s (missing; install clones it) from %s\n' "$name" "$dir" "$url"
+    fi
+  done < <(source_entries)
   echo "tools:"
-  local tool installed
-  for tool in $(tool_dirs); do
+  for tool in $(tool_dirs --warn); do
     load_tool "$tool"
     installed="-"
     [[ -n $(stored "$STATE_DIR/hashes" "$tool") ]] && installed="installed"
-    printf '  %-20s %-10s %s\n' "$tool" "$installed" "$DESCRIPTION"
+    printf '  %-20s %-10s %-12s %s\n' "$tool" "$installed" "$(tool_origin "$tool")" "$DESCRIPTION"
   done
 }
 
 cmd_list() {
   local tool
-  for tool in $(tool_dirs); do
+  for tool in $(tool_dirs --warn); do
     load_tool "$tool"
-    printf '%-20s %s\n' "$tool" "$DESCRIPTION"
+    printf '%-20s %-12s %s\n' "$tool" "$(tool_origin "$tool")" "$DESCRIPTION"
   done
 }
 
@@ -944,7 +1146,7 @@ cmd_uninstall() {
   have_systemd_user && systemctl --user daemon-reload
   rm -rf "${STATE_DIR:?}/bin"
   rm -f "$MANIFEST" "$STATE_DIR/release-bins" "$STATE_DIR/windows-services" "$STATE_DIR/hashes" "$STATE_DIR/installed" "$STATE_DIR/last-update"
-  log "uninstalled; this checkout ($SD_HOME) and $CONFIG were kept"
+  log "uninstalled; this checkout ($SD_HOME), the source checkouts in $SOURCES_DIR and $CONFIG were kept"
 }
 
 case ${1-} in
@@ -954,6 +1156,7 @@ case ${1-} in
   list) cmd_list ;;
   source-hash) source_hash "${2:?usage: skill-dump source-hash TOOL}" ;;
   release-tag) release_tag "${2:?usage: skill-dump release-tag TOOL}" ;;
+  release-base) release_base "${2:?usage: skill-dump release-base TOOL}" ;;
   uninstall) cmd_uninstall ;;
   -h | --help | help | "") usage ;;
   *) usage >&2; exit 2 ;;
