@@ -26,6 +26,17 @@ ROOT = Path(__file__).resolve().parent
 HELPER = ROOT / "op_session.py"
 
 
+def account_host(url: str) -> str:
+    """Compare sign-in addresses without scheme, case or trailing slash."""
+    host = url.strip().lower()
+    for scheme in ("https://", "http://"):
+        host = host.removeprefix(scheme)
+    return host.rstrip("/")
+
+
+Account = dict[str, str]
+
+
 class Worker:
     def __init__(self, session: str, state_dir: Path, duration: int, socket: str) -> None:
         self.session = session
@@ -35,6 +46,10 @@ class Worker:
         self.stage = "waiting for terminal"
         self.cli = os.environ.get("AGENT_SESSION_OP_AUTH", "app") == "cli"
         self.log = state_dir / "auth.log"
+        # Non-secret account defaults from op-session's config (see op_session.py).
+        self.address = os.environ.get("AGENT_SESSION_OP_ADDRESS", "")
+        self.email = os.environ.get("AGENT_SESSION_OP_EMAIL", "")
+        self.shorthand = os.environ.get("AGENT_SESSION_OP_SHORTHAND", "")
 
     def tmux(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["tmux", "-L", self.socket, *arguments], text=True, check=False,
@@ -81,22 +96,53 @@ class Worker:
             raise SystemExit(status)
         return output
 
-    def accounts(self) -> list[str]:
-        data: object = json.loads(self.checked("account", "list", "--format", "json",
-                                               stdout=subprocess.PIPE))
-        if not isinstance(data, list):
-            return []
-        urls: list[str] = []
-        for entry in cast(list[object], data):
-            if isinstance(entry, dict):
-                url = cast(dict[str, object], entry).get("url")
-                if isinstance(url, str):
-                    urls.append(url)
-        return urls
+    def accounts(self) -> list[Account]:
+        return parse_accounts(self.checked("account", "list", "--format", "json",
+                                           stdout=subprocess.PIPE))
 
-    def choose_account(self, urls: list[str]) -> None:
+    def enroll(self) -> None:
+        """Add the configured account so op asks only for the Secret Key and password."""
+        arguments = ["account", "add", "--address", self.address]
+        if self.email:
+            arguments += ["--email", self.email]
+        if self.shorthand:
+            arguments += ["--shorthand", self.shorthand]
+        who = f"{self.address} ({self.email})" if self.email else self.address
+        print(f"Adding {who} to the 1Password CLI; enter its Secret Key and account "
+              "password when asked.", flush=True)
+        self.status("adding 1Password account to the CLI")
+        self.checked(*arguments)
+
+    def ensure_cli_account(self) -> None:
+        self.status("listing 1Password CLI accounts")
+        known = self.accounts()
+        if self.address:
+            if not any(account_host(a.get("url", "")) == account_host(self.address)
+                       for a in known):
+                self.enroll()
+            return
+        if known:
+            return
+        print("Add your 1Password account to the CLI "
+              "(sign-in address, email, Secret Key, password).\n"
+              "Skip the address and email next time with: "
+              "op-session configure --address ADDRESS --email EMAIL\n"
+              "(or op-session configure --from-app on a Mac with the desktop app)", flush=True)
+        self.status("adding 1Password account to the CLI")
+        self.checked("account", "add")
+
+    def choose_account(self, accounts: list[Account]) -> None:
         if os.environ.get("OP_ACCOUNT"):
             return  # The caller already selected an account.
+        urls = [a["url"] for a in accounts if a.get("url")]
+        if self.address:
+            matches = [a["url"] for a in accounts if a.get("url")
+                       and account_host(a["url"]) == account_host(self.address)
+                       and (not self.email or not a.get("email")
+                            or a["email"].lower() == self.email.lower())]
+            if matches:
+                os.environ["OP_ACCOUNT"] = matches[0]
+                return
         if len(urls) == 1:
             os.environ["OP_ACCOUNT"] = urls[0]
             return
@@ -153,16 +199,11 @@ class Worker:
                        stderr=subprocess.DEVNULL)
         if self.cli:
             # Use the CLI's own password sign-in; works without the desktop app (SSH).
-            self.status("listing 1Password CLI accounts")
-            if not self.accounts():
-                print("Add your 1Password account to the CLI "
-                      "(sign-in address, email, Secret Key, password):", flush=True)
-                self.status("adding 1Password account to the CLI")
-                self.checked("account", "add")
+            self.ensure_cli_account()
         self.status("listing 1Password accounts")
-        urls = self.accounts()
+        accounts = self.accounts()
         self.status("1Password sign-in")
-        self.choose_account(urls)
+        self.choose_account(accounts)
         self.sign_in()
         self.status("validating 1Password authentication")
         self.checked("whoami", stdout=subprocess.DEVNULL)
@@ -250,6 +291,25 @@ class Worker:
         os.environ["PS1"] = f"[{KIND}-session] \\w \\$ "
         os.environ["HISTFILE"] = "/dev/null"
         os.execvp("bash", ["bash", "--noprofile", "--norc", "-i"])
+
+
+def parse_accounts(text: str) -> list[Account]:
+    """Account entries from `op account list --format json` (url, email, shorthand)."""
+    try:
+        data: object = json.loads(text or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, list):
+        return []
+    accounts: list[Account] = []
+    for entry in cast(list[object], data):
+        if isinstance(entry, dict):
+            fields = cast(dict[str, object], entry)
+            account = {key: value for key in ("url", "email", "shorthand")
+                       if isinstance(value := fields.get(key), str) and value}
+            if account.get("url"):
+                accounts.append(account)
+    return accounts
 
 
 def main(argv: list[str]) -> int:

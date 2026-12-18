@@ -16,11 +16,13 @@ import random
 import re
 import shlex
 import shutil
+import json
 import signal
 import subprocess
 import sys
 import time
 from types import FrameType
+from typing import cast
 
 KIND = "op"
 NAME = f"{KIND}-session"
@@ -37,6 +39,15 @@ SOCKET = os.environ.get("AGENT_SESSION_TMUX_SOCKET") or f"copilot-agent-sessions
 SESSION = f"copilot-{KIND}-{os.getuid()}"
 LOCK_DIR = STATE_DIR / "send.lock"
 APP_LIMIT_SECONDS = 43200
+# Non-secret per-machine account defaults; see configure in USAGE.
+CONFIG_KEYS = ("address", "email", "shorthand", "account")
+CONFIG_ENV = {key: f"AGENT_SESSION_OP_{key.upper()}" for key in CONFIG_KEYS}
+CONFIG_PATTERNS = {
+    "address": r"(https?://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:[0-9]+)?/?",
+    "email": r"[^@\s]+@[^@\s]+\.[^@\s]+",
+    "shorthand": r"[A-Za-z0-9_-]+",
+    "account": r"[A-Za-z0-9_.:/@+-]+",
+}
 SESSION_FILES = ("ready", "expires", "target", "extendable")
 
 USAGE = f"""\
@@ -44,6 +55,8 @@ usage:
   {NAME} signin [-d|--duration DURATION] [--terminal]
   {NAME} start [-d|--duration DURATION] [--terminal] [--cli|--app]
   {NAME} extend -d|--duration DURATION [--terminal] [--cli|--app]
+  {NAME} configure [--address ADDRESS] [--email EMAIL] [--shorthand NAME]
+                    [--account ACCOUNT] [--from-app] [--unset KEY]
   {NAME} status
   {NAME} logs
   {NAME} shell
@@ -69,6 +82,15 @@ for durations over 12h, the app's limit); the first time it also asks for the em
 and Secret Key to add the account to the CLI.
 signin is an alias for start --cli. OP_ACCOUNT (or the legacy
 OP_SESSION_ACCOUNT) selects an account without an interactive chooser.
+
+configure saves this machine's sign-in address, email, optional shorthand
+and default account (never secrets) to ~/.config/op-session/config
+(AGENT_SESSION_OP_CONFIG overrides the path; AGENT_SESSION_OP_ADDRESS,
+_EMAIL, _SHORTHAND and _ACCOUNT override single values). Password sign-in
+then adds the account with them, so op asks only for the Secret Key (once
+per machine) and the password. --from-app fills the address and email from
+the desktop app's account list; with no options configure prints the
+current values.
 Status reports pending authentication without cancelling it.
 
 AI agents and other non-interactive harnesses:
@@ -107,6 +129,165 @@ def fail(status: int, *lines: str) -> Exit:
 
 def usage_error() -> Exit:
     return fail(64, USAGE.rstrip("\n"))
+
+
+def config_path() -> Path:
+    override = os.environ.get("AGENT_SESSION_OP_CONFIG")
+    if override:
+        return Path(override)
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / NAME / "config"
+
+
+def config_problem(key: str, value: str) -> str | None:
+    if key not in CONFIG_KEYS:
+        if any(word in key for word in ("secret", "password", "token", "key")):
+            return (f"{key} looks like a secret; {NAME} config holds only the sign-in "
+                    "address, email, shorthand and account")
+        return f"unknown key {key!r} (allowed: {', '.join(CONFIG_KEYS)})"
+    if not re.fullmatch(CONFIG_PATTERNS[key], value):
+        return f"invalid {key} {value!r}"
+    return None
+
+
+def read_config(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines; blank lines and # comments are ignored."""
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return values
+    except OSError as error:
+        raise fail(78, f"cannot read {path}: {error.strerror}") from None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        key, value = key.strip().lower(), re.sub(r"\s+#.*$", "", value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        problem = "expected KEY=VALUE" if not separator else config_problem(key, value)
+        if problem:
+            raise fail(78, f"{path}:{number}: {problem}")
+        values[key] = value
+    return values
+
+
+def account_settings() -> dict[str, str]:
+    """Configured account defaults, with AGENT_SESSION_OP_* environment overrides."""
+    values = read_config(config_path())
+    for key, variable in CONFIG_ENV.items():
+        value = os.environ.get(variable)
+        if value:
+            problem = config_problem(key, value)
+            if problem:
+                raise fail(78, f"{variable}: {problem}")
+            values[key] = value
+    return values
+
+
+def write_config(path: Path, values: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lines = [f"# {NAME} account defaults for this machine. Not secrets: never add the",
+             "# Secret Key or password here. Edit with: op-session configure --help"]
+    lines += [f"{key}={values[key]}" for key in CONFIG_KEYS if values.get(key)]
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.replace(temporary, path)
+
+
+def app_accounts() -> list[dict[str, str]]:
+    """Accounts the 1Password desktop app shares with the CLI."""
+    environment = dict(os.environ)
+    environment.pop("OP_BIOMETRIC_UNLOCK_ENABLED", None)
+    try:
+        listed = subprocess.run(["op", "account", "list", "--format", "json"], env=environment,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise fail(69, f"could not list 1Password app accounts: {error}") from None
+    if listed.returncode != 0:
+        raise fail(69, "could not list 1Password app accounts; is the desktop app running "
+                   "with CLI integration enabled?", listed.stderr.strip())
+    try:
+        data: object = json.loads(listed.stdout or "[]")
+    except json.JSONDecodeError:
+        raise fail(69, "unexpected output from op account list") from None
+    accounts: list[dict[str, str]] = []
+    if isinstance(data, list):
+        for entry in cast(list[object], data):
+            if isinstance(entry, dict):
+                fields = cast(dict[str, object], entry)
+                account = {key: value for key in ("url", "email")
+                           if isinstance(value := fields.get(key), str) and value}
+                if account.get("url"):
+                    accounts.append(account)
+    return accounts
+
+
+def configure_command(arguments: list[str]) -> int:
+    path = config_path()
+    values = read_config(path)
+    updates: dict[str, str] = {}
+    unset: list[str] = []
+    from_app = False
+    rest = list(arguments)
+    while rest:
+        argument = rest.pop(0)
+        option, equals, inline = argument.partition("=")
+        key = option.removeprefix("--")
+        if argument == "--from-app":
+            from_app = True
+        elif option.startswith("--") and key in CONFIG_KEYS:
+            if not equals:
+                if not rest:
+                    raise usage_error()
+                inline = rest.pop(0)
+            problem = config_problem(key, inline)
+            if problem:
+                raise fail(64, problem)
+            updates[key] = inline
+        elif option == "--unset":
+            if not equals:
+                if not rest:
+                    raise usage_error()
+                inline = rest.pop(0)
+            if inline not in CONFIG_KEYS:
+                raise fail(64, f"unknown key {inline!r} (allowed: {', '.join(CONFIG_KEYS)})")
+            unset.append(inline)
+        else:
+            raise usage_error()
+    if from_app:
+        require_command(KIND)
+        accounts = app_accounts()
+        wanted = updates.get("address", "")
+        if wanted:
+            accounts = [a for a in accounts
+                        if a["url"].lower().removeprefix("https://").rstrip("/")
+                        == wanted.lower().removeprefix("https://").rstrip("/")]
+        if len(accounts) != 1:
+            listing = [f"  {a['url']} ({a.get('email', '?')})" for a in accounts]
+            raise fail(65, "--from-app needs exactly one matching desktop-app account; "
+                       "choose one with --address", *listing)
+        updates.setdefault("address", accounts[0]["url"])
+        if accounts[0].get("email"):
+            updates.setdefault("email", accounts[0]["email"])
+    if updates or unset:
+        values.update(updates)
+        for key in unset:
+            values.pop(key, None)
+        write_config(path, values)
+        audit("configure", " keys=" + ",".join(sorted(values)))
+    print(f"{NAME} config: {path}")
+    for key in CONFIG_KEYS:
+        shown = values.get(key) or "(not set)"
+        override = os.environ.get(CONFIG_ENV[key])
+        print(f"  {key}={shown}" + (f"  (overridden by {CONFIG_ENV[key]}={override})"
+                                     if override else ""))
+    return 0
 
 
 def tmux(*arguments: str, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -341,7 +522,8 @@ def terminal_command(duration: int, auth_mode: str) -> str:
     # A new terminal window does not inherit this environment; pass overrides on.
     words: list[str] = []
     for name in ("AGENT_SESSION_WORKER", "AGENT_SESSION_STATE_HOME",
-                 "AGENT_SESSION_TMUX_SOCKET", "XDG_STATE_HOME"):
+                 "AGENT_SESSION_TMUX_SOCKET", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+                 "AGENT_SESSION_OP_CONFIG", *CONFIG_ENV.values()):
         value = os.environ.get(name)
         if value:
             words.append(f"{name}={shlex.quote(value)}")
@@ -431,10 +613,14 @@ def start_session(duration: int, explicit: bool, auth_mode: str) -> int:
         remove("ready", "expires", "auth-status", "extendable")
         # tmux runs this through the user's shell, whose startup files (zshenv)
         # may reorder PATH: keep the caller's, so the worker finds the same op.
-        account = os.environ.get("OP_SESSION_ACCOUNT") or os.environ.get("OP_ACCOUNT") or ""
+        settings = account_settings()
+        account = (os.environ.get("OP_SESSION_ACCOUNT") or os.environ.get("OP_ACCOUNT")
+                   or settings.get("account", ""))
+        defaults = [f"{CONFIG_ENV[key]}={settings[key]}"
+                    for key in ("address", "email", "shorthand") if settings.get(key)]
         worker = shlex.join([
             "env", f"PATH={os.environ.get('PATH', '')}", f"AGENT_SESSION_OP_AUTH={auth_mode}",
-            f"OP_ACCOUNT={account}", str(WORKER), KIND, SESSION, str(STATE_DIR),
+            f"OP_ACCOUNT={account}", *defaults, str(WORKER), KIND, SESSION, str(STATE_DIR),
             str(duration), SOCKET,
         ])
         if tmux("new-session", "-d", "-s", SESSION, worker).returncode != 0:
@@ -573,6 +759,7 @@ def start_command(action: str, arguments: list[str]) -> int:
         cli = not in_terminal and (remote or console or duration > APP_LIMIT_SECONDS)
         auth_mode = "cli" if cli else "app"
     require_command(KIND)
+    account_settings()  # Report a broken config before any terminal or approval step.
     if action == "extend":
         if not explicit:
             raise fail(64, f"usage: {NAME} extend --duration DURATION")
@@ -595,6 +782,11 @@ def main(argv: list[str]) -> int:
     }
     if action in ("start", "extend", "signin"):
         return start_command(action, rest)
+    if action == "configure":
+        if rest[:1] in (["-h"], ["--help"]):
+            print(USAGE, end="")
+            return 0
+        return configure_command(rest)
     if action in no_arguments or action == "logs":
         if rest:
             raise usage_error()

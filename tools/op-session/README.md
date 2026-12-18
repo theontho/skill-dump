@@ -6,6 +6,9 @@ and Linux, so fresh agent shells can reuse it without another sign-in.
 ```sh
 op-session status                # 0 active, 2 approval pending, 1 inactive
 op-session logs                  # most recent authentication attempt's diagnostics
+op-session configure --address my.1password.com --email you@example.com
+                                 # once per machine: account defaults (not secrets)
+op-session configure --from-app  # or copy them from the desktop app's account list
 op-session start                 # authenticate once in an interactive terminal
 op-session signin                # CLI-only password sign-in, including locally
 op-session start --cli -d 12h     # explicit 12-hour CLI-only lease
@@ -29,8 +32,26 @@ and `start` without `--duration` leaves an active grant unchanged. If the
 Over SSH, on a Linux text console (no `DISPLAY` or `WAYLAND_DISPLAY`), for
 durations over 12 hours, or with `--cli`, `start` skips the desktop app and signs in with the
 account password in the terminal (`OP_BIOMETRIC_UNLOCK_ENABLED=false`). The
-first time, it runs `op account add`, which asks for the sign-in address,
-email, Secret Key and password. `signin` aliases `start --cli`; no desktop app
+first time on a machine, it adds the account to the CLI with `op account add`.
+With a configured address and email it passes them on, so `op` asks only for
+the Secret Key and password; later sign-ins ask only for the password.
+Without them, `op account add` asks for all four.
+
+`op-session configure` keeps these per-machine defaults in
+`~/.config/op-session/config` (mode 0600; `AGENT_SESSION_OP_CONFIG` moves it):
+
+```ini
+address=my.1password.com
+email=you@example.com
+shorthand=my       # optional: op account shorthand
+account=my         # optional: default OP_ACCOUNT
+```
+
+They are not secrets, and keys that look like a Secret Key, password or token
+are rejected. The address also selects the account when the CLI knows several,
+without the interactive chooser. `AGENT_SESSION_OP_ADDRESS`, `_EMAIL`,
+`_SHORTHAND` and `_ACCOUNT` override single values; `configure` with no options
+prints the current values and `--unset KEY` removes one. `signin` aliases `start --cli`; no desktop app
 is started or needed. It runs a worker (`session_worker.py`) in the terminal, rather than
 pasting multiple shell commands that could be consumed as prompt answers.
 `--terminal --cli` preserves CLI-only mode in the new terminal window.

@@ -25,6 +25,10 @@ Never capture or reuse an administrator or 1Password account password.
    interactive terminal. From a non-interactive harness, add `--terminal` to
    open a real terminal for the person's approval. Do not emulate a terminal
    inside a short-lived harness: its process cleanup may revoke the grant.
+   Password (CLI) sign-in adds the account to `op` once per machine; keep that
+   machine's sign-in address and email in `op-session configure --address ...
+   --email ...` (or `--from-app`) so the person types only the Secret Key and
+   password. Never store the Secret Key or password there.
 3. Default leases last one hour. Longer leases or sudo extensions require
    explicit authorization. `sudo-session extend --duration 12h` can extend an
    active grant without another prompt, but cannot revive an expired one.

@@ -55,25 +55,32 @@ if os.environ.get("TEST_SPAWN_DAEMON") and not (root/"daemon.pid").exists():
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               start_new_session=True)
     (root/"daemon.pid").write_text(str(daemon.pid))
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
 if args[:2] == ["account","list"] and cli_only and not (root/"cli-account").exists():
-    print("[]")
+    print(os.environ.get("TEST_CLI_ACCOUNTS", "[]"))
 elif args[:2] == ["account","add"]:
     if os.environ.get("TEST_ADD_FAILURE"):
         print("account enrollment failed", file=sys.stderr)
         sys.exit(23)
+    address, email = option("--address"), option("--email")
     if os.environ.get("TEST_INTERACTIVE_CLI"):
-        if input("Sign-in address: ") != "example.1password.test":
-            sys.exit(24)
-        if input("Email address: ") != "test@example.invalid":
-            sys.exit(24)
+        if address is None:
+            address = input("Sign-in address: ")
+        if email is None:
+            email = input("Email address: ")
         if getpass.getpass("Secret Key: ") != "fake-test-key":
             sys.exit(24)
-    (root/"cli-account").touch()
+    (root/"cli-account").write_text(json.dumps(
+        [{"url": address or "example.1password.test", "email": email or "test@example.invalid"}]))
+elif args[:2] == ["account","list"] and cli_only:
+    print((root/"cli-account").read_text() or "[]")
 elif args[:2] == ["account","list"]:
-    if not cli_only and os.environ.get("TEST_APP_MARKER") and not Path(os.environ["TEST_APP_MARKER"]).exists():
+    if os.environ.get("TEST_APP_MARKER") and not Path(os.environ["TEST_APP_MARKER"]).exists():
         print("cannot connect to 1Password app", file=sys.stderr)
         sys.exit(1)
-    print('[{"url":"example.1password.test"}]')
+    print(os.environ.get("TEST_APP_ACCOUNTS",
+                         '[{"url":"example.1password.test","email":"test@example.invalid"}]'))
 elif args[:1] == ["signin"]:
     time.sleep(float(os.environ.get("TEST_SIGNIN_DELAY","0")))
     if os.environ.get("TEST_SIGNIN_FAILURE"):
@@ -110,8 +117,11 @@ else:
                         AGENT_SESSION_STATE_HOME=str(self.temporary / "state"),
                         AGENT_SESSION_TMUX_SOCKET=self.socket,
                         AGENT_SESSION_KEEPALIVE_SECONDS="0.2")
+        self.env["AGENT_SESSION_OP_CONFIG"] = str(self.temporary / "op-session.conf")
         for name in ("SSH_CONNECTION", "SSH_TTY", "OP_ACCOUNT", "OP_SESSION_ACCOUNT",
-                     "OP_BIOMETRIC_UNLOCK_ENABLED", "DISPLAY"):
+                     "OP_BIOMETRIC_UNLOCK_ENABLED", "DISPLAY", "XDG_CONFIG_HOME",
+                     "AGENT_SESSION_OP_ADDRESS", "AGENT_SESSION_OP_EMAIL",
+                     "AGENT_SESSION_OP_SHORTHAND", "AGENT_SESSION_OP_ACCOUNT"):
             self.env.pop(name, None)
         self.env["WAYLAND_DISPLAY"] = "wayland-test"
         self.worker = Path(os.environ.get("TEST_SESSION_WORKER", ROOT / "session_worker.py"))
@@ -458,6 +468,115 @@ else:
         self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
         self.assertIn("start --terminal", result.stderr)
         self.assertFalse(any(c["args"][:1] == ["signin"] for c in self.calls()))
+
+    def write_config(self, *lines: str) -> Path:
+        path = Path(self.env["AGENT_SESSION_OP_CONFIG"])
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def test_configured_account_asks_only_for_secret_key_and_password(self) -> None:
+        self.write_config("# defaults", "address=example.1password.test",
+                          "email='test@example.invalid'")
+        self.env["TEST_INTERACTIVE_CLI"] = "1"
+        self.env["TEST_APP_MARKER"] = str(self.temporary / "never")
+        self.begin_start(action="signin")
+        self.answer_prompt("Secret Key: ", "fake-test-key")
+        self.answer_prompt("Account password: ", "fake-test-password")
+        output = self.finish_start()
+        self.assertNotIn("Sign-in address", output)
+        self.assertNotIn("Email address", output)
+        self.assertIn(["account", "add", "--address", "example.1password.test",
+                       "--email", "test@example.invalid"], [c["args"] for c in self.calls()])
+        self.assertIn(["signin", "--account", "example.1password.test"],
+                      [c["args"] for c in self.calls()])
+        self.assertEqual(self.run_helper("whoami").returncode, 0)
+        # Once added, later sign-ins ask only for the password.
+        self.assertEqual(self.run_helper("stop").returncode, 0)
+        self.begin_start(action="signin")
+        self.answer_prompt("Account password: ", "fake-test-password")
+        self.finish_start()
+        self.assertEqual(sum(c["args"][:2] == ["account", "add"] for c in self.calls()), 1)
+        self.assertFalse((self.temporary / "never").exists())
+
+    def test_configured_address_selects_among_several_cli_accounts(self) -> None:
+        self.env["TEST_CLI_ACCOUNTS"] = json.dumps([
+            {"url": "other.1password.test", "email": "other@example.invalid"},
+            {"url": "example.1password.test", "email": "test@example.invalid"}])
+        self.write_config("address=https://EXAMPLE.1password.test/")
+        self.begin_start("--cli")
+        output = self.finish_start()
+        self.assertNotIn("Choose the 1Password account", output)
+        self.assertFalse(any(c["args"][:2] == ["account", "add"] for c in self.calls()))
+        self.assertIn(["signin", "--account", "example.1password.test"],
+                      [c["args"] for c in self.calls()])
+
+    def test_configured_address_missing_from_cli_is_added_with_its_defaults(self) -> None:
+        self.env["TEST_CLI_ACCOUNTS"] = json.dumps(
+            [{"url": "other.1password.test", "email": "other@example.invalid"}])
+        self.write_config("address=example.1password.test   # work account",
+                          "email=test@example.invalid", "shorthand=example  # optional")
+        self.begin_start("--cli")
+        self.finish_start()
+        self.assertIn(["account", "add", "--address", "example.1password.test", "--email",
+                       "test@example.invalid", "--shorthand", "example"],
+                      [c["args"] for c in self.calls()])
+        self.assertEqual(self.run_helper("whoami").returncode, 0)
+
+    def test_environment_overrides_configured_defaults(self) -> None:
+        self.write_config("address=wrong.1password.test", "email=wrong@example.invalid")
+        self.env["AGENT_SESSION_OP_ADDRESS"] = "example.1password.test"
+        self.env["AGENT_SESSION_OP_EMAIL"] = "test@example.invalid"
+        self.begin_start("--cli")
+        self.finish_start()
+        self.assertIn(["account", "add", "--address", "example.1password.test",
+                       "--email", "test@example.invalid"], [c["args"] for c in self.calls()])
+
+    def test_configure_writes_private_defaults_and_shows_them(self) -> None:
+        result = self.run_helper("configure", "--address", "example.1password.test",
+                                 "--email=test@example.invalid", "--shorthand", "me")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        path = Path(self.env["AGENT_SESSION_OP_CONFIG"])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        text = path.read_text()
+        self.assertIn("address=example.1password.test", text)
+        self.assertIn("email=test@example.invalid", text)
+        shown = self.run_helper("configure")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("shorthand=me", shown.stdout)
+        unset = self.run_helper("configure", "--unset", "shorthand")
+        self.assertEqual(unset.returncode, 0, unset.stderr)
+        self.assertNotIn("shorthand=", path.read_text())
+        self.assertIn("address=example.1password.test", path.read_text())
+        self.assertEqual(self.calls(), [])
+
+    def test_configure_rejects_secrets_and_invalid_values(self) -> None:
+        bad = self.run_helper("configure", "--email", "not-an-email")
+        self.assertEqual(bad.returncode, 64, bad.stdout + bad.stderr)
+        self.assertEqual(self.run_helper("configure", "--secret-key", "A3-XXXX").returncode, 64)
+        self.write_config("address=example.1password.test", "secret_key=A3-XXXX")
+        for arguments in (("configure",), ("start", "--cli")):
+            result = self.run_helper(*arguments)
+            self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+            self.assertIn("looks like a secret", result.stderr)
+            self.assertNotIn("A3-XXXX", result.stderr)
+        self.write_config("adress=example.1password.test")
+        self.assertIn("unknown key", self.run_helper("configure").stderr)
+
+    def test_configure_from_app_fills_address_and_email(self) -> None:
+        result = self.run_helper("configure", "--from-app")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = Path(self.env["AGENT_SESSION_OP_CONFIG"]).read_text()
+        self.assertIn("address=example.1password.test", text)
+        self.assertIn("email=test@example.invalid", text)
+        self.env["TEST_APP_ACCOUNTS"] = json.dumps([
+            {"url": "one.1password.test", "email": "one@example.invalid"},
+            {"url": "two.1password.test", "email": "two@example.invalid"}])
+        ambiguous = self.run_helper("configure", "--from-app")
+        self.assertEqual(ambiguous.returncode, 65, ambiguous.stdout + ambiguous.stderr)
+        chosen = self.run_helper("configure", "--from-app", "--address", "two.1password.test")
+        self.assertEqual(chosen.returncode, 0, chosen.stderr)
+        self.assertIn("email=two@example.invalid",
+                      Path(self.env["AGENT_SESSION_OP_CONFIG"]).read_text())
 
 
 if __name__ == "__main__":
