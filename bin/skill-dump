@@ -969,6 +969,8 @@ install_agent_instructions() {
       echo
       render "$SD_HOME/agents/working-style.md"
       echo
+      render "$SD_HOME/agents/supervising.md"
+      echo
       render "$SD_HOME/agents/shell-commands.md"
       echo
       render "$SD_HOME/agents/skill-dump.md"
