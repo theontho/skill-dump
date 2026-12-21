@@ -20,8 +20,6 @@ check() {
 
 for platform in Linux Darwin; do
   check --pythonplatform "$platform" tools tools/agent-wait/agent-wait
-  check --pythonplatform "$platform" -p tools/agent-usage \
-    tools/agent-usage tools/agent-usage/agent-usage
 done
 check -p tools/worktree-cleanup
 exit "$status"

@@ -7,7 +7,6 @@
   "reportPossiblyUnboundVariable": "error",
   "include": ["tools"],
   "exclude": [
-    "tools/agent-usage",
     "tools/worktree-cleanup",
     "**/__pycache__",
     "**/node_modules"

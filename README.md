@@ -36,7 +36,6 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 | `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux, python3, tmux, op |
 | [`cdp-session`](tools/cdp-session/README.md) | Share one approved browser DevTools (CDP) connection with fresh agent shells | macOS/Linux, python3, a Chromium browser |
 | `hf-op` | Hugging Face token routing through op-session or an existing hf login | python3 |
-| [`agent-usage`](tools/agent-usage/README.md) | Counts-only daily agent tokens, API-rate estimates and weekly tokens per merged PR | Python 3.11+, gh for PR counts |
 
 `agent-coord` and `pr-coord` (and the `pr-coordinator` skill) come from the
 [agent-coord](https://github.com/theontho/agent-coord) tool source; the rest live in this repository.
