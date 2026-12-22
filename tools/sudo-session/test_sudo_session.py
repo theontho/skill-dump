@@ -59,7 +59,7 @@ class CrossPlatformTests(unittest.TestCase):
                 ["C:\\tools\\tool.exe", "--flag"],
             )
             rel = win_broker.resolve_command([".\\bin\\tool.exe", "arg"], cwd="C:\\work")
-            self.assertEqual(rel, [os.path.normpath("C:\\work\\bin\\tool.exe"), "arg"])
+            self.assertEqual(rel, ["C:\\work\\bin\\tool.exe", "arg"])
 
     def test_windows_local_pipe_name_validation(self):
         self.assertEqual(
