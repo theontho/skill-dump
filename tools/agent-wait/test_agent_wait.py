@@ -73,8 +73,8 @@ class WaitTest(unittest.TestCase):
         self.env = {
             **os.environ,
             "PATH": f"{self.root}{os.pathsep}{os.defpath}",
-            "AGENT_coord_RUNTIME_DIR": str(self.root / "runtime"),
-            "AGENT_coord_STATE_DIR": str(self.root / "state"),
+            "AGENT_COORD_RUNTIME_DIR": str(self.root / "runtime"),
+            "AGENT_COORD_STATE_DIR": str(self.root / "state"),
         }
         if WINDOWS:
             # The gh.exe fixture is a copy of the native Python executable.
