@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import array
 import errno
-import fcntl
 import getpass
 import json
 import os
@@ -20,7 +19,12 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Mapping, Sequence, TypedDict, cast
+from typing import BinaryIO, Mapping, Sequence, TypedDict, cast
+
+if sys.platform == "win32":
+    import win_broker
+else:
+    import fcntl
 
 
 ROOT = Path(__file__).resolve()
@@ -31,7 +35,7 @@ STATE_ROOT = Path(os.environ.get(
 ))
 RUNTIME = Path(os.environ.get(
     "XDG_RUNTIME_DIR",
-    f"/run/user/{os.getuid()}" if sys.platform.startswith("linux") else str(STATE_ROOT),
+    f"/run/user/{os.getuid()}" if sys.platform == "linux" else str(STATE_ROOT),
 )) / "sudo-session"
 ADDRESS = RUNTIME / "control.sock"
 SUDO = "/usr/bin/sudo"
@@ -52,17 +56,21 @@ USAGE
   sudo-session run [--] COMMAND [ARG ...]
   sudo-session exec [--] COMMAND [ARG ...]
   sudo-session stop
+  sudo-session install-task     (Windows: one-time UAC setup for unattended broker)
+  sudo-session uninstall-task   (Windows: remove scheduled task and stop broker)
   sudo-session help [start|extend]
   sudo-session --help
 
 COMMANDS
-  start     Authenticate directly with sudo in a private local or SSH terminal.
+  start     Authenticate directly with sudo in a private local or SSH terminal,
+            or via a native Windows UAC elevation prompt on Windows.
             From a non-interactive agent, use --terminal to open Terminal.app
-            on macOS, or a Linux desktop terminal. The person approves there.
+            on macOS, a Linux desktop terminal, or Windows UAC. The person
+            approves there.
             Default lifetime: 1h. -d/--duration accepts positive whole numbers
             with s (seconds), m (minutes), h (hours), or d (days).
             No suffix means seconds. Examples: 90s, 30m, 12h, 1d.
-            --ssh is an optional marker; both modes need a real terminal.
+            --ssh is an optional marker; both modes need a real terminal on Unix.
             On an active session, an explicit --duration extends it to at
             least DURATION from now; without one it is left unchanged.
   extend    Give an active session at least DURATION remaining from now.
@@ -143,10 +151,10 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts) or "0s"
 
 
-def start_parser(prog: str = "sudo-session start") -> argparse.ArgumentParser:
+def start_parser(prog: str = "sudo-session start", *, internal: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Authenticate in a private terminal; it is released once sudo accepts the password.",
+        description="Authenticate in a private terminal (or via Windows UAC); it is released once approved.",
         epilog=(
             "Examples: sudo-session start --duration 12h; "
             "ssh -t USER@HOST sudo-session start --ssh --duration 12h. "
@@ -156,11 +164,16 @@ def start_parser(prog: str = "sudo-session start") -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--ssh", action="store_true", help="mark an SSH-terminal login (no desktop needed)")
-    parser.add_argument("--terminal", action="store_true", help="open a real terminal for approval")
+    parser.add_argument("--terminal", action="store_true", help="open a real terminal (or Windows UAC) for approval")
     parser.add_argument(
         "-d", "--duration", type=parse_duration, default=None, metavar="DURATION",
         help="session lifetime, e.g. 90s, 30m, 12h, 1d; default: 1h; bare numbers mean seconds",
     )
+    if internal:
+        parser.add_argument("--state-root", default=None, help=argparse.SUPPRESS)
+        parser.add_argument("--pipe", default=None, help=argparse.SUPPRESS)
+        parser.add_argument("--persistent", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -183,16 +196,20 @@ def extend_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def audit(message: str) -> None:
-    STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(STATE_ROOT / "audit.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+def audit(message: str, *, state_root: Path | None = None) -> None:
+    root = state_root or STATE_ROOT
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(root / "audit.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(descriptor, "a") as stream:
         stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} kind=sudo {message}\n")
-    if sys.platform.startswith("linux"):
+    if sys.platform == "linux":
         subprocess.run(["logger", "-t", "sudo-session", "--", message], check=True)
 
 
 def prepare_runtime() -> None:
+    if sys.platform == "win32":
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        return
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = RUNTIME.lstat()
     if RUNTIME.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -212,6 +229,8 @@ def receive_exact(connection: socket.socket, size: int) -> bytes:
 def send_payload(
     connection: socket.socket, payload: Mapping[str, object], descriptors: Sequence[int] = (),
 ) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("Unix descriptor passing is not supported on Windows")
     data = json.dumps(payload).encode()
     if len(data) > 65536:
         raise ValueError("Command request exceeds 64 KiB")
@@ -224,6 +243,8 @@ def send_payload(
 
 
 def receive_payload(connection: socket.socket, descriptors: array.array[int]) -> object:
+    if sys.platform == "win32":
+        raise RuntimeError("Unix descriptor passing is not supported on Windows")
     header, ancillary, flags, _ = connection.recvmsg(4, socket.CMSG_SPACE(3 * descriptors.itemsize))
     for level, kind, value in ancillary:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
@@ -244,6 +265,7 @@ class _ReplyRequired(TypedDict):
 
 class Reply(_ReplyRequired, total=False):
     remaining: int
+    persistent: bool
     error: str
 
 
@@ -254,9 +276,16 @@ def parse_reply(value: object) -> Reply:
     fields = cast("dict[str, object]", value)  # JSON object keys are always strings
     if (not isinstance(fields.get("code"), int)
             or ("remaining" in fields and not isinstance(fields["remaining"], int))
+            or ("persistent" in fields and not isinstance(fields["persistent"], bool))
             or ("error" in fields and not isinstance(fields["error"], str))):
         raise RuntimeError("Invalid reply from credential session")
     return cast(Reply, fields)
+
+
+def format_status(reply: Reply) -> str:
+    if reply.get("persistent"):
+        return "active (persistent)"
+    return f"active ({format_duration(remaining(reply))} remaining)"
 
 
 def remaining(reply: Reply) -> int:
@@ -277,7 +306,21 @@ def command_arguments(value: object) -> list[str] | None:
     return arguments
 
 
-def request(payload: Mapping[str, object], descriptors: Sequence[int] = ()) -> Reply:
+def request(
+    payload: Mapping[str, object],
+    descriptors: Sequence[int] = (),
+    *,
+    stdin_stream: BinaryIO | None = None,
+    stdout_stream: BinaryIO | None = None,
+    stderr_stream: BinaryIO | None = None,
+) -> Reply:
+    if sys.platform == "win32":
+        return cast(Reply, win_broker.request(
+            payload,
+            stdin_stream=stdin_stream,
+            stdout_stream=stdout_stream,
+            stderr_stream=stderr_stream,
+        ))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         try:
             connection.connect(str(ADDRESS))
@@ -317,7 +360,7 @@ def respond(connection: socket.socket, payload: Mapping[str, object]) -> None:
 
 
 def remove_legacy_grant() -> None:
-    if not sys.platform.startswith("linux"):
+    if sys.platform != "linux":
         return
     unit = f"sudo-session-expire-{os.getuid()}.timer"
     timer = subprocess.run(["systemctl", "is-active", "--quiet", unit])
@@ -340,9 +383,28 @@ def detach_clients() -> None:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def serve(duration: float | None = None) -> None:
+def serve(
+    duration: float | None = None,
+    *,
+    pipe: str | None = None,
+    state_root: Path | None = None,
+    persistent: bool = False,
+    detach: bool = False,
+) -> None:
     if duration is None:
         duration = DURATION
+    if sys.platform == "win32":
+        effective_root = state_root or STATE_ROOT
+        if detach and win_broker.maybe_breakaway_serve(
+            ROOT, duration, effective_root, pipe=pipe, persistent=persistent,
+        ):
+            return
+        def _audit(message: str) -> None:
+            audit(message, state_root=state_root)
+        win_broker.serve(
+            duration, audit=_audit, format_duration=format_duration, pipe=pipe, persistent=persistent,
+        )
+        return
     prepare_runtime()
     with (RUNTIME / "lock").open("a") as lock:
         try:
@@ -472,7 +534,130 @@ def extend(duration: int) -> Reply | None:
     return reply
 
 
+def _start_windows(duration: int | None = None) -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows startup is only supported on Windows")
+    if duration is not None:
+        reply = extend(duration)
+        if reply is not None:
+            print(format_status(reply))
+            return reply["code"]
+    duration = duration or DURATION
+    try:
+        result = request({"action": "status"})
+    except (FileNotFoundError, ConnectionRefusedError):
+        result = Reply(code=1)
+    if result["code"] == 0:
+        if result.get("persistent"):
+            print("active (persistent)")
+            return 0
+        print(
+            f"Sudo session already active ({format_duration(remaining(result))} remaining).\n"
+            "Existing session unchanged. To extend it, run:\n"
+            f"  sudo-session extend --duration {duration}s\n"
+            "To shorten it, stop the session and authenticate again."
+        )
+        return 0
+    if pending():
+        print("UAC approval is pending; check sudo-session status.")
+        return 2
+    # If the elevated At-Logon/on-demand Scheduled Task is installed, start it with zero UAC prompt.
+    task_reply = win_broker.try_start_task()
+    if task_reply is not None and task_reply["code"] == 0:
+        print(format_status(cast(Reply, task_reply)))
+        return 0
+    wait = os.environ.get("AGENT_SESSION_TERMINAL_WAIT", "300")
+    if not wait.isdecimal():
+        raise RuntimeError("AGENT_SESSION_TERMINAL_WAIT must be a whole number of seconds")
+    rem = win_broker.launch_elevated(ROOT, duration, STATE_ROOT, wait_seconds=int(wait))
+    print(f"active ({format_duration(rem)} remaining)")
+    return 0
+
+
+def _install_task_windows() -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("install-task is only supported on Windows")
+    extra = ["--state-root", str(STATE_ROOT)]
+    restarted = False
+    if win_broker.is_elevated():
+        win_broker.install_task_elevated(ROOT, STATE_ROOT, start_now=True)
+    else:
+        try:
+            active_reply = request({"action": "status"})
+        except (FileNotFoundError, ConnectionRefusedError):
+            active_reply = Reply(code=1)
+        if active_reply["code"] == 0:
+            exec_reply = request({
+                "action": "exec",
+                "args": [sys.executable, str(ROOT), "_install-task", *extra, "--no-start"],
+                "cwd": str(ROOT.parent),
+            })
+            if error := exec_reply.get("error"):
+                raise RuntimeError(error)
+            if exec_reply["code"] != 0:
+                raise RuntimeError(f"Failed to install scheduled task (exit code {exec_reply['code']})")
+            try:
+                request({"action": "stop"})
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            time.sleep(0.2)
+            task_reply = win_broker.try_start_task()
+            if task_reply is not None and task_reply["code"] == 0:
+                print(f"installed scheduled task '{win_broker.task_name()}'; {format_status(cast(Reply, task_reply))}")
+                return 0
+            restarted = True
+        else:
+            win_broker.run_elevated_setup(ROOT, "_install-task", extra, STATE_ROOT)
+    # Wait briefly for the newly started task's named-pipe broker to come up.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            reply = request({"action": "status"})
+            if reply["code"] == 0:
+                print(f"installed scheduled task '{win_broker.task_name()}'; {format_status(reply)}")
+                return 0
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        time.sleep(0.1)
+    if restarted:
+        raise RuntimeError(f"Installed task '{win_broker.task_name()}', but broker did not restart")
+    print(f"installed scheduled task '{win_broker.task_name()}' (broker starting)")
+    return 0
+
+
+def _uninstall_task_windows() -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("uninstall-task is only supported on Windows")
+    if win_broker.is_elevated():
+        win_broker.uninstall_task_elevated()
+    else:
+        try:
+            active_reply = request({"action": "status"})
+        except (FileNotFoundError, ConnectionRefusedError):
+            active_reply = Reply(code=1)
+        if active_reply["code"] == 0:
+            exec_reply = request({
+                "action": "exec",
+                "args": [sys.executable, str(ROOT), "_uninstall-task"],
+                "cwd": str(ROOT.parent),
+            })
+            if error := exec_reply.get("error"):
+                raise RuntimeError(error)
+            if exec_reply["code"] != 0:
+                raise RuntimeError(f"Failed to remove scheduled task (exit code {exec_reply['code']})")
+        else:
+            win_broker.run_elevated_setup(ROOT, "_uninstall-task", [], STATE_ROOT)
+    try:
+        request({"action": "stop"})
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    print(f"removed scheduled task '{win_broker.task_name()}' and stopped session")
+    return 0
+
+
 def start(duration: int | None = None) -> int:
+    if sys.platform == "win32":
+        return _start_windows(duration)
     if duration is not None:
         reply = extend(duration)
         if reply is not None:
@@ -525,6 +710,8 @@ def terminal_unit_active() -> bool:
 
 
 def pending() -> bool:
+    if sys.platform == "win32":
+        return win_broker.pending(STATE_ROOT)
     return subprocess.run(
         [*TMUX, "has-session", "-t", "auth"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -577,6 +764,8 @@ def launch_terminal(duration: int) -> bool:
 
 
 def start_in_terminal(duration: int | None = None) -> int:
+    if sys.platform == "win32":
+        return _start_windows(duration)
     if duration is not None:
         reply = extend(duration)
         if reply is not None:
@@ -624,9 +813,47 @@ def main() -> int:
         (start_parser() if args[0] == "start" else extend_parser()).print_help()
         return 0
     if action == "_serve":
-        options = start_parser("sudo-session _serve").parse_args(args)
-        serve(options.duration)
+        options = start_parser("sudo-session _serve", internal=True).parse_args(args)
+        raw_state = getattr(options, "state_root", None)
+        state_override = Path(raw_state) if isinstance(raw_state, str) and raw_state else None
+        serve(
+            options.duration,
+            pipe=getattr(options, "pipe", None),
+            state_root=state_override,
+            persistent=bool(getattr(options, "persistent", False)),
+            detach=bool(getattr(options, "detach", False)),
+        )
         return 0
+    if action in ("_install-task", "_uninstall-task"):
+        if sys.platform != "win32":
+            raise RuntimeError(f"{action} is only supported on Windows")
+        setup = argparse.ArgumentParser(prog=f"sudo-session {action}")
+        setup.add_argument("--state-root", default=None)
+        setup.add_argument("--result-file", default=None)
+        setup.add_argument("--no-start", action="store_true")
+        opts = setup.parse_args(args)
+        res_file = Path(opts.result_file) if opts.result_file else None
+        try:
+            if action == "_install-task":
+                root_path = Path(opts.state_root) if opts.state_root else STATE_ROOT
+                win_broker.install_task_elevated(ROOT, root_path, start_now=not opts.no_start)
+            else:
+                win_broker.uninstall_task_elevated()
+            if res_file is not None:
+                res_file.write_text(json.dumps({"ok": True}), encoding="utf-8")
+            return 0
+        except Exception as err:
+            if res_file is not None:
+                res_file.write_text(json.dumps({"ok": False, "error": str(err)}), encoding="utf-8")
+            raise
+    if action == "install-task":
+        if args:
+            raise RuntimeError("Usage: sudo-session install-task")
+        return _install_task_windows()
+    if action == "uninstall-task":
+        if args:
+            raise RuntimeError("Usage: sudo-session uninstall-task")
+        return _uninstall_task_windows()
     if action == "start":
         options = start_parser().parse_args(args)
         if options.terminal:
@@ -650,16 +877,19 @@ def main() -> int:
             reply = request({"action": action})
         except (FileNotFoundError, ConnectionRefusedError):
             if action == "status" and pending():
-                print("Sudo approval is pending in the existing terminal; do not restart it.")
+                if sys.platform == "win32":
+                    print("UAC approval is pending; do not restart it.")
+                else:
+                    print("Sudo approval is pending in the existing terminal; do not restart it.")
                 return 2
-            if action == "stop" and pending():
+            if action == "stop" and pending() and sys.platform != "win32":
                 subprocess.run([*TMUX, "kill-session", "-t", "auth"], check=True)
             print("stopped")
             return 1 if action == "status" else 0
         if error := reply.get("error"):
             raise RuntimeError(error)
         if action == "status":
-            print(f"active ({format_duration(remaining(reply))} remaining)" if reply["code"] == 0 else "stopped")
+            print(format_status(reply) if reply["code"] == 0 else "stopped")
         else:
             print("sudo session stopped")
         return reply["code"]
@@ -675,11 +905,29 @@ def main() -> int:
     if not args:
         raise RuntimeError("No command specified")
     try:
-        reply = request(
-            {"action": "exec", "args": args, "cwd": os.getcwd()},
-            [sys.stdin.fileno(), sys.stdout.fileno(), sys.stderr.fileno()],
-        )
+        if sys.platform == "win32":
+            has_stdin = False
+            stdin_stream: BinaryIO | None = None
+            try:
+                if sys.stdin is not None and not sys.stdin.isatty():
+                    stdin_stream = sys.stdin.buffer
+                    has_stdin = True
+            except (OSError, AttributeError, ValueError):
+                has_stdin = False
+            reply = request(
+                {"action": "exec", "args": args, "cwd": os.getcwd(), "has_stdin": has_stdin},
+                stdin_stream=stdin_stream,
+                stdout_stream=sys.stdout.buffer,
+                stderr_stream=sys.stderr.buffer,
+            )
+        else:
+            reply = request(
+                {"action": "exec", "args": args, "cwd": os.getcwd()},
+                [sys.stdin.fileno(), sys.stdout.fileno(), sys.stderr.fileno()],
+            )
     except (FileNotFoundError, ConnectionRefusedError):
+        if sys.platform == "win32":
+            raise RuntimeError("No active sudo session; run 'sudo-session start' to approve elevation via UAC") from None
         raise RuntimeError("No active sudo session; authenticate over SSH with sudo-session start --ssh") from None
     if error := reply.get("error"):
         raise RuntimeError(error)
@@ -690,5 +938,11 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, RuntimeError) as error:
-        print(f"sudo-session: {error}", file=sys.stderr)
+        if sys.stderr is not None:
+            print(f"sudo-session: {error}", file=sys.stderr)
+        else:
+            try:
+                audit(f"error={error}")
+            except OSError:
+                pass
         sys.exit(1)

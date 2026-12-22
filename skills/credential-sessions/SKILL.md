@@ -9,7 +9,8 @@ metadata:
 
 # Persistent credential sessions
 
-Use the installed `op-session` and `sudo-session` helpers on macOS and Linux.
+Use the installed `op-session` (macOS and Linux) and `sudo-session` (macOS,
+Linux, and Windows) helpers.
 Their canonical sources and tests are `tools/op-session/` and
 `tools/sudo-session/` in the skill-dump repository. Read its `AGENTS.md` before
 changing them. The clone at `~/.local/share/skill-dump` is a deployment; edit a
@@ -22,9 +23,14 @@ Never capture or reuse an administrator or 1Password account password.
    Exit 0 means a local lease is active, 2 means approval is already pending,
    and 1 means inactive. Resume pending approval without stopping or restarting it.
 2. If inactive, run `op-session start` or `sudo-session start` once in an
-   interactive terminal. From a non-interactive harness, add `--terminal` to
-   open a real terminal for the person's approval. Do not emulate a terminal
-   inside a short-lived harness: its process cleanup may revoke the grant.
+   interactive terminal. From a non-interactive harness on macOS/Linux, add
+   `--terminal` to open a real terminal for the person's approval. On Windows,
+   `sudo-session install-task` (one-time UAC) installs an At-Logon + on-demand
+   elevated Scheduled Task for unattended reuse across reboots; otherwise
+   `sudo-session start` triggers a native UAC elevation prompt for a
+   time-limited elevated named-pipe broker without requiring Windows `sudo.exe`.
+   Do not emulate a terminal inside a short-lived harness: its process cleanup
+   may revoke the grant.
    Password (CLI) sign-in adds the account to `op` once per machine; keep that
    machine's sign-in address and email in `op-session configure --address ...
    --email ...` (or `--from-app`) so the person types only the Secret Key and

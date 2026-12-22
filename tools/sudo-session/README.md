@@ -1,8 +1,49 @@
-# Sudo sessions on macOS and Linux
+# Sudo sessions on macOS, Linux, and Windows
 
 Use `sudo-session --help` for a complete command reference, security scope,
 examples, and exit status information. `sudo-session start --help` documents
 authentication options.
+
+## Windows (native UAC)
+
+On Windows, `sudo-session start` (or `sudo-session start --terminal`) triggers a
+single native Windows UAC prompt (`ShellExecuteExW` with `"runas"`) and launches
+a hidden, time-limited elevated broker process. No password is ever captured or
+stored by this helper, and Windows `sudo.exe` does not need to be enabled.
+
+```powershell
+# Recommended for unattended work: approve UAC once to install the At-Logon elevated task
+sudo-session install-task
+
+# Or start a time-limited UAC session on demand:
+sudo-session status
+sudo-session start --duration 1h
+sudo-session run -- whoami /groups
+sudo-session stop
+sudo-session uninstall-task
+```
+
+`sudo-session install-task` asks for UAC **once** to register an At-Logon +
+on-demand Windows Scheduled Task (`RunLevel=HighestAvailable`, running as your
+user account with a task ACL granting only `SYSTEM`, `Administrators`, and
+Read+Execute to your user SID). After that, Windows starts the audited broker
+automatically at logon (and `sudo-session start` restarts it via `schtasks /Run`
+with zero UAC prompt if stopped), while UAC remains enabled for everything else
+on the machine.
+
+Fresh PowerShell, `cmd`, and Git Bash shells reuse the same elevated session via
+a per-user named pipe (`\\.\pipe\sudo-session-<USER_SID>`). The pipe is created
+with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, owner
+`BUILTIN\Administrators`, a DACL granting only `SYSTEM`, `Administrators`, and
+the owning user (excluding `FILE_CREATE_PIPE_INSTANCE`), and a Medium mandatory
+label (`S:(ML;;NW;;;ME)`) so Medium-integrity shells of the same user can connect
+while Low-integrity/AppContainer processes and other users are blocked by the
+kernel. Each client verifies the pipe owner is `Administrators` or `SYSTEM`, and
+the broker verifies each client's process token SID matches the owning user.
+If started from an already-elevated Administrator terminal, the broker starts
+directly without a redundant UAC prompt.
+
+## macOS and Linux
 
 Authenticate from a private SSH terminal, not Copilot chat:
 
@@ -110,5 +151,6 @@ removes its passwordless grant and requires fresh terminal authentication.
 Its existing expiry timer can safely finish later. `start` without `--ssh`
 uses the same terminal-based authentication and requires a real terminal.
 
-Source: `sudo_session.py`. Installed as `~/.local/bin/sudo-session` by `skill-dump install`.
-No desktop session or browser authentication endpoint is required.
+Source: `sudo_session.py` (and `win_broker.py` on Windows). Installed as
+`~/.local/bin/sudo-session` (plus `sudo-session.cmd` on Windows) by
+`skill-dump install`. No browser authentication endpoint is required.
