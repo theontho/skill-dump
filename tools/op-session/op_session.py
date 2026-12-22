@@ -756,7 +756,9 @@ def start_command(action: str, arguments: list[str]) -> int:
         remote = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
         console = sys.platform.startswith("linux") and not (
             os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        cli = not in_terminal and (remote or console or duration > APP_LIMIT_SECONDS)
+        # A terminal opened with --terminal runs on this machine's desktop, so
+        # only the app's time limit forces CLI sign-in there.
+        cli = duration > APP_LIMIT_SECONDS or (not in_terminal and (remote or console))
         auth_mode = "cli" if cli else "app"
     require_command(KIND)
     account_settings()  # Report a broken config before any terminal or approval step.

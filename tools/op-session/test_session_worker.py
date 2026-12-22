@@ -476,6 +476,23 @@ else:
                 recorded.unlink()
         self.assertEqual(self.calls(), [])
 
+    def test_terminal_launch_uses_cli_beyond_app_limit_and_app_within_it(self) -> None:
+        launcher = self.bin / "fake-terminal"
+        launcher.write_text(
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$TEST_ROOT/terminal-args\"\n"
+        )
+        launcher.chmod(0o755)
+        self.env["AGENT_SESSION_TERMINAL"] = str(launcher)
+        self.env["AGENT_SESSION_TERMINAL_WAIT"] = "0"
+        for duration, mode in (("24h", "--cli"), ("2h", "--app")):
+            with self.subTest(duration=duration):
+                result = self.run_helper("start", "--terminal", "-d", duration)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                recorded = self.temporary / "terminal-args"
+                self.wait_for(recorded.exists, "Terminal launcher did not run")
+                self.assertIn(mode, recorded.read_text())
+                recorded.unlink()
+
     def test_noninteractive_start_explains_terminal_flow(self) -> None:
         result = self.run_helper("start")
         self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
