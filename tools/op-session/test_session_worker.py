@@ -25,6 +25,7 @@ class Call(TypedDict):
     args: list[str]
     tty: str | None
     app: str
+    secret_key: bool
 
 
 class WorkerTests(unittest.TestCase):
@@ -46,7 +47,8 @@ args = sys.argv[1:]
 root = Path(os.environ["TEST_ROOT"])
 with (root/"op-calls.jsonl").open("a") as f:
     f.write(json.dumps({"args":args,"tty":tty,
-                        "app":os.environ.get("OP_BIOMETRIC_UNLOCK_ENABLED","true")})+"\\n")
+                        "app":os.environ.get("OP_BIOMETRIC_UNLOCK_ENABLED","true"),
+                        "secret_key":"OP_SECRET_KEY" in os.environ})+"\\n")
 cli_only = os.environ.get("OP_BIOMETRIC_UNLOCK_ENABLED") == "false"
 if os.environ.get("TEST_SPAWN_DAEMON") and not (root/"daemon.pid").exists():
     # Like op, the first call starts a detached daemon that inherits stderr.
@@ -69,7 +71,10 @@ elif args[:2] == ["account","add"]:
             address = input("Sign-in address: ")
         if email is None:
             email = input("Email address: ")
-        if getpass.getpass("Secret Key: ") != "fake-test-key":
+        if os.environ.get("OP_SECRET_KEY"):
+            if os.environ["OP_SECRET_KEY"] != os.environ.get("TEST_APP_SECRET_KEY"):
+                sys.exit(25)
+        elif getpass.getpass("Secret Key: ") != "fake-test-key":
             sys.exit(24)
     (root/"cli-account").write_text(json.dumps(
         [{"url": address or "example.1password.test", "email": email or "test@example.invalid"}]))
@@ -81,6 +86,14 @@ elif args[:2] == ["account","list"]:
         sys.exit(1)
     print(os.environ.get("TEST_APP_ACCOUNTS",
                          '[{"url":"example.1password.test","email":"test@example.invalid"}]'))
+elif args[:2] == ["item","list"] and not cli_only and "TEST_APP_ITEMS" in os.environ:
+    print(os.environ["TEST_APP_ITEMS"])
+elif args[:2] == ["item","get"] and not cli_only and "TEST_APP_ITEMS" in os.environ:
+    key = os.environ.get("TEST_APP_SECRET_KEY", "")
+    print(json.dumps({"id": args[2], "fields": [
+        {"id": "username", "label": "email", "value": "test@example.invalid"},
+        {"id": "account-key", "label": "secret key", "type": "CONCEALED",
+         "value": key if args[2] == "account-item" else ""}]}))
 elif args[:1] == ["signin"]:
     time.sleep(float(os.environ.get("TEST_SIGNIN_DELAY","0")))
     if os.environ.get("TEST_SIGNIN_FAILURE"):
@@ -497,6 +510,51 @@ else:
         self.finish_start()
         self.assertEqual(sum(c["args"][:2] == ["account", "add"] for c in self.calls()), 1)
         self.assertFalse((self.temporary / "never").exists())
+
+    APP_SECRET_KEY = "A3-ABCDEF-GHJKL-MNPQR-STVWX-YZ234-56789"
+
+    def app_items(self) -> str:
+        return json.dumps([
+            {"id": "other-user", "title": "1Password Account (Other)",
+             "urls": [{"href": "https://example.1password.test"}],
+             "additional_information": "other@example.invalid"},
+            {"id": "account-item", "title": "1Password Account (Test)",
+             "urls": [{"href": "https://example.1password.test/"}],
+             "additional_information": "test@example.invalid"},
+            {"id": "unrelated", "title": "Forum", "urls": [{"href": "https://example.test"}]}])
+
+    def test_enrollment_reads_secret_key_from_app_and_asks_only_for_password(self) -> None:
+        self.write_config("address=example.1password.test", "email=test@example.invalid")
+        self.env["TEST_INTERACTIVE_CLI"] = "1"
+        self.env["TEST_APP_ITEMS"] = self.app_items()
+        self.env["TEST_APP_SECRET_KEY"] = self.APP_SECRET_KEY
+        self.begin_start(action="signin")
+        self.answer_prompt("Account password: ", "fake-test-password")
+        output = self.finish_start()
+        self.assertNotIn("Secret Key:", output)
+        self.assertNotIn(self.APP_SECRET_KEY, output)
+        log = self.run_helper("logs")
+        self.assertNotIn(self.APP_SECRET_KEY, log.stdout)
+        adds = [c for c in self.calls() if c["args"][:2] == ["account", "add"]]
+        self.assertEqual(len(adds), 1)
+        self.assertTrue(adds[0]["secret_key"])
+        gets = [c["args"][2] for c in self.calls() if c["args"][:2] == ["item", "get"]]
+        self.assertEqual(gets, ["account-item"])
+        self.assertFalse(any(c["secret_key"] for c in self.calls()
+                             if c["args"][:1] == ["signin"]))
+        self.assertEqual(self.run_helper("whoami").returncode, 0)
+
+    def test_enrollment_over_ssh_does_not_read_secret_key_from_app(self) -> None:
+        self.write_config("address=example.1password.test", "email=test@example.invalid")
+        self.env["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
+        self.env["TEST_INTERACTIVE_CLI"] = "1"
+        self.env["TEST_APP_ITEMS"] = self.app_items()
+        self.env["TEST_APP_SECRET_KEY"] = self.APP_SECRET_KEY
+        self.begin_start(action="signin")
+        self.answer_prompt("Secret Key: ", "fake-test-key")
+        self.answer_prompt("Account password: ", "fake-test-password")
+        self.finish_start()
+        self.assertFalse(any(c["args"][:1] == ["item"] for c in self.calls()))
 
     def test_configured_address_selects_among_several_cli_accounts(self) -> None:
         self.env["TEST_CLI_ACCOUNTS"] = json.dumps([

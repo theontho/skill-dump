@@ -24,6 +24,9 @@ from typing import IO, cast
 KIND = "op"
 ROOT = Path(__file__).resolve().parent
 HELPER = ROOT / "op_session.py"
+# Seconds to wait for a desktop-app approval when reading the Secret Key.
+APP_TIMEOUT = float(os.environ.get("AGENT_SESSION_OP_APP_TIMEOUT") or 120)
+SECRET_KEY = re.compile(r"A3-[A-Z0-9]{6}(?:-[A-Z0-9]{5,6}){3,6}")
 
 
 def account_host(url: str) -> str:
@@ -69,10 +72,12 @@ class Worker:
         print(message, file=sys.stderr, flush=True)
         self.record(message + "\n")
 
-    def op(self, *arguments: str, stdout: int | None = None) -> tuple[int, str]:
+    def op(self, *arguments: str, stdout: int | None = None,
+           env: dict[str, str] | None = None) -> tuple[int, str]:
         """Run op on this TTY, copying its stderr to the log. Never log stdout:
         op signin returns the session token there."""
-        process = subprocess.Popen(["op", *arguments], stdout=stdout, stderr=subprocess.PIPE)
+        process = subprocess.Popen(["op", *arguments], stdout=stdout, stderr=subprocess.PIPE,
+                                   env=env)
         assert process.stderr is not None
         copier = threading.Thread(target=self.tee, args=(process.stderr,), daemon=True)
         copier.start()
@@ -101,17 +106,75 @@ class Worker:
                                            stdout=subprocess.PIPE))
 
     def enroll(self) -> None:
-        """Add the configured account so op asks only for the Secret Key and password."""
+        """Add the configured account so op asks only for the account password.
+
+        The Secret Key comes from the account's own item in the 1Password app
+        when the app is reachable, else op asks for it."""
         arguments = ["account", "add", "--address", self.address]
         if self.email:
             arguments += ["--email", self.email]
         if self.shorthand:
             arguments += ["--shorthand", self.shorthand]
         who = f"{self.address} ({self.email})" if self.email else self.address
+        self.status("reading Secret Key from the 1Password app")
+        secret_key = self.secret_key_from_app()
+        self.status("adding 1Password account to the CLI")
+        if secret_key:
+            print(f"Adding {who} to the 1Password CLI with the Secret Key saved in your "
+                  "1Password app; enter only your account password.", flush=True)
+            status, _ = self.op(*arguments, env={**os.environ, "OP_SECRET_KEY": secret_key})
+            if status != 0:
+                raise SystemExit(status)
+            return
         print(f"Adding {who} to the 1Password CLI; enter its Secret Key and account "
               "password when asked.", flush=True)
-        self.status("adding 1Password account to the CLI")
         self.checked(*arguments)
+
+    def app_op(self, *arguments: str) -> str | None:
+        """Run op through the desktop app integration; stdout or None. Never log stdout."""
+        environment = dict(os.environ)
+        environment.pop("OP_BIOMETRIC_UNLOCK_ENABLED", None)
+        try:
+            result = subprocess.run(["op", *arguments], env=environment, check=False,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, timeout=APP_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    def secret_key_from_app(self) -> str | None:
+        """The configured account's Secret Key from its "1Password Account" item.
+
+        Skipped over SSH (an approval prompt would appear on the remote screen)
+        and without a configured address. The key goes only into op's
+        environment; it is never printed or logged."""
+        if (not self.address or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY")
+                or os.environ.get("AGENT_SESSION_OP_NO_APP_KEY")):
+            return None
+        host = account_host(self.address)
+        email = self.email.lower()
+        listing = self.app_op("account", "list", "--format", "json")
+        if listing is None:
+            self.record("1Password app not reachable; asking for the Secret Key\n")
+            return None
+        print("Reading your Secret Key from the 1Password app (approve there if asked).",
+              flush=True)
+        account = self.address
+        for entry in parse_app_accounts(listing):
+            if (account_host(entry.get("url", "")) == host
+                    and (not email or entry.get("email", "").lower() == email)):
+                account = entry.get("user_uuid") or entry.get("account_uuid") or account
+                break
+        items = self.app_op("item", "list", "--account", account, "--categories", "Login",
+                            "--format", "json")
+        for item_id in account_item_ids(items or "[]", host, email):
+            item = self.app_op("item", "get", item_id, "--account", account, "--format", "json")
+            key = secret_key_field(item or "")
+            if key:
+                self.record("read Secret Key from the 1Password app\n")
+                return key
+        self.record("no Secret Key item found in the 1Password app; asking for it\n")
+        return None
 
     def ensure_cli_account(self) -> None:
         self.status("listing 1Password CLI accounts")
@@ -310,6 +373,69 @@ def parse_accounts(text: str) -> list[Account]:
             if account.get("url"):
                 accounts.append(account)
     return accounts
+
+
+def json_list(text: str) -> list[dict[str, object]]:
+    try:
+        data: object = json.loads(text or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [cast(dict[str, object], entry) for entry in cast(list[object], data)
+            if isinstance(entry, dict)]
+
+
+def parse_app_accounts(text: str) -> list[Account]:
+    """url, email and ids from the app's `op account list --format json`."""
+    return [{key: value for key in ("url", "email", "user_uuid", "account_uuid")
+             if isinstance(value := entry.get(key), str) and value}
+            for entry in json_list(text)]
+
+
+def account_item_ids(text: str, host: str, email: str) -> list[str]:
+    """Login items for this sign-in address and email, "1Password Account" titles first."""
+    found: list[tuple[bool, str]] = []
+    for entry in json_list(text):
+        item_id, title = entry.get("id"), entry.get("title")
+        urls = entry.get("urls")
+        if not isinstance(item_id, str) or not isinstance(urls, list):
+            continue
+        hrefs = [href for url in cast(list[object], urls) if isinstance(url, dict)
+                 and isinstance(href := cast(dict[str, object], url).get("href"), str)]
+        if not any(account_host(href) == host for href in hrefs):
+            continue
+        username = entry.get("additional_information")
+        if email and isinstance(username, str) and username and username.lower() != email:
+            continue
+        titled = isinstance(title, str) and title.startswith("1Password Account")
+        found.append((not titled, item_id))
+    return [item_id for _, item_id in sorted(found)][:5]
+
+
+def secret_key_field(text: str) -> str | None:
+    """The Secret Key field of a "1Password Account" item, if it looks valid."""
+    try:
+        data: object = json.loads(text) if text else {}
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    fields = cast(dict[str, object], data).get("fields")
+    if not isinstance(fields, list):
+        return None
+    for field in cast(list[object], fields):
+        if not isinstance(field, dict):
+            continue
+        entry = cast(dict[str, object], field)
+        label = entry.get("label")
+        if entry.get("id") != "account-key" and not (
+                isinstance(label, str) and label.lower() == "secret key"):
+            continue
+        value = entry.get("value")
+        if isinstance(value, str) and SECRET_KEY.fullmatch(value.strip()):
+            return value.strip()
+    return None
 
 
 def main(argv: list[str]) -> int:

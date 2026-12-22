@@ -35,7 +35,12 @@ account password in the terminal (`OP_BIOMETRIC_UNLOCK_ENABLED=false`). The
 first time on a machine, it adds the account to the CLI with `op account add`.
 With a configured address and email it passes them on, so `op` asks only for
 the Secret Key and password; later sign-ins ask only for the password.
-Without them, `op account add` asks for all four.
+Without them, `op account add` asks for all four. When the desktop app is
+reachable (not over SSH), `op-session` first reads the Secret Key from the
+account's own "1Password Account" item through the app (approve there if asked)
+and hands it to `op account add` in `OP_SECRET_KEY`, so even the first CLI
+sign-in asks only for the account password. The key is never printed, logged
+or stored by `op-session`; `AGENT_SESSION_OP_NO_APP_KEY=1` turns this off.
 
 `op-session configure` keeps these per-machine defaults in
 `~/.config/op-session/config` (mode 0600; `AGENT_SESSION_OP_CONFIG` moves it):
