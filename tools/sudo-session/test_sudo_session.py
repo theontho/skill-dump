@@ -94,6 +94,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
         self.assertIn(f"<UserId>{sid}</UserId>", xml)
         self.assertIn("--persistent", xml)
+        self.assertIn("-I ", xml)
         self.assertIn(f"--user-sid {sid}", xml)
 
 

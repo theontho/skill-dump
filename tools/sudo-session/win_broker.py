@@ -97,7 +97,7 @@ def task_sddl(user_sid: str) -> str:
 
 def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None = None) -> str:
     """Build Task Scheduler XML for an At-Logon + on-demand elevated sudo-session broker."""
-    args = [str(script), "_serve", "--persistent", "--user-sid", user_sid]
+    args = ["-I", str(script), "_serve", "--persistent", "--user-sid", user_sid]
     if pipe:
         args.extend(["--pipe", pipe])
     cmdline = subprocess.list2cmdline(args)
@@ -239,6 +239,7 @@ if sys.platform == "win32":
     FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
     FILE_APPEND_DATA = 0x0004
     FILE_SHARE_READ = 0x0001
+    FILE_SHARE_WRITE = 0x0002
     OPEN_ALWAYS = 4
     OPEN_EXISTING = 3
 
@@ -512,13 +513,17 @@ if sys.platform == "win32":
         _assert_not_reparse_point(log_path)
         line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} kind=sudo {message}\n".encode("utf-8")
         h = cast(int, _kernel32.CreateFileW(
-            str(log_path), FILE_APPEND_DATA, FILE_SHARE_READ, None,
+            str(log_path), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, None,
             OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, None,
         ))
         if h == INVALID_HANDLE_VALUE:
             raise _os_error(ctypes.get_last_error(), f"Cannot open {log_path}")
         try:
             _assert_not_reparse_point(log_path)
+            _apply_file_sddl(
+                log_path,
+                f"O:BAD:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMIN_SID})(A;;GR;;;BU)",
+            )
             written = wintypes.DWORD(0)
             buf = ctypes.create_string_buffer(line, len(line))
             if not _kernel32.WriteFile(h, buf, len(line), ctypes.byref(written), None):
@@ -886,7 +891,7 @@ if sys.platform == "win32":
         if not _in_job():
             return False
         exe = _broker_executable()
-        argv = [str(script), "_serve"]
+        argv = ["-I", str(script), "_serve"]
         if persistent:
             argv.append("--persistent")
         else:
@@ -918,19 +923,25 @@ if sys.platform == "win32":
         """Copy sudo_session.py and win_broker.py into Administrator-owned %ProgramData%\\sudo-session\\bin."""
         bin_dir = _ensure_admin_dir(admin_data_root() / "bin", executable=True)
         src_dir = source_script.resolve().parent
+        file_sddl = f"O:BAD:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMIN_SID})(A;;GRGX;;;BU)"
         for fname in ("sudo_session.py", "win_broker.py"):
             src = src_dir / fname
             if not src.is_file():
                 raise RuntimeError(f"Missing required broker file: {src}")
             dst = bin_dir / fname
-            tmp = bin_dir / f".{fname}.{os.getpid()}.tmp"
             _assert_not_reparse_point(dst)
-            tmp.write_bytes(src.read_bytes())
-            os.replace(tmp, dst)
-            _apply_file_sddl(
-                dst,
-                f"O:BAD:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMIN_SID})(A;;GRGX;;;BU)",
-            )
+            fd, raw_tmp = tempfile.mkstemp(prefix=f".{fname}.", suffix=".tmp", dir=str(bin_dir))
+            tmp = Path(raw_tmp)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(src.read_bytes())
+                _apply_file_sddl(tmp, file_sddl)
+                _assert_not_reparse_point(dst)
+                os.replace(tmp, dst)
+                _apply_file_sddl(dst, file_sddl)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         return bin_dir / "sudo_session.py"
 
     def _verify_expected_sid(expected_user_sid: str | None) -> str:
@@ -1051,7 +1062,7 @@ if sys.platform == "win32":
         """Run an internal elevated setup action (_install-task / _uninstall-task) via UAC."""
         exe = _broker_executable()
         caller_sid = current_user_sid()
-        argv = [str(script), subcommand, "--user-sid", caller_sid, *extra_args]
+        argv = ["-I", str(script), subcommand, "--user-sid", caller_sid, *extra_args]
         pend = _pending_file(state_root)
         pend.parent.mkdir(parents=True, exist_ok=True)
         pend.write_text(str(os.getpid()), encoding="utf-8")
@@ -1092,7 +1103,7 @@ if sys.platform == "win32":
         target = validate_local_pipe_name(pipe) if pipe else default_pipe_name(caller_sid)
         exe = _broker_executable()
         argv = [
-            str(script), "_serve",
+            "-I", str(script), "_serve",
             "--duration", f"{duration}s",
             "--pipe", target,
             "--user-sid", caller_sid,

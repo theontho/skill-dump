@@ -21,13 +21,13 @@ import sys
 import time
 from typing import BinaryIO, Mapping, Sequence, TypedDict, cast
 
+ROOT = Path(__file__).resolve()
 if sys.platform == "win32":
+    if str(ROOT.parent) not in sys.path:
+        sys.path.insert(0, str(ROOT.parent))
     import win_broker
 else:
     import fcntl
-
-
-ROOT = Path(__file__).resolve()
 STATE_ROOT = Path(os.environ.get(
     "AGENT_SESSION_STATE_HOME",
     str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) /
@@ -595,6 +595,11 @@ def _retire_windows_broker(timeout_seconds: float = 5.0) -> None:
             request({"action": "status"})
         except (FileNotFoundError, ConnectionRefusedError):
             return
+        except OSError as error:
+            # An in-flight command keeps its connected pipe instance alive while
+            # draining after the listener closes, which surfaces as ERROR_PIPE_BUSY (231).
+            if getattr(error, "winerror", None) != 231:
+                raise
         time.sleep(0.1)
 
 
