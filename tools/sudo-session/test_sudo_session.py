@@ -12,7 +12,10 @@ from typing import Generator
 import unittest
 from unittest.mock import Mock, call, patch
 
+import uuid
+
 import sudo_session as session
+import win_broker
 
 
 REAL_POPEN = subprocess.Popen
@@ -22,6 +25,80 @@ def which_without_ghostty(name: str) -> str | None:
     return None if name == "ghostty" else f"/usr/bin/{name}"
 
 
+class CrossPlatformTests(unittest.TestCase):
+    def test_duration_parsing(self):
+        for text, seconds in (("90s", 90), ("30m", 1800), ("12h", 43200), ("1d", 86400), ("60", 60)):
+            with self.subTest(text=text):
+                self.assertEqual(session.parse_duration(text), seconds)
+        for text in ("0", "0h", "-1h", "1.5h", "12hours", "1h30m", "forever"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                session.parse_duration(text)
+
+    def test_windows_pipe_sddl_security(self):
+        sid = "S-1-5-21-100-200-300-1001"
+        elevated = win_broker.pipe_sddl(sid, elevated=True)
+        self.assertTrue(elevated.startswith("O:BAD:P"))
+        self.assertIn(f"(A;;GA;;;{win_broker.SYSTEM_SID})", elevated)
+        self.assertIn(f"(A;;GA;;;{win_broker.ADMIN_SID})", elevated)
+        self.assertIn(f"(A;;0x{win_broker.CLIENT_PIPE_ACCESS:08x};;;{sid})", elevated)
+        self.assertIn("S:(ML;;NW;;;ME)", elevated)
+        # Ensure FILE_CREATE_PIPE_INSTANCE (0x0004) is NOT granted to non-admin clients.
+        self.assertEqual(win_broker.CLIENT_PIPE_ACCESS & 0x0004, 0)
+        unelevated = win_broker.pipe_sddl(sid, elevated=False)
+        self.assertNotIn("S:(ML", unelevated)
+
+    def test_windows_resolve_command_wraps_batch_files_only(self):
+        with patch.dict(os.environ, {"COMSPEC": "C:\\Windows\\System32\\cmd.exe"}):
+            batch = win_broker.resolve_command(["C:\\tools\\helper.cmd", "--flag", "value"])
+            self.assertEqual(batch[1:], ["/d", "/c", "C:\\tools\\helper.cmd", "--flag", "value"])
+            self.assertTrue(batch[0].lower().endswith("cmd.exe"))
+            with self.assertRaisesRegex(ValueError, "metacharacters"):
+                win_broker.resolve_command(["C:\\tools\\helper.cmd", "--flag", "a&calc"])
+            self.assertEqual(
+                win_broker.resolve_command(["C:\\tools\\tool.exe", "--flag"]),
+                ["C:\\tools\\tool.exe", "--flag"],
+            )
+            rel = win_broker.resolve_command([".\\bin\\tool.exe", "arg"], cwd="C:\\work")
+            self.assertEqual(rel, ["C:\\work\\bin\\tool.exe", "arg"])
+
+    def test_windows_local_pipe_name_validation(self):
+        self.assertEqual(
+            win_broker.validate_local_pipe_name(r"\\.\pipe\sudo-session-test"),
+            r"\\.\pipe\sudo-session-test",
+        )
+        for bad in (
+            r"\\remote-host\pipe\sudo-session-test",
+            r"\\.\pipe\sub\name",
+            r"\\.\pipe\\",
+            "C:\\temp\\pipe",
+        ):
+            with self.subTest(pipe=bad), self.assertRaises(ValueError):
+                win_broker.validate_local_pipe_name(bad)
+
+    def test_windows_task_xml_and_sddl(self):
+        sid = "S-1-5-21-100-200-300-1001"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUDO_SESSION_TASK_NAME", None)
+            self.assertEqual(win_broker.task_name(sid), f"sudo-session-{sid}")
+        sddl = win_broker.task_sddl(sid)
+        self.assertIn("(A;;FA;;;BA)", sddl)
+        self.assertIn("(A;;FA;;;SY)", sddl)
+        self.assertIn(f"(A;;FRFX;;;{sid})", sddl)
+        xml = win_broker.task_xml(
+            "C:\\Python\\pythonw.exe",
+            Path("C:\\ProgramData\\sudo-session\\bin\\sudo_session.py"),
+            sid,
+        )
+        self.assertIn("<RunLevel>HighestAvailable</RunLevel>", xml)
+        self.assertIn("<LogonType>InteractiveToken</LogonType>", xml)
+        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
+        self.assertIn(f"<UserId>{sid}</UserId>", xml)
+        self.assertIn("--persistent", xml)
+        self.assertIn("-I ", xml)
+        self.assertIn(f"--user-sid {sid}", xml)
+
+
+@unittest.skipIf(sys.platform == "win32", "Unix broker tests")
 class SessionTests(unittest.TestCase):
     @contextlib.contextmanager
     def broker(self, duration: float = 60) -> Generator[Path, None, None]:
@@ -321,8 +398,10 @@ class SessionTests(unittest.TestCase):
             session.remove_legacy_grant()
             run.assert_not_called()
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "legacy packet sockets are Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "legacy packet sockets are Linux-only")
     def test_running_linux_packet_session_remains_usable_after_upgrade(self):
+        if sys.platform != "linux":
+            return
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             address = Path(directory) / "control.sock"
             with session.socket.socket(session.socket.AF_UNIX, session.socket.SOCK_SEQPACKET) as server:
@@ -370,6 +449,8 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(replies, [{"code": 0}])
 
     def test_legacy_grant_is_removed_before_fresh_authentication(self):
+        if sys.platform == "win32":
+            return
         with (patch.object(session.sys, "platform", "linux"),
               patch.object(session, "audit"),
               patch.object(session.subprocess, "run") as run):
@@ -387,6 +468,217 @@ class SessionTests(unittest.TestCase):
                 call([session.SUDO, "-k"], check=True),
                 call([session.SUDO, "-v"]),
             ])
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows broker tests")
+class WindowsSessionTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def broker(self, duration: float = 60, *, persistent: bool = False) -> Generator[tuple[Path, str], None, None]:
+        with tempfile.TemporaryDirectory() as directory:
+            state_root = Path(directory).resolve()
+            pipe_name = f"\\\\.\\pipe\\sudo-session-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            errors: list[Exception] = []
+
+            def worker() -> None:
+                try:
+                    session.serve(duration, pipe=pipe_name, persistent=persistent)
+                except Exception as error:
+                    errors.append(error)
+
+            with (patch.dict(os.environ, {
+                      "SUDO_SESSION_PIPE": pipe_name,
+                      "SUDO_SESSION_ALLOW_UNELEVATED_TEST": "1",
+                  }),
+                  patch.object(session, "STATE_ROOT", state_root),
+                  patch.object(session, "RUNTIME", state_root / "sudo-session"),
+                  patch.object(session, "audit")):
+                thread = threading.Thread(target=worker)
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while not errors:
+                        if time.monotonic() >= deadline:
+                            self.fail("Windows broker did not start")
+                        try:
+                            if session.request({"action": "status"})["code"] == 0:
+                                break
+                        except FileNotFoundError:
+                            pass
+                        time.sleep(0.02)
+                    if errors:
+                        raise errors[0]
+                    yield state_root, pipe_name
+                finally:
+                    try:
+                        session.request({"action": "stop"})
+                    except (FileNotFoundError, OSError, RuntimeError):
+                        pass
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive(), "Windows broker failed to stop")
+                    if errors:
+                        raise errors[0]
+
+    def test_streams_arguments_working_directory_and_exit_status(self):
+        with self.broker() as (state_root, _):
+            stdin = io.BytesIO(b"private input")
+            stdout = io.BytesIO()
+            stderr = io.BytesIO()
+            code = (
+                "import os,sys; print(os.getcwd()); print(sys.argv[1]); "
+                "print(sys.stdin.read()); print('error output', file=sys.stderr); sys.exit(7)"
+            )
+            reply = session.request(
+                {
+                    "action": "exec",
+                    "args": [sys.executable, "-c", code, "$(not a shell command)"],
+                    "cwd": str(state_root),
+                    "has_stdin": True,
+                },
+                stdin_stream=stdin,
+                stdout_stream=stdout,
+                stderr_stream=stderr,
+            )
+            self.assertEqual(reply["code"], 7)
+            self.assertEqual(stdout.getvalue().decode().splitlines(), [
+                str(state_root), "$(not a shell command)", "private input",
+            ])
+            self.assertEqual(stderr.getvalue().decode().strip(), "error output")
+            self.assertEqual(session.request({"action": "status"})["code"], 0)
+
+    def test_invalid_request_and_launch_error_do_not_stop_session(self):
+        with self.broker():
+            reply = session.request({"action": "exec", "args": "not an argument array"})
+            self.assertEqual(reply["code"], 1)
+            self.assertIn("Invalid command", reply.get("error", ""))
+            reply = session.request({"action": "unknown"})
+            self.assertEqual(reply["code"], 1)
+            self.assertIn("Unknown session action", reply.get("error", ""))
+            reply = session.request({
+                "action": "exec",
+                "args": [sys.executable, "-c", "pass"],
+                "cwd": "Z:\\nonexistent-sudo-session-test-dir",
+            })
+            self.assertEqual(reply["code"], 1)
+            self.assertTrue(reply.get("error"))
+            self.assertEqual(session.request({"action": "status"})["code"], 0)
+
+    def test_expiry_closes_pipe(self):
+        with self.broker(duration=0.25):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    session.request({"action": "status"})
+                except FileNotFoundError:
+                    break
+                time.sleep(0.02)
+            with self.assertRaises(FileNotFoundError):
+                session.request({"action": "status"})
+
+    def test_extension_sets_twelve_hours_and_rejects_invalid_duration(self):
+        with self.broker(duration=0.3):
+            reply = session.request({"action": "extend", "duration": session.parse_duration("12h")})
+            self.assertEqual(reply["code"], 0)
+            self.assertGreaterEqual(session.remaining(reply), 43198)
+            self.assertLessEqual(session.remaining(reply), 43200)
+            time.sleep(0.35)
+            reply = session.request({"action": "extend", "duration": 60})
+            self.assertEqual(reply["code"], 0)
+            self.assertGreaterEqual(session.remaining(reply), 43197)
+            for bad in (0, -1, True, "12h", 12.5, sys.maxsize + 1):
+                with self.subTest(duration=bad):
+                    reply = session.request({"action": "extend", "duration": bad})
+                    self.assertEqual(reply["code"], 1)
+                    self.assertIn("Invalid extension duration", reply.get("error", ""))
+
+    def test_stop_remains_responsive_during_command_and_allows_it_to_finish(self):
+        with self.broker():
+            replies: list[session.Reply] = []
+            started = threading.Event()
+            stdout = io.BytesIO()
+
+            def run() -> None:
+                code = "import sys, time; print('ready', flush=True); time.sleep(0.5)"
+                replies.append(session.request(
+                    {"action": "exec", "args": [sys.executable, "-c", code], "cwd": os.getcwd()},
+                    stdout_stream=stdout,
+                ))
+
+            client = threading.Thread(target=run)
+            client.start()
+            deadline = time.monotonic() + 5
+            while b"ready" not in stdout.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if b"ready" in stdout.getvalue():
+                started.set()
+            self.assertTrue(started.is_set(), "Child process did not start")
+            self.assertEqual(session.request({"action": "status"})["code"], 0)
+            self.assertEqual(session.request({"action": "stop"})["code"], 0)
+            self.assertTrue(client.is_alive())
+            client.join(5)
+            self.assertFalse(client.is_alive())
+            self.assertEqual(replies, [{"code": 0}])
+
+    def test_start_extends_or_leaves_active_session_and_handles_uac_cancel(self):
+        with self.broker(duration=60):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(session.start(), 0)
+                self.assertLessEqual(session.remaining(session.request({"action": "status"})), 60)
+                self.assertEqual(session.start(7200), 0)
+                self.assertGreaterEqual(session.remaining(session.request({"action": "status"})), 7198)
+        with tempfile.TemporaryDirectory() as directory:
+            state_root = Path(directory)
+            pend_file = state_root / "sudo-session" / "pending.pid"
+            pend_file.parent.mkdir(parents=True, exist_ok=True)
+            pend_file.write_text(str(os.getpid()), encoding="utf-8")
+            self.assertTrue(win_broker.pending(state_root))
+            pend_file.write_text("99999999", encoding="utf-8")
+            self.assertFalse(win_broker.pending(state_root))
+            self.assertFalse(pend_file.exists())
+
+            with (patch.object(win_broker, "is_elevated", return_value=False),
+                  patch.object(
+                      win_broker, "shell_execute_runas",
+                      return_value=(None, win_broker.ERROR_CANCELLED),
+                  ),
+                  self.assertRaisesRegex(RuntimeError, "cancelled")):
+                win_broker.launch_elevated(session.ROOT, 3600, state_root)
+
+    def test_persistent_broker_status_extend_and_stop(self):
+        with self.broker(duration=0.1, persistent=True):
+            time.sleep(0.2)
+            status = session.request({"action": "status"})
+            self.assertEqual(status["code"], 0)
+            self.assertTrue(status.get("persistent"))
+            self.assertEqual(session.format_status(status), "active (persistent)")
+            ext = session.request({"action": "extend", "duration": 3600})
+            self.assertEqual(ext["code"], 0)
+            self.assertTrue(ext.get("persistent"))
+            self.assertEqual(session.request({"action": "stop"})["code"], 0)
+
+    def test_batch_file_execution_and_relative_cwd_resolution(self):
+        with self.broker() as (state_root, _):
+            bat = state_root / "echo_arg.cmd"
+            bat.write_text("@echo off\r\necho ARG=%~1\r\n", encoding="ascii")
+            stdout = io.BytesIO()
+            reply = session.request(
+                {"action": "exec", "args": [".\\echo_arg.cmd", "safe-value"], "cwd": str(state_root)},
+                stdout_stream=stdout,
+            )
+            self.assertEqual(reply["code"], 0)
+            self.assertIn("ARG=safe-value", stdout.getvalue().decode())
+            bad = session.request(
+                {"action": "exec", "args": [".\\echo_arg.cmd", "bad&whoami"], "cwd": str(state_root)},
+            )
+            self.assertEqual(bad["code"], 1)
+            self.assertIn("metacharacters", bad.get("error", ""))
+
+    def test_stop_reports_pending_uac_on_windows(self):
+        with (patch.object(sys, "argv", ["sudo-session", "stop"]),
+              patch.object(session, "request", side_effect=FileNotFoundError),
+              patch.object(session, "pending", return_value=True),
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(session.main(), 2)
+            self.assertIn("pending", err.getvalue())
 
 
 if __name__ == "__main__":
