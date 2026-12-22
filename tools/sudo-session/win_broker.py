@@ -27,6 +27,7 @@ Security model:
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -172,8 +173,8 @@ def resolve_command(args: list[str], *, cwd: str | None = None) -> list[str]:
     cmd = args[0]
     has_sep = any(sep in cmd for sep in ("\\", "/"))
     if has_sep:
-        if not os.path.isabs(cmd) and cwd:
-            resolved = os.path.normpath(os.path.join(cwd, cmd))
+        if not ntpath.isabs(cmd) and cwd:
+            resolved = ntpath.normpath(ntpath.join(cwd, cmd))
         else:
             resolved = cmd
         if not os.path.exists(resolved):
