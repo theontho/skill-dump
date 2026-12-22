@@ -23,13 +23,19 @@ sudo-session stop
 sudo-session uninstall-task
 ```
 
-`sudo-session install-task` asks for UAC **once** to register an At-Logon +
-on-demand Windows Scheduled Task (`RunLevel=HighestAvailable`, running as your
-user account with a task ACL granting only `SYSTEM`, `Administrators`, and
-Read+Execute to your user SID). After that, Windows starts the audited broker
-automatically at logon (and `sudo-session start` restarts it via `schtasks /Run`
-with zero UAC prompt if stopped), while UAC remains enabled for everything else
-on the machine.
+`sudo-session install-task` asks for UAC **once** to copy `sudo_session.py` and
+`win_broker.py` into Administrator-owned `%ProgramData%\sudo-session\bin` and
+register a per-user At-Logon + on-demand Windows Scheduled Task
+(`sudo-session-<USER_SID>`, `RunLevel=HighestAvailable`, registered with
+`TASK_DONT_ADD_PRINCIPAL_ACE` and task ACL granting only `SYSTEM`,
+`Administrators`, and Read+Execute to your user SID). After that, Windows starts
+the audited broker automatically at logon (and `sudo-session start` restarts it
+via `schtasks /Run` with zero UAC prompt if stopped), while UAC remains enabled
+for everything else on the machine. Elevated brokers write tamper-resistant
+audit logs to `%ProgramData%\sudo-session\audit.log`. On Windows, `run`/`exec`
+forwards piped or redirected stdin; interactive console prompts receive EOF.
+For maximum isolation of the Python interpreter itself, install Python
+machine-wide under `Program Files` before running `install-task`.
 
 Fresh PowerShell, `cmd`, and Git Bash shells reuse the same elevated session via
 a per-user named pipe (`\\.\pipe\sudo-session-<USER_SID>`). The pipe is created

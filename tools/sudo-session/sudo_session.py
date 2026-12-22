@@ -79,8 +79,10 @@ COMMANDS
             active session it falls back to start --duration DURATION.
   status    Show whether the session is active and how much time remains.
   run       Run a command through noninteractive sudo on the authenticated
-            terminal. Arguments, working directory, stdin, stdout, stderr,
-            and command exit status are preserved.
+            terminal (or the elevated named-pipe broker on Windows).
+            Arguments, working directory, stdout, stderr, and exit status are
+            preserved. On Windows, piped/redirected stdin is forwarded;
+            interactive console prompts receive EOF.
   exec      Alias for run. "sudo-session COMMAND ARG ..." is also supported;
             use run -- if the command name conflicts with a helper command.
   stop      Revoke the session immediately. Already-running commands are
@@ -120,7 +122,8 @@ SCOPE AND EXPIRY
   Credentials are refreshed while active, then invalidated on stop/expiry.
   Reboot or killing the background tmux pane ends the session.
   Session audit log: ~/.local/state/copilot-agent-sessions/audit.log
-                    and journalctl -t sudo-session on Linux.
+                    (journalctl -t sudo-session on Linux; %ProgramData%\\sudo-session\\audit.log
+                    for elevated Windows brokers).
 
 EXIT STATUS
   status: 0 active, 2 approval pending, 1 stopped. Do not restart pending approval.
@@ -172,6 +175,7 @@ def start_parser(prog: str = "sudo-session start", *, internal: bool = False) ->
     if internal:
         parser.add_argument("--state-root", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--pipe", default=None, help=argparse.SUPPRESS)
+        parser.add_argument("--user-sid", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--persistent", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -390,19 +394,24 @@ def serve(
     state_root: Path | None = None,
     persistent: bool = False,
     detach: bool = False,
+    expected_user_sid: str | None = None,
 ) -> None:
     if duration is None:
         duration = DURATION
     if sys.platform == "win32":
-        effective_root = state_root or STATE_ROOT
         if detach and win_broker.maybe_breakaway_serve(
-            ROOT, duration, effective_root, pipe=pipe, persistent=persistent,
+            ROOT, duration, pipe=pipe, persistent=persistent, expected_user_sid=expected_user_sid,
         ):
             return
         def _audit(message: str) -> None:
             audit(message, state_root=state_root)
         win_broker.serve(
-            duration, audit=_audit, format_duration=format_duration, pipe=pipe, persistent=persistent,
+            duration,
+            audit=_audit,
+            format_duration=format_duration,
+            pipe=pipe,
+            persistent=persistent,
+            expected_user_sid=expected_user_sid,
         )
         return
     prepare_runtime()
@@ -574,55 +583,47 @@ def _start_windows(duration: int | None = None) -> int:
     return 0
 
 
+def _retire_windows_broker(timeout_seconds: float = 5.0) -> None:
+    """Stop any currently running Windows broker and wait for its pipe to close."""
+    try:
+        request({"action": "stop"})
+    except (FileNotFoundError, ConnectionRefusedError):
+        return
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            request({"action": "status"})
+        except (FileNotFoundError, ConnectionRefusedError):
+            return
+        time.sleep(0.1)
+
+
 def _install_task_windows() -> int:
     if sys.platform != "win32":
         raise RuntimeError("install-task is only supported on Windows")
-    extra = ["--state-root", str(STATE_ROOT)]
-    restarted = False
+    # Retire any existing broker (e.g. a timed session or an older persistent broker)
+    # so the new task registers and binds cleanly without false-positive readiness.
+    _retire_windows_broker()
     if win_broker.is_elevated():
-        win_broker.install_task_elevated(ROOT, STATE_ROOT, start_now=True)
+        win_broker.install_task_elevated(ROOT, start_now=True)
     else:
-        try:
-            active_reply = request({"action": "status"})
-        except (FileNotFoundError, ConnectionRefusedError):
-            active_reply = Reply(code=1)
-        if active_reply["code"] == 0:
-            exec_reply = request({
-                "action": "exec",
-                "args": [sys.executable, str(ROOT), "_install-task", *extra, "--no-start"],
-                "cwd": str(ROOT.parent),
-            })
-            if error := exec_reply.get("error"):
-                raise RuntimeError(error)
-            if exec_reply["code"] != 0:
-                raise RuntimeError(f"Failed to install scheduled task (exit code {exec_reply['code']})")
-            try:
-                request({"action": "stop"})
-            except (FileNotFoundError, ConnectionRefusedError):
-                pass
-            time.sleep(0.2)
-            task_reply = win_broker.try_start_task()
-            if task_reply is not None and task_reply["code"] == 0:
-                print(f"installed scheduled task '{win_broker.task_name()}'; {format_status(cast(Reply, task_reply))}")
-                return 0
-            restarted = True
-        else:
-            win_broker.run_elevated_setup(ROOT, "_install-task", extra, STATE_ROOT)
-    # Wait briefly for the newly started task's named-pipe broker to come up.
+        # Always require explicit UAC approval to install an at-logon task; never
+        # silently escalate a temporary time-limited session into a persistent grant.
+        win_broker.run_elevated_setup(ROOT, "_install-task", [], STATE_ROOT)
+    # Wait for the new persistent broker to come online.
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
             reply = request({"action": "status"})
-            if reply["code"] == 0:
+            if reply["code"] == 0 and reply.get("persistent"):
                 print(f"installed scheduled task '{win_broker.task_name()}'; {format_status(reply)}")
                 return 0
         except (FileNotFoundError, ConnectionRefusedError):
             pass
         time.sleep(0.1)
-    if restarted:
-        raise RuntimeError(f"Installed task '{win_broker.task_name()}', but broker did not restart")
-    print(f"installed scheduled task '{win_broker.task_name()}' (broker starting)")
-    return 0
+    raise RuntimeError(
+        f"Installed scheduled task '{win_broker.task_name()}', but the persistent broker did not become ready"
+    )
 
 
 def _uninstall_task_windows() -> int:
@@ -631,26 +632,8 @@ def _uninstall_task_windows() -> int:
     if win_broker.is_elevated():
         win_broker.uninstall_task_elevated()
     else:
-        try:
-            active_reply = request({"action": "status"})
-        except (FileNotFoundError, ConnectionRefusedError):
-            active_reply = Reply(code=1)
-        if active_reply["code"] == 0:
-            exec_reply = request({
-                "action": "exec",
-                "args": [sys.executable, str(ROOT), "_uninstall-task"],
-                "cwd": str(ROOT.parent),
-            })
-            if error := exec_reply.get("error"):
-                raise RuntimeError(error)
-            if exec_reply["code"] != 0:
-                raise RuntimeError(f"Failed to remove scheduled task (exit code {exec_reply['code']})")
-        else:
-            win_broker.run_elevated_setup(ROOT, "_uninstall-task", [], STATE_ROOT)
-    try:
-        request({"action": "stop"})
-    except (FileNotFoundError, ConnectionRefusedError):
-        pass
+        win_broker.run_elevated_setup(ROOT, "_uninstall-task", [], STATE_ROOT)
+    _retire_windows_broker()
     print(f"removed scheduled task '{win_broker.task_name()}' and stopped session")
     return 0
 
@@ -822,30 +805,23 @@ def main() -> int:
             state_root=state_override,
             persistent=bool(getattr(options, "persistent", False)),
             detach=bool(getattr(options, "detach", False)),
+            expected_user_sid=getattr(options, "user_sid", None),
         )
         return 0
     if action in ("_install-task", "_uninstall-task"):
         if sys.platform != "win32":
             raise RuntimeError(f"{action} is only supported on Windows")
         setup = argparse.ArgumentParser(prog=f"sudo-session {action}")
-        setup.add_argument("--state-root", default=None)
-        setup.add_argument("--result-file", default=None)
+        setup.add_argument("--user-sid", default=None)
         setup.add_argument("--no-start", action="store_true")
         opts = setup.parse_args(args)
-        res_file = Path(opts.result_file) if opts.result_file else None
-        try:
-            if action == "_install-task":
-                root_path = Path(opts.state_root) if opts.state_root else STATE_ROOT
-                win_broker.install_task_elevated(ROOT, root_path, start_now=not opts.no_start)
-            else:
-                win_broker.uninstall_task_elevated()
-            if res_file is not None:
-                res_file.write_text(json.dumps({"ok": True}), encoding="utf-8")
-            return 0
-        except Exception as err:
-            if res_file is not None:
-                res_file.write_text(json.dumps({"ok": False, "error": str(err)}), encoding="utf-8")
-            raise
+        if action == "_install-task":
+            win_broker.install_task_elevated(
+                ROOT, expected_user_sid=opts.user_sid, start_now=not opts.no_start,
+            )
+        else:
+            win_broker.uninstall_task_elevated(expected_user_sid=opts.user_sid)
+        return 0
     if action == "install-task":
         if args:
             raise RuntimeError("Usage: sudo-session install-task")
@@ -882,7 +858,10 @@ def main() -> int:
                 else:
                     print("Sudo approval is pending in the existing terminal; do not restart it.")
                 return 2
-            if action == "stop" and pending() and sys.platform != "win32":
+            if action == "stop" and pending():
+                if sys.platform == "win32":
+                    print("UAC approval is still pending; cancel or dismiss the UAC prompt first.", file=sys.stderr)
+                    return 2
                 subprocess.run([*TMUX, "kill-session", "-t", "auth"], check=True)
             print("stopped")
             return 1 if action == "status" else 0
@@ -942,7 +921,10 @@ if __name__ == "__main__":
             print(f"sudo-session: {error}", file=sys.stderr)
         else:
             try:
-                audit(f"error={error}")
+                if sys.platform == "win32" and win_broker.is_elevated():
+                    win_broker.write_elevated_audit(f"error={error}")
+                else:
+                    audit(f"error={error}")
             except OSError:
                 pass
         sys.exit(1)
