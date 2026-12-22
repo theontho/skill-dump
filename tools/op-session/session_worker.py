@@ -53,6 +53,8 @@ class Worker:
         self.address = os.environ.get("AGENT_SESSION_OP_ADDRESS", "")
         self.email = os.environ.get("AGENT_SESSION_OP_EMAIL", "")
         self.shorthand = os.environ.get("AGENT_SESSION_OP_SHORTHAND", "")
+        # Session export from `op account add --signin`; never logged.
+        self.enrolled = ""
 
     def tmux(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["tmux", "-L", self.socket, *arguments], text=True, check=False,
@@ -110,11 +112,13 @@ class Worker:
 
         The Secret Key comes from the account's own item in the 1Password app
         when the app is reachable, else op asks for it."""
+        # --signin returns the session too, so the password is typed only once.
         arguments = ["account", "add", "--address", self.address]
         if self.email:
             arguments += ["--email", self.email]
         if self.shorthand:
             arguments += ["--shorthand", self.shorthand]
+        arguments += ["--signin"]
         who = f"{self.address} ({self.email})" if self.email else self.address
         self.status("reading Secret Key from the 1Password app")
         secret_key = self.secret_key_from_app()
@@ -122,13 +126,14 @@ class Worker:
         if secret_key:
             print(f"Adding {who} to the 1Password CLI with the Secret Key saved in your "
                   "1Password app; enter only your account password.", flush=True)
-            status, _ = self.op(*arguments, env={**os.environ, "OP_SECRET_KEY": secret_key})
+            status, self.enrolled = self.op(*arguments, stdout=subprocess.PIPE,
+                                            env={**os.environ, "OP_SECRET_KEY": secret_key})
             if status != 0:
                 raise SystemExit(status)
             return
         print(f"Adding {who} to the 1Password CLI; enter its Secret Key and account "
               "password when asked.", flush=True)
-        self.checked(*arguments)
+        self.enrolled = self.checked(*arguments, stdout=subprocess.PIPE)
 
     def app_op(self, *arguments: str) -> str | None:
         """Run op through the desktop app integration; stdout or None. Never log stdout."""
@@ -226,8 +231,12 @@ class Worker:
             print("Enter a number from the account list.", file=sys.stderr)
 
     def sign_in(self) -> None:
-        output = self.checked("signin", "--account", os.environ["OP_ACCOUNT"],
-                              stdout=subprocess.PIPE)
+        if self.enrolled:
+            # Adding the account already signed in to it.
+            output, self.enrolled = self.enrolled, ""
+        else:
+            output = self.checked("signin", "--account", os.environ["OP_ACCOUNT"],
+                                  stdout=subprocess.PIPE)
         if not output:
             if self.cli:
                 self.error("1Password returned no session token for CLI sign-in.")

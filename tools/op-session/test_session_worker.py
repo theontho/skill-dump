@@ -78,6 +78,11 @@ elif args[:2] == ["account","add"]:
             sys.exit(24)
     (root/"cli-account").write_text(json.dumps(
         [{"url": address or "example.1password.test", "email": email or "test@example.invalid"}]))
+    if "--signin" in args:
+        if os.environ.get("TEST_INTERACTIVE_CLI") and getpass.getpass("Account password: ") != "fake-test-password":
+            sys.exit(24)
+        print('export OP_SESSION_test="fake-test-session"')
+        (root/"authorized-tty").write_text(tty or "")
 elif args[:2] == ["account","list"] and cli_only:
     print((root/"cli-account").read_text() or "[]")
 elif args[:2] == ["account","list"]:
@@ -516,9 +521,10 @@ else:
         self.assertNotIn("Sign-in address", output)
         self.assertNotIn("Email address", output)
         self.assertIn(["account", "add", "--address", "example.1password.test",
-                       "--email", "test@example.invalid"], [c["args"] for c in self.calls()])
-        self.assertIn(["signin", "--account", "example.1password.test"],
+                       "--email", "test@example.invalid", "--signin"],
                       [c["args"] for c in self.calls()])
+        # Adding the account signed in to it: the password was asked once.
+        self.assertFalse(any(c["args"][:1] == ["signin"] for c in self.calls()))
         self.assertEqual(self.run_helper("whoami").returncode, 0)
         # Once added, later sign-ins ask only for the password.
         self.assertEqual(self.run_helper("stop").returncode, 0)
@@ -593,7 +599,7 @@ else:
         self.begin_start("--cli")
         self.finish_start()
         self.assertIn(["account", "add", "--address", "example.1password.test", "--email",
-                       "test@example.invalid", "--shorthand", "example"],
+                       "test@example.invalid", "--shorthand", "example", "--signin"],
                       [c["args"] for c in self.calls()])
         self.assertEqual(self.run_helper("whoami").returncode, 0)
 
@@ -604,7 +610,8 @@ else:
         self.begin_start("--cli")
         self.finish_start()
         self.assertIn(["account", "add", "--address", "example.1password.test",
-                       "--email", "test@example.invalid"], [c["args"] for c in self.calls()])
+                       "--email", "test@example.invalid", "--signin"],
+                      [c["args"] for c in self.calls()])
 
     def test_configure_writes_private_defaults_and_shows_them(self) -> None:
         result = self.run_helper("configure", "--address", "example.1password.test",
