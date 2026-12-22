@@ -49,25 +49,44 @@ class CrossPlatformTests(unittest.TestCase):
 
     def test_windows_resolve_command_wraps_batch_files_only(self):
         with patch.dict(os.environ, {"COMSPEC": "C:\\Windows\\System32\\cmd.exe"}):
-            self.assertEqual(
-                win_broker.resolve_command(["C:\\tools\\helper.cmd", "--flag", "$(nope)"]),
-                ["C:\\Windows\\System32\\cmd.exe", "/d", "/c", "C:\\tools\\helper.cmd", "--flag", "$(nope)"],
-            )
+            batch = win_broker.resolve_command(["C:\\tools\\helper.cmd", "--flag", "value"])
+            self.assertEqual(batch[1:], ["/d", "/c", "C:\\tools\\helper.cmd", "--flag", "value"])
+            self.assertTrue(batch[0].lower().endswith("cmd.exe"))
+            with self.assertRaisesRegex(ValueError, "metacharacters"):
+                win_broker.resolve_command(["C:\\tools\\helper.cmd", "--flag", "a&calc"])
             self.assertEqual(
                 win_broker.resolve_command(["C:\\tools\\tool.exe", "--flag"]),
                 ["C:\\tools\\tool.exe", "--flag"],
             )
+            rel = win_broker.resolve_command([".\\bin\\tool.exe", "arg"], cwd="C:\\work")
+            self.assertEqual(rel, [os.path.normpath("C:\\work\\bin\\tool.exe"), "arg"])
+
+    def test_windows_local_pipe_name_validation(self):
+        self.assertEqual(
+            win_broker.validate_local_pipe_name(r"\\.\pipe\sudo-session-test"),
+            r"\\.\pipe\sudo-session-test",
+        )
+        for bad in (
+            r"\\remote-host\pipe\sudo-session-test",
+            r"\\.\pipe\sub\name",
+            r"\\.\pipe\\",
+            "C:\\temp\\pipe",
+        ):
+            with self.subTest(pipe=bad), self.assertRaises(ValueError):
+                win_broker.validate_local_pipe_name(bad)
 
     def test_windows_task_xml_and_sddl(self):
         sid = "S-1-5-21-100-200-300-1001"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUDO_SESSION_TASK_NAME", None)
+            self.assertEqual(win_broker.task_name(sid), f"sudo-session-{sid}")
         sddl = win_broker.task_sddl(sid)
         self.assertIn("(A;;FA;;;BA)", sddl)
         self.assertIn("(A;;FA;;;SY)", sddl)
         self.assertIn(f"(A;;FRFX;;;{sid})", sddl)
         xml = win_broker.task_xml(
             "C:\\Python\\pythonw.exe",
-            Path("C:\\tools\\sudo_session.py"),
-            Path("C:\\state"),
+            Path("C:\\ProgramData\\sudo-session\\bin\\sudo_session.py"),
             sid,
         )
         self.assertIn("<RunLevel>HighestAvailable</RunLevel>", xml)
@@ -75,6 +94,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
         self.assertIn(f"<UserId>{sid}</UserId>", xml)
         self.assertIn("--persistent", xml)
+        self.assertIn(f"--user-sid {sid}", xml)
 
 
 @unittest.skipIf(sys.platform == "win32", "Unix broker tests")
@@ -633,6 +653,31 @@ class WindowsSessionTests(unittest.TestCase):
             self.assertEqual(ext["code"], 0)
             self.assertTrue(ext.get("persistent"))
             self.assertEqual(session.request({"action": "stop"})["code"], 0)
+
+    def test_batch_file_execution_and_relative_cwd_resolution(self):
+        with self.broker() as (state_root, _):
+            bat = state_root / "echo_arg.cmd"
+            bat.write_text("@echo off\r\necho ARG=%~1\r\n", encoding="ascii")
+            stdout = io.BytesIO()
+            reply = session.request(
+                {"action": "exec", "args": [".\\echo_arg.cmd", "safe-value"], "cwd": str(state_root)},
+                stdout_stream=stdout,
+            )
+            self.assertEqual(reply["code"], 0)
+            self.assertIn("ARG=safe-value", stdout.getvalue().decode())
+            bad = session.request(
+                {"action": "exec", "args": [".\\echo_arg.cmd", "bad&whoami"], "cwd": str(state_root)},
+            )
+            self.assertEqual(bad["code"], 1)
+            self.assertIn("metacharacters", bad.get("error", ""))
+
+    def test_stop_reports_pending_uac_on_windows(self):
+        with (patch.object(sys, "argv", ["sudo-session", "stop"]),
+              patch.object(session, "request", side_effect=FileNotFoundError),
+              patch.object(session, "pending", return_value=True),
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(session.main(), 2)
+            self.assertIn("pending", err.getvalue())
 
 
 if __name__ == "__main__":

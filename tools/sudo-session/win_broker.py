@@ -3,22 +3,25 @@
 
 Security model:
 - Elevation happens strictly through Windows UAC (`ShellExecuteExW` with the
-  `"runas"` verb). This helper never prompts for, reads, or stores passwords.
-- The elevated broker listens on a per-user named pipe
+  `"runas"` verb), or via a one-time UAC-installed At-Logon/on-demand Scheduled
+  Task running Administrator-owned scripts copied to `%ProgramData%\\sudo-session\\bin`.
+  This helper never prompts for, reads, or stores passwords.
+- The elevated broker listens on a per-user local named pipe
   (`\\\\.\\pipe\\sudo-session-<USER_SID>`) with `PIPE_REJECT_REMOTE_CLIENTS`,
   `FILE_FLAG_FIRST_PIPE_INSTANCE` on its first instance, and an explicit SDDL:
-  `SYSTEM` + `Administrators` full control, the user's SID granted client
-  read/write/attributes (deliberately omitting `FILE_CREATE_PIPE_INSTANCE`),
-  and a Medium mandatory label (`S:(ML;;NW;;;ME)`) so Medium-integrity shells
-  of the same user can connect while Low-integrity / AppContainer sandboxes
-  and all other users are denied by the kernel.
-- Clients connect with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and
-  verify the pipe owner is `Administrators` or `SYSTEM` before sending any
-  command. The broker verifies each client's process token SID matches the
-  owning user's SID.
+  owner `BUILTIN\\Administrators` (`O:BA`), `SYSTEM` + `Administrators` full
+  control, the user's SID granted client read/write/attributes (deliberately
+  omitting `FILE_CREATE_PIPE_INSTANCE`), and a Medium mandatory label
+  (`S:(ML;;NW;;;ME)`) so Medium-integrity shells of the same user can connect
+  while Low-integrity / AppContainer sandboxes and all other users are denied
+  by the kernel.
+- Clients validate that the pipe name is in the local `\\\\.\\pipe\\` namespace,
+  connect with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and verify
+  the pipe owner is `Administrators` or `SYSTEM` before sending any command.
+  The broker verifies each client's process token SID matches the owning user.
 - Commands execute via `subprocess.Popen(..., shell=False)` with framed duplex
-  overlapped pipe I/O preserving exact argv, cwd, stdin, stdout, stderr, and
-  exit code.
+  overlapped pipe I/O preserving exact argv, cwd, piped/redirected stdin,
+  unbuffered stdout/stderr, and exit code.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -61,11 +65,28 @@ CLIENT_PIPE_ACCESS = 0x0012_0183
 ADMIN_SID = "S-1-5-32-544"
 SYSTEM_SID = "S-1-5-18"
 ERROR_CANCELLED = 1223
-DEFAULT_TASK_NAME = "sudo-session"
+TASK_CREATE_OR_UPDATE = 6
+TASK_DONT_ADD_PRINCIPAL_ACE = 16
+TASK_LOGON_INTERACTIVE_TOKEN = 3
+
+# Characters interpreted specially by cmd.exe /c that would break exact-argv guarantees.
+_BATCH_META_RE = re.compile(r'[&|<>^%!"\r\n]')
+_LOCAL_PIPE_RE = re.compile(r"^\\\\\.\\pipe\\([^\\/\0]+)$", re.IGNORECASE)
 
 
-def task_name() -> str:
-    return os.environ.get("SUDO_SESSION_TASK_NAME", DEFAULT_TASK_NAME).strip() or DEFAULT_TASK_NAME
+def validate_local_pipe_name(name: str) -> str:
+    """Ensure a named pipe path stays within the local machine pipe namespace."""
+    if not _LOCAL_PIPE_RE.fullmatch(name):
+        raise ValueError(f"Named pipe must be local (\\\\.\\pipe\\<name>): {name!r}")
+    return name
+
+
+def task_name(user_sid: str | None = None) -> str:
+    override = os.environ.get("SUDO_SESSION_TASK_NAME", "").strip()
+    if override:
+        return override
+    sid = user_sid or (current_user_sid() if sys.platform == "win32" else "")
+    return f"sudo-session-{sid}" if sid else "sudo-session"
 
 
 def task_sddl(user_sid: str) -> str:
@@ -73,9 +94,9 @@ def task_sddl(user_sid: str) -> str:
     return f"D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{user_sid})"
 
 
-def task_xml(executable: str, script: Path, state_root: Path, user_sid: str, *, pipe: str | None = None) -> str:
+def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None = None) -> str:
     """Build Task Scheduler XML for an At-Logon + on-demand elevated sudo-session broker."""
-    args = [str(script), "_serve", "--persistent", "--state-root", str(state_root)]
+    args = [str(script), "_serve", "--persistent", "--user-sid", user_sid]
     if pipe:
         args.extend(["--pipe", pipe])
     cmdline = subprocess.list2cmdline(args)
@@ -144,23 +165,38 @@ def pipe_sddl(user_sid: str, *, elevated: bool) -> str:
     return f"D:P(A;;GA;;;{SYSTEM_SID})(A;;GA;;;{user_sid})"
 
 
-def resolve_command(args: list[str]) -> list[str]:
-    """Resolve bare executable names and .cmd/.bat shims without shell=True."""
+def resolve_command(args: list[str], *, cwd: str | None = None) -> list[str]:
+    """Resolve executable paths against cwd/PATH and guard .cmd/.bat shims without shell=True."""
     if not args:
         return args
     cmd = args[0]
-    resolved = cmd
-    if not any(sep in cmd for sep in ("\\", "/")) and not os.path.isabs(cmd):
+    has_sep = any(sep in cmd for sep in ("\\", "/"))
+    if has_sep:
+        if not os.path.isabs(cmd) and cwd:
+            resolved = os.path.normpath(os.path.join(cwd, cmd))
+        else:
+            resolved = cmd
+        if not os.path.exists(resolved):
+            # Support extensionless relative paths like .\tool -> .\tool.exe via PATHEXT
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";"):
+                if ext and os.path.exists(resolved + ext):
+                    resolved = resolved + ext
+                    break
+    else:
         found = shutil.which(cmd)
-        if found:
-            resolved = found
-    elif not os.path.exists(cmd):
-        found = shutil.which(cmd)
-        if found:
-            resolved = found
+        resolved = found if found else cmd
+
     suffix = Path(resolved).suffix.lower()
     if suffix in (".cmd", ".bat"):
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        if _BATCH_META_RE.search(resolved):
+            raise ValueError("Refusing to run batch path containing cmd.exe metacharacters")
+        for arg in args[1:]:
+            if _BATCH_META_RE.search(arg):
+                raise ValueError(
+                    "Refusing to pass cmd.exe metacharacters to batch script; "
+                    "invoke cmd.exe explicitly or target an .exe"
+                )
+        comspec = system_executable("cmd.exe") if sys.platform == "win32" else os.environ.get("COMSPEC", "cmd.exe")
         return [comspec, "/d", "/c", resolved, *args[1:]]
     return [resolved, *args[1:]]
 
@@ -197,10 +233,17 @@ if sys.platform == "win32":
     _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    INVALID_FILE_ATTRIBUTES = 0xFFFF_FFFF
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
+    FILE_APPEND_DATA = 0x0004
+    FILE_SHARE_READ = 0x0001
+    OPEN_ALWAYS = 4
+    OPEN_EXISTING = 3
+
     ERROR_FILE_NOT_FOUND = 2
     ERROR_ACCESS_DENIED = 5
     ERROR_BROKEN_PIPE = 109
-    ERROR_INSUFFICIENT_BUFFER = 122
     ERROR_PIPE_BUSY = 231
     ERROR_NO_DATA = 232
     ERROR_PIPE_NOT_CONNECTED = 233
@@ -214,7 +257,6 @@ if sys.platform == "win32":
     PIPE_READMODE_BYTE = 0x0000_0000
     PIPE_WAIT = 0x0000_0000
     PIPE_REJECT_REMOTE_CLIENTS = 0x0000_0008
-    OPEN_EXISTING = 3
     SECURITY_SQOS_PRESENT = 0x0010_0000
     SECURITY_IDENTIFICATION = 0x0001_0000
 
@@ -222,8 +264,11 @@ if sys.platform == "win32":
     TOKEN_USER_CLASS = 1
     TOKEN_ELEVATION_CLASS = 20
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SE_FILE_OBJECT = 1
     SE_KERNEL_OBJECT = 6
     OWNER_SECURITY_INFORMATION = 0x0000_0001
+    DACL_SECURITY_INFORMATION = 0x0000_0004
+    PROTECTED_DACL_SECURITY_INFORMATION = 0x8000_0000
     SDDL_REVISION_1 = 1
     WAIT_OBJECT_0 = 0
     WAIT_TIMEOUT = 0x0000_0102
@@ -235,7 +280,7 @@ if sys.platform == "win32":
     CREATE_NEW_PROCESS_GROUP = 0x0000_0200
     CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000
     PIPE_BUF = 65536
-    MAX_INSTANCES = 16
+    MAX_INSTANCES = 32
 
     class _OVERLAPPED(ctypes.Structure):
         _fields_ = [
@@ -287,6 +332,10 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.restype = wintypes.BOOL
     _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     _kernel32.LocalFree.restype = ctypes.c_void_p
+    _kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    _kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    _kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetFileAttributesW.restype = wintypes.DWORD
     _kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateEventW.restype = wintypes.HANDLE
     _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
@@ -354,6 +403,15 @@ if sys.platform == "win32":
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
     ]
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    _advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    _advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    _advapi32.GetSecurityDescriptorOwner.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    _advapi32.GetSecurityDescriptorOwner.restype = wintypes.BOOL
     _advapi32.GetSecurityInfo.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
@@ -361,6 +419,11 @@ if sys.platform == "win32":
         ctypes.POINTER(ctypes.c_void_p),
     ]
     _advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    _advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
 
     # shell32 prototype
     _shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
@@ -381,6 +444,86 @@ if sys.platform == "win32":
         if not ev:
             raise _os_error(ctypes.get_last_error(), "CreateEventW failed")
         return ev
+
+    def system_directory() -> Path:
+        buf = ctypes.create_unicode_buffer(32768)
+        n = cast(int, _kernel32.GetSystemDirectoryW(buf, len(buf)))
+        if n == 0 or n >= len(buf):
+            raise _os_error(ctypes.get_last_error(), "GetSystemDirectoryW failed")
+        return Path(buf.value)
+
+    def system_executable(relative: str) -> str:
+        return str(system_directory() / relative)
+
+    def admin_data_root() -> Path:
+        base = os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE") or r"C:\ProgramData"
+        return Path(base) / "sudo-session"
+
+    def _assert_not_reparse_point(path: Path) -> None:
+        attrs = cast(int, _kernel32.GetFileAttributesW(str(path)))
+        if attrs != INVALID_FILE_ATTRIBUTES and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+            raise RuntimeError(f"Refusing to follow reparse point: {path}")
+
+    def _apply_file_sddl(path: Path, sddl: str) -> None:
+        _assert_not_reparse_point(path)
+        sd = _make_sd(sddl)
+        try:
+            owner = ctypes.c_void_p()
+            owner_def = wintypes.BOOL(0)
+            dacl_present = wintypes.BOOL(0)
+            dacl = ctypes.c_void_p()
+            dacl_def = wintypes.BOOL(0)
+            if not _advapi32.GetSecurityDescriptorOwner(sd, ctypes.byref(owner), ctypes.byref(owner_def)):
+                raise _os_error(ctypes.get_last_error(), "GetSecurityDescriptorOwner failed")
+            if not _advapi32.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(dacl_present), ctypes.byref(dacl), ctypes.byref(dacl_def),
+            ):
+                raise _os_error(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")
+            info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+            if owner.value:
+                info |= OWNER_SECURITY_INFORMATION
+            rc = cast(int, _advapi32.SetNamedSecurityInfoW(
+                str(path), SE_FILE_OBJECT, info, owner.value, None, dacl.value, None,
+            ))
+            if rc != 0:
+                raise _os_error(rc, f"SetNamedSecurityInfoW({path}) failed")
+        finally:
+            if sd.value:
+                _kernel32.LocalFree(sd.value)
+
+    def _ensure_admin_dir(path: Path, *, executable: bool) -> Path:
+        root = admin_data_root()
+        for p in (root, path):
+            if p.exists():
+                _assert_not_reparse_point(p)
+            else:
+                p.mkdir(parents=True, exist_ok=True)
+            _assert_not_reparse_point(p)
+            rights = "GRGX" if executable and p == path else "GR"
+            sddl = f"O:BAD:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMIN_SID})(A;OICI;{rights};;;BU)"
+            _apply_file_sddl(p, sddl)
+        return path
+
+    def write_elevated_audit(message: str) -> None:
+        """Append an audit line to Administrator-owned %ProgramData%\\sudo-session\\audit.log."""
+        root = _ensure_admin_dir(admin_data_root(), executable=False)
+        log_path = root / "audit.log"
+        _assert_not_reparse_point(log_path)
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} kind=sudo {message}\n".encode("utf-8")
+        h = cast(int, _kernel32.CreateFileW(
+            str(log_path), FILE_APPEND_DATA, FILE_SHARE_READ, None,
+            OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, None,
+        ))
+        if h == INVALID_HANDLE_VALUE:
+            raise _os_error(ctypes.get_last_error(), f"Cannot open {log_path}")
+        try:
+            _assert_not_reparse_point(log_path)
+            written = wintypes.DWORD(0)
+            buf = ctypes.create_string_buffer(line, len(line))
+            if not _kernel32.WriteFile(h, buf, len(line), ctypes.byref(written), None):
+                raise _os_error(ctypes.get_last_error(), f"WriteFile({log_path}) failed")
+        finally:
+            _close_handle(h)
 
     def _sid_to_string(sid_ptr: int) -> str:
         raw = ctypes.c_void_p()
@@ -435,11 +578,11 @@ if sys.platform == "win32":
         finally:
             _close_handle(token.value)
 
-    def default_pipe_name() -> str:
+    def default_pipe_name(user_sid: str | None = None) -> str:
         override = os.environ.get("SUDO_SESSION_PIPE", "").strip()
         if override:
-            return override
-        return f"\\\\.\\pipe\\sudo-session-{current_user_sid()}"
+            return validate_local_pipe_name(override)
+        return validate_local_pipe_name(f"\\\\.\\pipe\\sudo-session-{user_sid or current_user_sid()}")
 
     def _allow_unelevated_test() -> bool:
         return bool(os.environ.get("SUDO_SESSION_PIPE")) and os.environ.get("SUDO_SESSION_ALLOW_UNELEVATED_TEST") == "1"
@@ -489,6 +632,7 @@ if sys.platform == "win32":
         return sd
 
     def _create_pipe_instance(name: str, sd: ctypes.c_void_p, *, first: bool) -> int:
+        validate_local_pipe_name(name)
         sa = _SECURITY_ATTRIBUTES(
             nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
             lpSecurityDescriptor=sd.value,
@@ -568,6 +712,7 @@ if sys.platform == "win32":
         return kind, payload
 
     def _connect_pipe(name: str, expected_user_sid: str) -> int:
+        validate_local_pipe_name(name)
         deadline = time.monotonic() + 2.0
         while True:
             flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
@@ -598,13 +743,14 @@ if sys.platform == "win32":
         stderr_stream: BinaryIO | None = None,
     ) -> Reply:
         """Send a request to the Windows elevated broker and stream stdio for exec."""
-        target = pipe or default_pipe_name()
+        target = validate_local_pipe_name(pipe) if pipe else default_pipe_name()
         user_sid = current_user_sid()
         handle = _connect_pipe(target, user_sid)
         read_ev = _make_event()
         write_ev = _make_event()
         stdin_done = threading.Event()
         stdin_lock = threading.Lock()
+        stdin_errors: list[Exception] = []
         try:
             body = json.dumps(payload).encode()
             if len(body) > MAX_CONTROL_BYTES:
@@ -633,11 +779,13 @@ if sys.platform == "win32":
                                 if stdin_done.is_set():
                                     break
                                 if not chunk:
-                                    _send_frame(handle, pump_ev, FRAME_STDIN, b"", timeout_ms=5000)
+                                    _send_frame(handle, pump_ev, FRAME_STDIN, b"", timeout_ms=INFINITE)
                                     break
-                                _send_frame(handle, pump_ev, FRAME_STDIN, chunk, timeout_ms=30_000)
-                    except (OSError, EOFError, RuntimeError, TimeoutError):
-                        pass
+                                _send_frame(handle, pump_ev, FRAME_STDIN, chunk, timeout_ms=INFINITE)
+                    except (OSError, EOFError, RuntimeError, TimeoutError) as err:
+                        if not stdin_done.is_set():
+                            stdin_errors.append(err)
+                            _kernel32.CancelIoEx(handle, None)
                     finally:
                         _close_handle(pump_ev)
 
@@ -657,8 +805,12 @@ if sys.platform == "win32":
                     return _parse_reply(json.loads(data))
                 else:
                     raise RuntimeError(f"Unexpected frame from credential session: {kind!r}")
-        except EOFError as error:
-            raise RuntimeError(str(error)) from None
+        except (EOFError, OSError, RuntimeError) as error:
+            if stdin_errors:
+                raise RuntimeError(f"Failed forwarding stdin to credential session: {stdin_errors[0]}") from None
+            if isinstance(error, EOFError):
+                raise RuntimeError(str(error)) from None
+            raise
         finally:
             stdin_done.set()
             _kernel32.CancelIoEx(handle, None)
@@ -724,22 +876,24 @@ if sys.platform == "win32":
     def maybe_breakaway_serve(
         script: Path,
         duration: float,
-        state_root: Path,
         *,
         pipe: str | None = None,
         persistent: bool = False,
+        expected_user_sid: str | None = None,
     ) -> bool:
         """If running inside a harness Job Object, respawn detached outside the job."""
         if not _in_job():
             return False
         exe = _broker_executable()
-        argv = [str(script), "_serve", "--state-root", str(state_root)]
+        argv = [str(script), "_serve"]
         if persistent:
             argv.append("--persistent")
         else:
             argv.extend(["--duration", f"{max(1, int(duration))}s"])
         if pipe:
             argv.extend(["--pipe", pipe])
+        if expected_user_sid:
+            argv.extend(["--user-sid", expected_user_sid])
         flags = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         try:
             subprocess.Popen(
@@ -753,40 +907,71 @@ if sys.platform == "win32":
             return False
 
     def _run_powershell_script(script_text: str) -> subprocess.CompletedProcess[str]:
-        ps = shutil.which("powershell.exe") or "powershell.exe"
+        ps = system_executable(r"WindowsPowerShell\v1.0\powershell.exe")
         return subprocess.run(
             [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script_text],
             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
         )
 
+    def _stage_admin_scripts(source_script: Path) -> Path:
+        """Copy sudo_session.py and win_broker.py into Administrator-owned %ProgramData%\\sudo-session\\bin."""
+        bin_dir = _ensure_admin_dir(admin_data_root() / "bin", executable=True)
+        src_dir = source_script.resolve().parent
+        for fname in ("sudo_session.py", "win_broker.py"):
+            src = src_dir / fname
+            if not src.is_file():
+                raise RuntimeError(f"Missing required broker file: {src}")
+            dst = bin_dir / fname
+            tmp = bin_dir / f".{fname}.{os.getpid()}.tmp"
+            _assert_not_reparse_point(dst)
+            tmp.write_bytes(src.read_bytes())
+            os.replace(tmp, dst)
+            _apply_file_sddl(
+                dst,
+                f"O:BAD:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMIN_SID})(A;;GRGX;;;BU)",
+            )
+        return bin_dir / "sudo_session.py"
+
+    def _verify_expected_sid(expected_user_sid: str | None) -> str:
+        actual = current_user_sid()
+        if expected_user_sid and actual != expected_user_sid:
+            raise RuntimeError(
+                f"UAC elevated as SID {actual}, which does not match requesting user {expected_user_sid}"
+            )
+        return actual
+
     def install_task_elevated(
         script: Path,
-        state_root: Path,
         *,
         name: str | None = None,
         pipe: str | None = None,
+        expected_user_sid: str | None = None,
         start_now: bool = True,
     ) -> None:
         """Register the At-Logon + on-demand elevated Scheduled Task (must be elevated)."""
         if not is_elevated():
             raise RuntimeError("Installing the scheduled task requires an elevated Administrator token")
-        user_sid = current_user_sid()
-        tname = name or task_name()
+        user_sid = _verify_expected_sid(expected_user_sid)
+        tname = name or task_name(user_sid)
         exe = _broker_executable()
-        xml_text = task_xml(exe, script, state_root, user_sid, pipe=pipe)
+        staged_script = _stage_admin_scripts(script)
+        xml_text = task_xml(exe, staged_script, user_sid, pipe=pipe)
         sddl = task_sddl(user_sid)
+        reg_flags = TASK_CREATE_OR_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE
         with tempfile.NamedTemporaryFile("w", encoding="utf-16", suffix=".xml", delete=False) as tf:
             tf.write(xml_text)
             xml_path = Path(tf.name)
         try:
-            # RegisterTask flags: TASK_CREATE_OR_UPDATE (6), logonType: TASK_LOGON_INTERACTIVE_TOKEN (3).
             ps_code = (
                 "$ErrorActionPreference = 'Stop'; "
                 f"$xml = Get-Content -LiteralPath '{str(xml_path).replace(chr(39), chr(39) * 2)}' -Raw; "
                 "$svc = New-Object -ComObject 'Schedule.Service'; "
                 "$svc.Connect(); "
                 "$folder = $svc.GetFolder('\\'); "
-                f"$folder.RegisterTask('{tname.replace(chr(39), chr(39) * 2)}', $xml, 6, $null, $null, 3, '{sddl}') | Out-Null"
+                f"$task = $folder.RegisterTask('{tname.replace(chr(39), chr(39) * 2)}', $xml, "
+                f"{reg_flags}, $null, $null, {TASK_LOGON_INTERACTIVE_TOKEN}, '{sddl}'); "
+                "$actual = $task.GetSecurityDescriptor(4); "
+                f"if ($actual -notlike '*{user_sid}*') {{ throw \"Unexpected task DACL: $actual\" }}"
             )
             res = _run_powershell_script(ps_code)
             if res.returncode != 0:
@@ -794,49 +979,65 @@ if sys.platform == "win32":
                 raise RuntimeError(f"Failed to register scheduled task '{tname}': {detail}")
         finally:
             xml_path.unlink(missing_ok=True)
+        write_elevated_audit(f"Installed scheduled task '{tname}' for {user_sid} using {staged_script}")
         if start_now:
+            schtasks = system_executable("schtasks.exe")
             run_res = subprocess.run(
-                ["schtasks.exe", "/Run", "/TN", tname],
+                [schtasks, "/Run", "/TN", tname],
                 capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
             )
             if run_res.returncode != 0:
                 detail = (run_res.stderr or run_res.stdout).strip()
                 raise RuntimeError(f"Registered task '{tname}' but failed to start it: {detail}")
 
-    def uninstall_task_elevated(*, name: str | None = None) -> None:
+    def uninstall_task_elevated(*, name: str | None = None, expected_user_sid: str | None = None) -> None:
         """Delete the elevated Scheduled Task (must be elevated)."""
         if not is_elevated():
             raise RuntimeError("Removing the scheduled task requires an elevated Administrator token")
-        tname = name or task_name()
+        user_sid = _verify_expected_sid(expected_user_sid)
+        tname = name or task_name(user_sid)
+        schtasks = system_executable("schtasks.exe")
         res = subprocess.run(
-            ["schtasks.exe", "/Delete", "/TN", tname, "/F"],
+            [schtasks, "/Delete", "/TN", tname, "/F"],
             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
         )
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip()
             if "cannot find" not in detail.lower() and "does not exist" not in detail.lower():
                 raise RuntimeError(f"Failed to delete scheduled task '{tname}': {detail}")
+        write_elevated_audit(f"Removed scheduled task '{tname}' for {user_sid}")
 
     def try_start_task(*, name: str | None = None, pipe: str | None = None, wait_seconds: int = 15) -> Reply | None:
-        """If the elevated Scheduled Task is installed, start it without UAC and wait for the pipe."""
+        """If the elevated Scheduled Task is installed, start it without UAC and wait for the pipe.
+
+        Retries /Run briefly if a just-stopped broker instance is still draining in-flight commands.
+        """
         tname = name or task_name()
-        target = pipe or default_pipe_name()
-        res = subprocess.run(
-            ["schtasks.exe", "/Run", "/TN", tname],
-            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
-        )
-        if res.returncode != 0:
-            return None
+        target = validate_local_pipe_name(pipe) if pipe else default_pipe_name()
+        schtasks = system_executable("schtasks.exe")
         deadline = time.monotonic() + max(wait_seconds, 1)
-        while time.monotonic() < deadline:
+        last_run = 0.0
+        while True:
+            now = time.monotonic()
+            if now - last_run >= 0.5:
+                res = subprocess.run(
+                    [schtasks, "/Run", "/TN", tname],
+                    capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
+                )
+                last_run = now
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout).lower()
+                    if any(tok in detail for tok in ("cannot find", "does not exist", "access is denied")):
+                        return None
             try:
                 reply = request({"action": "status"}, pipe=target)
                 if reply["code"] == 0:
                     return reply
             except FileNotFoundError:
                 pass
+            if time.monotonic() >= deadline:
+                return None
             time.sleep(0.1)
-        return None
 
     def run_elevated_setup(
         script: Path,
@@ -848,11 +1049,10 @@ if sys.platform == "win32":
     ) -> None:
         """Run an internal elevated setup action (_install-task / _uninstall-task) via UAC."""
         exe = _broker_executable()
-        result_dir = state_root / "sudo-session"
-        result_dir.mkdir(parents=True, exist_ok=True)
-        result_path = result_dir / f"setup-{os.getpid()}-{int(time.time() * 1000)}.json"
-        argv = [str(script), subcommand, *extra_args, "--result-file", str(result_path)]
+        caller_sid = current_user_sid()
+        argv = [str(script), subcommand, "--user-sid", caller_sid, *extra_args]
         pend = _pending_file(state_root)
+        pend.parent.mkdir(parents=True, exist_ok=True)
         pend.write_text(str(os.getpid()), encoding="utf-8")
         proc_handle: int | None = None
         try:
@@ -861,24 +1061,21 @@ if sys.platform == "win32":
                 if err == ERROR_CANCELLED:
                     raise RuntimeError("UAC elevation was cancelled by the user")
                 raise _os_error(err, "ShellExecuteExW(runas) failed")
-            if proc_handle:
-                wait_rc = cast(int, _kernel32.WaitForSingleObject(proc_handle, max(wait_seconds, 1) * 1000))
-                if wait_rc != WAIT_OBJECT_0:
-                    raise TimeoutError("Timed out waiting for elevated setup to finish")
-                code = wintypes.DWORD(0)
-                _kernel32.GetExitCodeProcess(proc_handle, ctypes.byref(code))
-            else:
-                code = wintypes.DWORD(0)
-            if result_path.is_file():
-                data = cast("dict[str, object]", json.loads(result_path.read_text(encoding="utf-8")))
-                if not data.get("ok"):
-                    raise RuntimeError(str(data.get("error") or "Elevated setup failed"))
-                return
+            if not proc_handle:
+                raise RuntimeError("ShellExecuteExW did not return a process handle for elevated setup")
+            wait_rc = cast(int, _kernel32.WaitForSingleObject(proc_handle, max(wait_seconds, 1) * 1000))
+            if wait_rc != WAIT_OBJECT_0:
+                raise TimeoutError("Timed out waiting for elevated setup to finish")
+            code = wintypes.DWORD(0)
+            if not _kernel32.GetExitCodeProcess(proc_handle, ctypes.byref(code)):
+                raise _os_error(ctypes.get_last_error(), "GetExitCodeProcess failed")
             if code.value != 0:
-                raise RuntimeError(f"Elevated setup exited with code {code.value}")
+                raise RuntimeError(
+                    f"Elevated setup ({subcommand}) failed with exit code {code.value}; "
+                    f"check {admin_data_root() / 'audit.log'}"
+                )
         finally:
             pend.unlink(missing_ok=True)
-            result_path.unlink(missing_ok=True)
             _close_handle(proc_handle)
 
     def launch_elevated(
@@ -890,13 +1087,14 @@ if sys.platform == "win32":
         wait_seconds: int = 300,
     ) -> int:
         """Start the elevated broker (via UAC if unelevated) and wait until ready."""
-        target = pipe or default_pipe_name()
+        caller_sid = current_user_sid()
+        target = validate_local_pipe_name(pipe) if pipe else default_pipe_name(caller_sid)
         exe = _broker_executable()
         argv = [
             str(script), "_serve",
             "--duration", f"{duration}s",
-            "--state-root", str(state_root),
             "--pipe", target,
+            "--user-sid", caller_sid,
             "--detach",
         ]
         if is_elevated():
@@ -951,7 +1149,6 @@ if sys.platform == "win32":
                 if proc_handle and _kernel32.WaitForSingleObject(proc_handle, 0) == WAIT_OBJECT_0:
                     code = wintypes.DWORD(0)
                     _kernel32.GetExitCodeProcess(proc_handle, ctypes.byref(code))
-                    # Exit 0 happens when --detach successfully spawned the job-detached broker; keep polling briefly.
                     if code.value != 0:
                         raise RuntimeError(
                             f"Elevated broker exited without establishing a session (exit code {code.value})"
@@ -972,16 +1169,18 @@ if sys.platform == "win32":
         format_duration: Callable[[float], str],
         pipe: str | None = None,
         persistent: bool = False,
+        expected_user_sid: str | None = None,
     ) -> None:
         """Run the elevated named-pipe broker until expiry or stop."""
         elevated = is_elevated()
         if not elevated and not _allow_unelevated_test():
             raise RuntimeError("Windows sudo-session broker requires an elevated Administrator token")
-        user_sid = current_user_sid()
-        target = pipe or default_pipe_name()
+        user_sid = _verify_expected_sid(expected_user_sid)
+        target = validate_local_pipe_name(pipe) if pipe else default_pipe_name(user_sid)
         sd = _make_sd(pipe_sddl(user_sid, elevated=elevated))
         state_lock = threading.Lock()
         audit_lock = threading.Lock()
+        slot_sem = threading.Semaphore(MAX_INSTANCES - 1)
         deadline: float | None = None if persistent else time.monotonic() + duration
         active = True
         workers: list[threading.Thread] = []
@@ -991,7 +1190,10 @@ if sys.platform == "win32":
 
         def _audit(message: str) -> None:
             with audit_lock:
-                audit(message)
+                if elevated and not _allow_unelevated_test():
+                    write_elevated_audit(message)
+                else:
+                    audit(message)
 
         def _handle_client(client_pipe: int) -> None:
             nonlocal active, deadline
@@ -1025,37 +1227,39 @@ if sys.platform == "win32":
                     return
                 payload = cast("dict[str, object]", received)
                 action = payload.get("action")
+                control_reply: dict[str, object] | None = None
+                audit_note: str | None = None
                 with state_lock:
                     now = time.monotonic()
                     if not active or (deadline is not None and now >= deadline):
                         active = False
                         _kernel32.SetEvent(stop_ev)
-                        _reply({"code": 1, "error": "Credential session expired"})
-                        return
-                    if action == "status":
+                        control_reply = {"code": 1, "error": "Credential session expired"}
+                    elif action == "status":
                         if deadline is None:
-                            _reply({"code": 0, "remaining": 0, "persistent": True})
+                            control_reply = {"code": 0, "remaining": 0, "persistent": True}
                         else:
-                            _reply({"code": 0, "remaining": max(0, int(deadline - now))})
-                        return
-                    if action == "stop":
+                            control_reply = {"code": 0, "remaining": max(0, int(deadline - now))}
+                    elif action == "stop":
                         active = False
                         _kernel32.SetEvent(stop_ev)
-                        _reply({"code": 0})
-                        return
-                    if action == "extend":
+                        control_reply = {"code": 0}
+                    elif action == "extend":
                         ext = payload.get("duration")
                         if type(ext) is not int or not 0 < ext <= sys.maxsize:
-                            _reply({"code": 1, "error": "Invalid extension duration"})
-                            return
-                        if deadline is None:
-                            _reply({"code": 0, "remaining": 0, "persistent": True})
-                            return
-                        deadline = max(deadline, now + ext)
-                        rem = max(0, int(deadline - now))
-                        _audit(f"Extended authenticated UAC session: {rem} seconds remaining")
-                        _reply({"code": 0, "remaining": rem})
-                        return
+                            control_reply = {"code": 1, "error": "Invalid extension duration"}
+                        elif deadline is None:
+                            control_reply = {"code": 0, "remaining": 0, "persistent": True}
+                        else:
+                            deadline = max(deadline, now + ext)
+                            rem = max(0, int(deadline - now))
+                            audit_note = f"Extended authenticated UAC session: {rem} seconds remaining"
+                            control_reply = {"code": 0, "remaining": rem}
+                if audit_note:
+                    _audit(audit_note)
+                if control_reply is not None:
+                    _reply(control_reply)
+                    return
                 if action != "exec":
                     _reply({"code": 1, "error": "Unknown session action"})
                     return
@@ -1067,7 +1271,7 @@ if sys.platform == "win32":
                     _reply({"code": 1, "error": "Invalid command arguments or working directory"})
                     return
                 cmd_name = Path(args[0]).name
-                exec_args = resolve_command(args)
+                exec_args = resolve_command(args, cwd=cwd)
                 try:
                     proc = subprocess.Popen(
                         exec_args,
@@ -1140,6 +1344,7 @@ if sys.platform == "win32":
                 _close_handle(read_ev)
                 _close_handle(write_ev)
                 _close_handle(client_pipe)
+                slot_sem.release()
 
         try:
             listener = _create_pipe_instance(target, sd, first=True)
@@ -1190,16 +1395,39 @@ if sys.platform == "win32":
                 if not connected:
                     continue
                 client_pipe = listener
-                with state_lock:
-                    still_active = active and (deadline is None or time.monotonic() < deadline)
-                if still_active:
-                    listener = _create_pipe_instance(target, sd, first=False)
-                else:
-                    listener = None
+                listener = None
+                # Reserve a worker slot before launching; spawn the client worker first
+                # so control requests (e.g. stop) always proceed even under full concurrency.
+                acquired = False
+                while not acquired:
+                    if slot_sem.acquire(timeout=0.1):
+                        acquired = True
+                    else:
+                        with state_lock:
+                            if not active or (deadline is not None and time.monotonic() >= deadline):
+                                break
+                if not acquired:
+                    _kernel32.DisconnectNamedPipe(client_pipe)
+                    _close_handle(client_pipe)
+                    break
                 worker = threading.Thread(target=_handle_client, args=(client_pipe,))
                 worker.start()
                 workers = [w for w in workers if w.is_alive()]
                 workers.append(worker)
+                # Wait until at least one pipe slot is free before creating the next listener
+                # instance so CreateNamedPipeW never fails with ERROR_PIPE_BUSY under load.
+                while True:
+                    with state_lock:
+                        if not active or (deadline is not None and time.monotonic() >= deadline):
+                            break
+                    try:
+                        listener = _create_pipe_instance(target, sd, first=False)
+                        break
+                    except OSError as error:
+                        if getattr(error, "winerror", None) == ERROR_PIPE_BUSY:
+                            time.sleep(0.05)
+                            continue
+                        raise
                 if listener is None:
                     break
         finally:
@@ -1213,13 +1441,25 @@ if sys.platform == "win32":
                 _kernel32.LocalFree(sd.value)
             _audit("Closed authenticated UAC session")
 else:
+    def system_directory() -> Path:
+        raise RuntimeError("Windows broker is only supported on Windows")
+
+    def system_executable(relative: str) -> str:
+        raise RuntimeError("Windows broker is only supported on Windows")
+
+    def admin_data_root() -> Path:
+        raise RuntimeError("Windows broker is only supported on Windows")
+
+    def write_elevated_audit(message: str) -> None:
+        raise RuntimeError("Windows broker is only supported on Windows")
+
     def current_user_sid() -> str:
         raise RuntimeError("Windows broker is only supported on Windows")
 
     def is_elevated() -> bool:
         return False
 
-    def default_pipe_name() -> str:
+    def default_pipe_name(user_sid: str | None = None) -> str:
         raise RuntimeError("Windows broker is only supported on Windows")
 
     def request(
@@ -1241,24 +1481,24 @@ else:
     def maybe_breakaway_serve(
         script: Path,
         duration: float,
-        state_root: Path,
         *,
         pipe: str | None = None,
         persistent: bool = False,
+        expected_user_sid: str | None = None,
     ) -> bool:
         return False
 
     def install_task_elevated(
         script: Path,
-        state_root: Path,
         *,
         name: str | None = None,
         pipe: str | None = None,
+        expected_user_sid: str | None = None,
         start_now: bool = True,
     ) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")
 
-    def uninstall_task_elevated(*, name: str | None = None) -> None:
+    def uninstall_task_elevated(*, name: str | None = None, expected_user_sid: str | None = None) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")
 
     def try_start_task(*, name: str | None = None, pipe: str | None = None, wait_seconds: int = 15) -> Reply | None:
@@ -1291,5 +1531,6 @@ else:
         format_duration: Callable[[float], str],
         pipe: str | None = None,
         persistent: bool = False,
+        expected_user_sid: str | None = None,
     ) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")
