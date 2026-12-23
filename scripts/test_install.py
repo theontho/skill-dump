@@ -564,6 +564,20 @@ class ReleaseBinaryTests(SourceFixture):
         (copy / "tools/fake-coord/extra.go").write_text("package main\n")
         self.assertNotEqual(tag(), original)
 
+    def test_release_aliases_link_to_same_multicall_binary(self):
+        conf = self.work / "tools/fake-coord/tool.conf"
+        conf.write_text(conf.read_text() + 'RELEASE_ALIASES="fake-alias=fake-coord"\n')
+        git("add", "tools/fake-coord/tool.conf", cwd=self.work)
+        git("commit", "-qm", "Add RELEASE_ALIASES", cwd=self.work)
+        git("push", "-q", str(self.origin), "main", cwd=self.work)
+        fake_release(self.base, self.tag)
+        self.install()
+        alias_path = self.home / "bin/fake-alias"
+        self.assertTrue(alias_path.is_symlink())
+        self.assertEqual(alias_path.resolve(), self.binary().resolve())
+        manifest = (self.home / "state/skill-dump/manifest").read_text()
+        self.assertIn(str(alias_path), manifest)
+
 
 if __name__ == "__main__":
     unittest.main()
