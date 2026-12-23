@@ -1,7 +1,15 @@
 # op-session
 
-Keeps a time-limited 1Password CLI grant in an authenticated tmux pane on macOS
-and Linux, so fresh agent shells can reuse it without another sign-in.
+Keeps a time-limited 1Password CLI grant shared across fresh agent shells —
+in an authenticated tmux pane on macOS and Linux, or in a detached per-user
+named-pipe broker (`\\.\pipe\op-session-<USER_SID>`) on Windows.
+
+On **Windows**, install Python 3.10+ and 1Password CLI (`op.exe`). No WSL,
+tmux, or PowerShell-only process persistence is needed: once started, every
+shell for your Windows user (PowerShell, `pwsh`, `cmd.exe`, Git Bash, and
+non-interactive agent tool calls) shares the same keepalive-maintained session
+with the exact same commands, `configure` defaults, and duration ranges
+(`30m`, `12h`, `24h`, `1d`, etc.) as macOS and Linux.
 
 ```sh
 op-session status                # 0 active, 2 approval pending, 1 inactive

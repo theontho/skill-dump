@@ -59,7 +59,7 @@ jobs:
       - name: Install tests
         run: npm run -s tools:test:install
 
-  windows-sudo-session:
+  windows-credentials:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -67,10 +67,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Compile and test Windows sudo-session broker
+      - name: Compile and test Windows credential brokers
         shell: pwsh
         run: |
-          python -m py_compile tools/sudo-session/sudo_session.py tools/sudo-session/win_broker.py tools/sudo-session/test_sudo_session.py
+          python -m py_compile tools/sudo-session/sudo_session.py tools/sudo-session/win_broker.py tools/sudo-session/test_sudo_session.py tools/op-session/op_session.py tools/op-session/win_broker.py tools/op-session/session_worker.py tools/op-session/test_session_worker.py
           Push-Location tools/sudo-session
           python -m unittest -v test_sudo_session
+          Pop-Location
+          Push-Location tools/op-session
+          python -m unittest -v test_session_worker
           Pop-Location

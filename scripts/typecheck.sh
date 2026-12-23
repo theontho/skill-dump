@@ -21,6 +21,6 @@ check() {
 for platform in Linux Darwin; do
   check --pythonplatform "$platform" tools tools/agent-wait/agent-wait
 done
-check --pythonplatform Windows tools/sudo-session
+check --pythonplatform Windows tools/sudo-session tools/op-session
 check -p tools/worktree-cleanup
 exit "$status"

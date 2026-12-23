@@ -329,6 +329,8 @@ class Worker:
         self.tmux("kill-session", "-t", self.session)
 
     def run(self) -> None:
+        if sys.platform == "win32":
+            raise RuntimeError("session_worker.py requires Unix")
         os.umask(0o077)
         self.log.write_bytes(b"")
         self.log.chmod(0o600)

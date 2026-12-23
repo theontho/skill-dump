@@ -9,8 +9,8 @@ metadata:
 
 # Persistent credential sessions
 
-Use the installed `op-session` (macOS and Linux) and `sudo-session` (macOS,
-Linux, and Windows) helpers.
+Use the installed `op-session` and `sudo-session` helpers (macOS, Linux, and
+Windows).
 Their canonical sources and tests are `tools/op-session/` and
 `tools/sudo-session/` in the skill-dump repository. Read its `AGENTS.md` before
 changing them. The clone at `~/.local/share/skill-dump` is a deployment; edit a
@@ -23,13 +23,17 @@ Never capture or reuse an administrator or 1Password account password.
    Exit 0 means a local lease is active, 2 means approval is already pending,
    and 1 means inactive. Resume pending approval without stopping or restarting it.
 2. If inactive, run `op-session start` or `sudo-session start` once in an
-   interactive terminal. From a non-interactive harness on macOS/Linux, add
-   `--terminal` to open a real terminal for the person's approval. On Windows,
-   `sudo-session install-task` (one-time UAC) installs an S4U At-Boot +
-   At-Logon + on-demand elevated Scheduled Task for unattended reuse across
-   reboots (even with nobody signed in); otherwise
-   `sudo-session start` triggers a native UAC elevation prompt for a
-   time-limited elevated named-pipe broker without requiring Windows `sudo.exe`.
+   interactive terminal. From a non-interactive harness, add `--terminal` to
+   open a real terminal window for the person's approval (macOS Terminal.app,
+   Linux desktop terminal, or Windows console window for `op-session`). On
+   Windows, `op-session` keeps its grant in a detached per-user named-pipe
+   broker (`\\.\pipe\op-session-<USER_SID>`) shared across all shells with
+   keepalives and the same duration ranges as macOS/Linux; `sudo-session
+   install-task` (one-time UAC) installs an S4U At-Boot + At-Logon + on-demand
+   elevated Scheduled Task for unattended reuse across reboots (even with
+   nobody signed in); otherwise `sudo-session start` triggers a native UAC
+   elevation prompt for a time-limited elevated named-pipe broker without
+   requiring Windows `sudo.exe`.
    Do not emulate a terminal inside a short-lived harness: its process cleanup
    may revoke the grant.
    Password (CLI) sign-in adds the account to `op` once per machine; keep that

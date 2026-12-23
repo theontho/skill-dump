@@ -33,7 +33,7 @@ This clones the repo to `~/.local/share/skill-dump` and runs `skill-dump install
 | [`pr-coord`](https://github.com/theontho/agent-coord/blob/main/tools/pr-coordinator/README.md) | Multi-host PR landing, lifecycle and test evidence dashboards | Linux/macOS, Python 3.11+, Git, `gh`; SSH/rsync for remote work |
 | [`cleanup-worktrees`](tools/worktree-cleanup/README.md) | Dry-run audit and verified retirement of stale worktrees | Linux, system Python 3.11+, Git; `gh` for PR verification |
 | `sudo-session` | Share a time-limited, audited sudo credential with fresh agent shells | macOS/Linux, python3, tmux, sudo |
-| `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux, python3, tmux, op |
+| `op-session` | Persistent 1Password CLI session for fresh agent shells | macOS/Linux: python3, tmux, op; Windows: python3, op |
 | [`cdp-session`](tools/cdp-session/README.md) | Share one approved browser DevTools (CDP) connection with fresh agent shells | macOS/Linux, python3, a Chromium browser |
 | `hf-op` | Hugging Face token routing through op-session or an existing hf login | python3 |
 
