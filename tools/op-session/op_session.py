@@ -33,10 +33,11 @@ from typing import IO, cast
 KIND = "op"
 NAME = f"{KIND}-session"
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-import session_worker  # noqa: E402
-import win_broker  # noqa: E402
+if sys.platform == "win32":
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import session_worker
+    import win_broker
 
 HELPER = ROOT / "op_session.py"
 WORKER = Path(os.environ.get("AGENT_SESSION_WORKER") or ROOT / "session_worker.py")
@@ -831,11 +832,12 @@ def start_command(action: str, arguments: list[str]) -> int:
         # The desktop app cannot approve over SSH, on a Linux text console,
         # or in Windows Session 0, and its authorization has a 12-hour hard limit.
         remote = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
-        console = (
-            (sys.platform.startswith("linux") and not (
-                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
-            or (sys.platform == "win32" and win_broker.current_session_id() == 0)
-        )
+        if sys.platform == "win32":
+            console = win_broker.current_session_id() == 0
+        else:
+            console = sys.platform.startswith("linux") and not (
+                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            )
         # A terminal opened with --terminal runs on this machine's desktop, so
         # only the app's time limit forces CLI sign-in there.
         cli = duration > APP_LIMIT_SECONDS or (not in_terminal and (remote or console))
@@ -889,6 +891,8 @@ def _windows_run_op(
     state_dir: Path | None = None,
 ) -> tuple[int, str]:
     """Run op, copying stderr to auth.log; never log stdout (it can hold session tokens)."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     cmd = win_broker.resolve_command([op_exe, *arguments])
     process = subprocess.Popen(
         cmd,
@@ -913,6 +917,8 @@ def _windows_run_op(
 
 def _windows_app_op(op_exe: str, *arguments: str) -> str | None:
     """Run op through desktop app integration; returns stdout or None. Never log stdout."""
+    if sys.platform != "win32":
+        return None
     environment = dict(os.environ)
     environment.pop("OP_BIOMETRIC_UNLOCK_ENABLED", None)
     try:
@@ -934,6 +940,8 @@ def _windows_app_op(op_exe: str, *arguments: str) -> str | None:
 
 def _windows_secret_key_from_app(op_exe: str, address: str, email: str) -> str | None:
     """Read the Secret Key from the desktop app when local and reachable; never log it."""
+    if sys.platform != "win32":
+        return None
     if (not address or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY")
             or win_broker.current_session_id() == 0
             or os.environ.get("AGENT_SESSION_OP_NO_APP_KEY")):
@@ -972,6 +980,8 @@ def _windows_choose_account(
     interactive: bool,
 ) -> tuple[str, str]:
     """Select an account identifier and optional shorthand from op account list."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     def _shorthand_for(chosen: str) -> str:
         chosen_host = session_worker.account_host(chosen)
         for entry in accounts:
@@ -1023,6 +1033,8 @@ def _windows_choose_account(
 
 def _parse_windows_accounts(text: str) -> list[dict[str, str]]:
     """Parse `op account list --format json` including url, email, shorthand, and UUIDs."""
+    if sys.platform != "win32":
+        return []
     accounts: list[dict[str, str]] = []
     for entry in session_worker.json_list(text):
         account = {
@@ -1058,15 +1070,19 @@ def _extract_cli_session(output: str, shorthand: str) -> tuple[str, str] | None:
     return f"OP_SESSION_{shorthand.replace('-', '_')}", text
 
 
-def _windows_broker_active() -> win_broker.Reply | None:
+def _windows_broker_active() -> dict[str, object] | None:
+    if sys.platform != "win32":
+        return None
     try:
         reply = win_broker.request({"action": "status"})
     except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
         return None
-    return reply if reply["code"] == 0 else None
+    return cast("dict[str, object]", reply) if reply["code"] == 0 else None
 
 
 def _windows_status_session() -> int:
+    if sys.platform != "win32":
+        return 1
     reply = _windows_broker_active()
     if reply is None:
         if win_broker.pending(STATE_DIR):
@@ -1076,13 +1092,18 @@ def _windows_status_session() -> int:
         print(f"{KIND} session is not active")
         print_auth_status(print)
         return 1
-    rem = reply.get("remaining", 0)
-    expires = format_expiry(reply.get("expires", int(time.time()) + rem))
+    rem_raw = reply.get("remaining")
+    rem = rem_raw if isinstance(rem_raw, int) else 0
+    exp_raw = reply.get("expires")
+    exp = exp_raw if isinstance(exp_raw, int) else int(time.time()) + rem
+    expires = format_expiry(exp)
     print(f"{KIND} session active; expires {expires} ({rem}s remaining)")
     return 0
 
 
 def _windows_extend_session(duration: int) -> int | None:
+    if sys.platform != "win32":
+        return None
     try:
         reply = win_broker.request({"action": "extend", "duration": duration})
     except (FileNotFoundError, ConnectionRefusedError):
@@ -1095,6 +1116,8 @@ def _windows_extend_session(duration: int) -> int | None:
 
 
 def _windows_stop_session() -> int:
+    if sys.platform != "win32":
+        return 0
     try:
         win_broker.request({"action": "stop"})
     except (FileNotFoundError, ConnectionRefusedError):
@@ -1115,6 +1138,8 @@ def _windows_stop_session() -> int:
 
 
 def _windows_run_request(arguments: list[str], action: str) -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     command_name = arguments[0]
     verbatim = action == "exec" or (action == "run" and command_name.lower() in ("op", "op.exe"))
     has_stdin = not sys.stdin.isatty()
@@ -1203,6 +1228,8 @@ def _windows_authenticate_app(
 
 
 def _windows_start_session(duration: int, explicit: bool, auth_mode: str) -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     active = _windows_broker_active()
     if active is not None:
         if explicit:
@@ -1390,6 +1417,8 @@ def _windows_start_session(duration: int, explicit: bool, auth_mode: str) -> int
 
 
 def _windows_launch_terminal(duration: int, auth_mode: str) -> bool:
+    if sys.platform != "win32":
+        return False
     child_argv = [
         win_broker.console_executable(),
         str(HELPER),
@@ -1417,6 +1446,8 @@ def _windows_launch_terminal(duration: int, auth_mode: str) -> bool:
 
 
 def _windows_start_in_terminal(duration: int, explicit: bool, auth_mode: str) -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     if _windows_broker_active() is not None:
         return (_windows_extend_session(duration) or 0) if explicit else _windows_status_session()
     wait = os.environ.get("AGENT_SESSION_TERMINAL_WAIT") or "300"
@@ -1442,6 +1473,8 @@ def _windows_start_in_terminal(duration: int, explicit: bool, auth_mode: str) ->
 
 
 def _windows_serve(arguments: list[str]) -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows helper called on non-Windows platform")
     pipe: str | None = None
     state_root_arg: str | None = None
     rest = list(arguments)
