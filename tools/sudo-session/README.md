@@ -12,7 +12,7 @@ a hidden, time-limited elevated broker process. No password is ever captured or
 stored by this helper, and Windows `sudo.exe` does not need to be enabled.
 
 ```powershell
-# Recommended for unattended work: approve UAC once to install the At-Logon elevated task
+# Recommended for unattended work: approve UAC once to install the S4U At-Boot/At-Logon elevated task
 sudo-session install-task
 
 # Or start a time-limited UAC session on demand:
@@ -25,14 +25,15 @@ sudo-session uninstall-task
 
 `sudo-session install-task` asks for UAC **once** to copy `sudo_session.py` and
 `win_broker.py` into Administrator-owned `%ProgramData%\sudo-session\bin` and
-register a per-user At-Logon + on-demand Windows Scheduled Task
-(`sudo-session-<USER_SID>`, `RunLevel=HighestAvailable`, registered with
-`TASK_DONT_ADD_PRINCIPAL_ACE` and task ACL granting only `SYSTEM`,
-`Administrators`, and Read+Execute to your user SID). After that, Windows starts
-the audited broker automatically at logon (and `sudo-session start` restarts it
-via `schtasks /Run` with zero UAC prompt if stopped), while UAC remains enabled
-for everything else on the machine. Elevated brokers write tamper-resistant
-audit logs to `%ProgramData%\sudo-session\audit.log`. On Windows, `run`/`exec`
+register a per-user S4U At-Boot + At-Logon + on-demand Windows Scheduled Task
+(`sudo-session-<USER_SID>`, `LogonType=S4U`, `RunLevel=HighestAvailable`,
+registered with `TASK_DONT_ADD_PRINCIPAL_ACE` and task ACL granting only
+`SYSTEM`, `Administrators`, and Read+Execute to your user SID). After that,
+Windows starts the audited broker automatically in Session 0 at boot (even with
+nobody signed in at the console, without storing a password; and `sudo-session
+start` restarts it via `schtasks /Run` with zero UAC prompt if stopped), while
+UAC remains enabled for everything else on the machine. Elevated brokers write
+tamper-resistant audit logs to `%ProgramData%\sudo-session\audit.log`. On Windows, `run`/`exec`
 forwards piped or redirected stdin; interactive console prompts receive EOF.
 For maximum isolation of the Python interpreter itself, install Python
 machine-wide under `Program Files` before running `install-task`.

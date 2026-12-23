@@ -90,7 +90,9 @@ class CrossPlatformTests(unittest.TestCase):
             sid,
         )
         self.assertIn("<RunLevel>HighestAvailable</RunLevel>", xml)
-        self.assertIn("<LogonType>InteractiveToken</LogonType>", xml)
+        self.assertIn("<LogonType>S4U</LogonType>", xml)
+        self.assertIn("<BootTrigger>", xml)
+        self.assertIn("<LogonTrigger>", xml)
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
         self.assertIn(f"<UserId>{sid}</UserId>", xml)
         self.assertIn("--persistent", xml)
