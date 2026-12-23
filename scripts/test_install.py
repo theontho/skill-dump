@@ -501,6 +501,36 @@ class ReleaseBinaryTests(SourceFixture):
         self.assertNotIn("could not load", result.stdout + result.stderr)
         self.assertEqual((self.home / "services.log").read_text().count("bootstrap"), 3)
 
+    @unittest.skipUnless(sys.platform == "darwin", "launchd")
+    def test_restarts_user_owned_system_launchdaemon_when_gui_bootstrap_fails(self):
+        # Headless Macs disable the LaunchAgent and run a system LaunchDaemon as the user.
+        victim = subprocess.Popen(["sleep", "60"])
+        try:
+            user = subprocess.check_output(["id", "-un"], text=True).strip()
+            fake = self.tools / "launchctl"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"launchctl $*\" >> \"$HOME/services.log\"\n"
+                "case \"$1\" in\n"
+                "  bootstrap) exit 5 ;;\n"
+                "  print)\n"
+                f"    printf '\\tstate = running\\n\\tusername = {user}\\n\\tpid = {victim.pid}\\n'\n"
+                "    exit 0 ;;\n"
+                "esac\n"
+                "exit 0\n"
+            )
+            fake_release(self.base, self.tag)
+            result = self.install()
+            out = result.stdout + result.stderr
+            self.assertIn(f"restarted system/com.example.fake-coord (pid {victim.pid})", out)
+            self.assertNotIn("could not load", out)
+            victim.wait(timeout=5)
+            self.assertNotEqual(victim.returncode, 0)
+        finally:
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+
     def test_without_release_or_previous_binary_the_tool_is_skipped(self):
         result = self.install(path=self.no_go_path())
         self.assertIn(f"skipping fake-coord (no release binary for {self.tag} and no Go toolchain)", result.stdout)

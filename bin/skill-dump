@@ -573,7 +573,8 @@ download_release_bin() { # download_release_bin TOOL TAG NAME DEST -> exit 0 if 
   [[ -n $base ]] || return 1
   base+=/$tag
   tmp=$(mktemp -d)
-  if ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || ! fetch "$base/$asset" "$tmp/$asset"; then
+  if ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || ! fetch "$base/$asset" "$tmp/$asset" ||
+    [[ ! -s $tmp/SHA256SUMS || ! -s $tmp/$asset ]]; then
     rm -rf "${tmp:?}"
     return 1
   fi
@@ -787,21 +788,37 @@ RELOAD_PLISTS=()
 apply_launchd() {
   [[ $OS_NAME == Darwin ]] || return 0
   command -v "$LAUNCHCTL" >/dev/null 2>&1 || return 0
-  local file domain
+  local file domain label info pid
   domain=gui/$(id -u)
   for file in "${RELOAD_PLISTS[@]+"${RELOAD_PLISTS[@]}"}"; do
-    "$LAUNCHCTL" bootout "$domain/${file%.plist}" >/dev/null 2>&1 || true
+    label=${file%.plist}
+    "$LAUNCHCTL" bootout "$domain/$label" >/dev/null 2>&1 || true
     # bootout returns before launchd finishes removing the job, and a
     # bootstrap in that window fails (error 5): retry for a few seconds.
     local try=0
     until "$LAUNCHCTL" bootstrap "$domain" "$LAUNCH_DIR/$file" >/dev/null 2>&1; do
       if (( ++try >= 10 )); then
+        # Headless Macs may disable the LaunchAgent and run a system
+        # LaunchDaemon under this user with KeepAlive=true. If so, signal its
+        # PID so launchd respawns it on the updated binary.
+        if info=$("$LAUNCHCTL" print "system/$label" 2>/dev/null) &&
+          awk -v u="$(id -un)" '
+            /^[[:space:]]*state = running$/ { running = 1 }
+            /^[[:space:]]*username = / { if ($3 == u) owned = 1 }
+            END { exit !(running && owned) }
+          ' <<<"$info"; then
+          pid=$(awk '/^[[:space:]]*pid = [0-9]+$/ { print $3; exit }' <<<"$info")
+          if [[ -n $pid ]] && kill -TERM "$pid" 2>/dev/null; then
+            log "restarted system/$label (pid $pid)"
+            continue 2
+          fi
+        fi
         warn "could not load $LAUNCH_DIR/$file"
         continue 2
       fi
       sleep 0.5
     done
-    log "reloaded ${file%.plist}"
+    log "reloaded $label"
   done
 }
 
