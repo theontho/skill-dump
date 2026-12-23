@@ -440,7 +440,7 @@ tool_origin() { # tool_origin TOOL -> "skill-dump" or the name of its source
 }
 
 load_tool() { # sets tool.conf fields (schedules may be installed without activation)
-  DESCRIPTION="" BINS="" RELEASE_BINS="" UNITS="" PLISTS="" INSTALL_ONLY=no RESTART_ON_CHANGE="" REQUIRES="" OS="" WINDOWS_SERVICE=""
+  DESCRIPTION="" BINS="" RELEASE_BINS="" RELEASE_ALIASES="" UNITS="" PLISTS="" INSTALL_ONLY=no RESTART_ON_CHANGE="" REQUIRES="" OS="" WINDOWS_SERVICE=""
   local root
   root=$(tool_root "$1") || die "no tool $1"
   # shellcheck source=/dev/null
@@ -644,7 +644,7 @@ keep_previous_install() { # keep_previous_install TOOL: leave its commands, unit
   INSTALLED_TOOLS+=("$tool")
   echo "$tool $(stored "$STATE_DIR/hashes" "$tool")" >>"$STATE_DIR/hashes.new"
   [[ ! -f $STATE_DIR/release-bins ]] || grep "^$tool/" "$STATE_DIR/release-bins" >>"$STATE_DIR/release-bins.new" || true
-  for pair in $RELEASE_BINS $BINS; do
+  for pair in $RELEASE_BINS $RELEASE_ALIASES $BINS; do
     for path in "$BIN_DIR/${pair%%=*}" "$BIN_DIR/${pair%%=*}.exe" "$BIN_DIR/${pair%%=*}.cmd"; do
       if [[ -e $path || -L $path ]] && was_managed "$path"; then NEW_MANIFEST+=("$path"); fi
     done
@@ -658,7 +658,8 @@ keep_previous_install() { # keep_previous_install TOOL: leave its commands, unit
 
 RELEASE_TAGS="" RELEASE_REASON="" # set by install_release_bins
 install_release_bins() { # install_release_bins TOOL -> exit 1, RELEASE_REASON set, if one is missing
-  local tool=$1 pair name pkg tag old exe binary
+  local tool=$1 pair name pkg tag old exe binary entry alias_name target_name target_bin
+  local installed_bins=()
   RELEASE_TAGS="" RELEASE_REASON=""
   tag=$(release_tag "$tool")
   for pair in $RELEASE_BINS; do
@@ -682,8 +683,25 @@ install_release_bins() { # install_release_bins TOOL -> exit 1, RELEASE_REASON s
     RELEASE_TAGS+="$name=$tag "
     echo "$tool/$name $tag" >>"$STATE_DIR/release-bins.new"
     link_release_bin "$binary" "$name"
+    installed_bins+=("$name=$binary")
     prune_release_cache "$tool" "$tag" "$old"
     tag=$(release_tag "$tool")
+  done
+  for pair in $RELEASE_ALIASES; do
+    alias_name=${pair%%=*} target_name=${pair#*=}
+    [[ $pair == *=* && -n $alias_name && -n $target_name ]] || continue
+    target_bin=""
+    for entry in ${installed_bins[@]+"${installed_bins[@]}"}; do
+      if [[ ${entry%%=*} == "$target_name" ]]; then
+        target_bin=${entry#*=}
+        break
+      fi
+    done
+    if [[ -z $target_bin ]]; then
+      warn "$tool: release alias $alias_name references unknown RELEASE_BINS target $target_name"
+      continue
+    fi
+    link_release_bin "$target_bin" "$alias_name"
   done
 }
 
