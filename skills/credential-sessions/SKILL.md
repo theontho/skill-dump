@@ -29,11 +29,13 @@ Never capture or reuse an administrator or 1Password account password.
    Windows, `op-session` keeps its grant in a detached per-user named-pipe
    broker (`\\.\pipe\op-session-<USER_SID>`) shared across all shells with
    keepalives and the same duration ranges as macOS/Linux; `sudo-session
-   install-task` (one-time UAC) installs an S4U At-Boot + At-Logon + on-demand
-   elevated Scheduled Task for unattended reuse across reboots (even with
-   nobody signed in); otherwise `sudo-session start` triggers a native UAC
-   elevation prompt for a time-limited elevated named-pipe broker without
-   requiring Windows `sudo.exe`.
+   install-task` (one-time setup) installs an S4U At-Boot + At-Logon + on-demand
+   elevated Scheduled Task that starts locked and unlocks for a timed lease when
+   the user enters their Windows password once in an interactive or SSH terminal
+   (`sudo-session start [-d DURATION]`, zero local desktop interaction; pass
+   `install-task --persistent` only if an always-unlocked task is explicitly
+   wanted); without the task, `sudo-session start` triggers a native UAC prompt
+   on a local desktop without requiring WSL or Windows `sudo.exe`.
    Do not emulate a terminal inside a short-lived harness: its process cleanup
    may revoke the grant.
    Password (CLI) sign-in adds the account to `op` once per machine; keep that

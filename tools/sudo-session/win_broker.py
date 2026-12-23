@@ -50,6 +50,7 @@ class _ReplyRequired(TypedDict):
 class Reply(_ReplyRequired, total=False):
     remaining: int
     persistent: bool
+    locked: bool
     error: str
 
 
@@ -96,9 +97,17 @@ def task_sddl(user_sid: str) -> str:
     return f"D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{user_sid})"
 
 
-def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None = None) -> str:
+def task_xml(
+    executable: str,
+    script: Path,
+    user_sid: str,
+    *,
+    pipe: str | None = None,
+    require_password: bool = True,
+) -> str:
     """Build Task Scheduler XML for an S4U At-Boot + At-Logon + on-demand elevated broker."""
-    args = ["-I", str(script), "_serve", "--persistent", "--user-sid", user_sid]
+    mode_flag = "--require-password" if require_password else "--persistent"
+    args = ["-I", str(script), "_serve", mode_flag, "--user-sid", user_sid]
     if pipe:
         args.extend(["--pipe", pipe])
     cmdline = subprocess.list2cmdline(args)
@@ -213,6 +222,7 @@ def _parse_reply(value: object) -> Reply:
     if (not isinstance(fields.get("code"), int)
             or ("remaining" in fields and not isinstance(fields["remaining"], int))
             or ("persistent" in fields and not isinstance(fields["persistent"], bool))
+            or ("locked" in fields and not isinstance(fields["locked"], bool))
             or ("error" in fields and not isinstance(fields["error"], str))):
         raise RuntimeError("Invalid reply from credential session")
     return cast(Reply, fields)
@@ -283,8 +293,14 @@ if sys.platform == "win32":
     SW_HIDE = 0
     CREATE_NO_WINDOW = 0x0800_0000
     DETACHED_PROCESS = 0x0000_0008
+    CREATE_NEW_CONSOLE = 0x0000_0010
     CREATE_NEW_PROCESS_GROUP = 0x0000_0200
     CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000
+    LOGON32_LOGON_INTERACTIVE = 2
+    LOGON32_LOGON_NETWORK = 3
+    LOGON32_PROVIDER_DEFAULT = 0
+    ERROR_ACCOUNT_RESTRICTION = 1327
+    ERROR_LOGON_TYPE_NOT_GRANTED = 1385
     PIPE_BUF = 65536
     MAX_INSTANCES = 32
 
@@ -332,6 +348,10 @@ if sys.platform == "win32":
     # kernel32 prototypes
     _kernel32.GetCurrentProcess.argtypes = []
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.GetCurrentProcessId.argtypes = []
+    _kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+    _kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -405,6 +425,18 @@ if sys.platform == "win32":
     _advapi32.GetTokenInformation.restype = wintypes.BOOL
     _advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    _advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    _advapi32.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.LookupAccountSidW.restype = wintypes.BOOL
+    _advapi32.LogonUserW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    _advapi32.LogonUserW.restype = wintypes.BOOL
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
     ]
@@ -566,6 +598,89 @@ if sys.platform == "win32":
             return _sid_to_string(sa.Sid)
         finally:
             _close_handle(token.value)
+
+    def current_session_id() -> int:
+        """Return the Windows Terminal Services session ID (0 for headless/service Session 0)."""
+        session_id = wintypes.DWORD(0)
+        pid = cast(int, _kernel32.GetCurrentProcessId())
+        if not _kernel32.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
+            return 1
+        return int(session_id.value)
+
+    def lookup_account_sid(user_sid: str) -> tuple[str, str]:
+        """Resolve (username, domain) strictly from a Windows SID string."""
+        sid_ptr = ctypes.c_void_p()
+        if not _advapi32.ConvertStringSidToSidW(user_sid, ctypes.byref(sid_ptr)):
+            raise _os_error(ctypes.get_last_error(), "ConvertStringSidToSidW failed")
+        try:
+            name_len = wintypes.DWORD(0)
+            dom_len = wintypes.DWORD(0)
+            sid_use = wintypes.DWORD(0)
+            _advapi32.LookupAccountSidW(
+                None, sid_ptr, None, ctypes.byref(name_len),
+                None, ctypes.byref(dom_len), ctypes.byref(sid_use),
+            )
+            if name_len.value == 0:
+                raise _os_error(ctypes.get_last_error(), "LookupAccountSidW failed")
+            name_buf = ctypes.create_unicode_buffer(name_len.value)
+            dom_buf = ctypes.create_unicode_buffer(max(dom_len.value, 1))
+            if not _advapi32.LookupAccountSidW(
+                None, sid_ptr, name_buf, ctypes.byref(name_len),
+                dom_buf, ctypes.byref(dom_len), ctypes.byref(sid_use),
+            ):
+                raise _os_error(ctypes.get_last_error(), "LookupAccountSidW failed")
+            return name_buf.value, dom_buf.value
+        finally:
+            if sid_ptr.value:
+                _kernel32.LocalFree(sid_ptr.value)
+
+    def verify_user_password(user_sid: str, password: str) -> bool:
+        """Verify the Windows account password for user_sid via LogonUserW; never stores it."""
+        if not password or "\0" in password:
+            return False
+        try:
+            username, domain = lookup_account_sid(user_sid)
+        except OSError:
+            return False
+        token = wintypes.HANDLE()
+        ok = bool(_advapi32.LogonUserW(
+            username, domain, password,
+            LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, ctypes.byref(token),
+        ))
+        if not ok:
+            err = ctypes.get_last_error()
+            if err in (ERROR_LOGON_TYPE_NOT_GRANTED, ERROR_ACCOUNT_RESTRICTION):
+                ok = bool(_advapi32.LogonUserW(
+                    username, domain, password,
+                    LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, ctypes.byref(token),
+                ))
+        if ok:
+            _close_handle(token.value)
+            return True
+        return False
+
+    def _verify_client_elevated(pipe_handle: int) -> bool:
+        pid = wintypes.DWORD(0)
+        if not _kernel32.GetNamedPipeClientProcessId(pipe_handle, ctypes.byref(pid)) or pid.value == 0:
+            return False
+        proc = cast(int, _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value))
+        if not proc:
+            return False
+        token = wintypes.HANDLE()
+        try:
+            if not _advapi32.OpenProcessToken(proc, TOKEN_QUERY, ctypes.byref(token)):
+                return False
+            elev = _TOKEN_ELEVATION()
+            needed = wintypes.DWORD(0)
+            if not _advapi32.GetTokenInformation(
+                token, TOKEN_ELEVATION_CLASS, ctypes.byref(elev),
+                ctypes.sizeof(elev), ctypes.byref(needed),
+            ):
+                return False
+            return bool(elev.TokenIsElevated)
+        finally:
+            _close_handle(token.value)
+            _close_handle(proc)
 
     def current_user_sid() -> str:
         """Return the current process user's SID string (S-1-5-21-...)."""
@@ -855,6 +970,26 @@ if sys.platform == "win32":
         path.unlink(missing_ok=True)
         return False
 
+    def console_executable() -> str:
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe":
+            python = exe.with_name("python.exe")
+            if python.is_file():
+                return str(python)
+        return str(exe)
+
+    def launch_console_window(argv: list[str]) -> bool:
+        """Open a real interactive Windows console window running argv."""
+        base_flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
+        for flags in (base_flags | CREATE_BREAKAWAY_FROM_JOB, base_flags):
+            try:
+                subprocess.Popen(argv, creationflags=flags, close_fds=True)
+                return True
+            except OSError:
+                if flags == base_flags:
+                    return False
+        return False
+
     def _broker_executable() -> str:
         exe = Path(sys.executable)
         if exe.name.lower() == "python.exe":
@@ -963,15 +1098,18 @@ if sys.platform == "win32":
         pipe: str | None = None,
         expected_user_sid: str | None = None,
         start_now: bool = True,
+        require_password: bool = True,
     ) -> None:
         """Register the S4U At-Boot + At-Logon + on-demand elevated Scheduled Task (must be elevated)."""
         if not is_elevated():
             raise RuntimeError("Installing the scheduled task requires an elevated Administrator token")
         user_sid = _verify_expected_sid(expected_user_sid)
         tname = name or task_name(user_sid)
+        target = validate_local_pipe_name(pipe) if pipe else default_pipe_name(user_sid)
+        schtasks = system_executable("schtasks.exe")
         exe = _broker_executable()
         staged_script = _stage_admin_scripts(script)
-        xml_text = task_xml(exe, staged_script, user_sid, pipe=pipe)
+        xml_text = task_xml(exe, staged_script, user_sid, pipe=pipe, require_password=require_password)
         sddl = task_sddl(user_sid)
         reg_flags = TASK_CREATE_OR_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE
         with tempfile.NamedTemporaryFile("w", encoding="utf-16", suffix=".xml", delete=False) as tf:
@@ -995,9 +1133,31 @@ if sys.platform == "win32":
                 raise RuntimeError(f"Failed to register scheduled task '{tname}': {detail}")
         finally:
             xml_path.unlink(missing_ok=True)
-        write_elevated_audit(f"Installed scheduled task '{tname}' for {user_sid} using {staged_script}")
+        mode_desc = "password-gated" if require_password else "persistent"
+        write_elevated_audit(
+            f"Installed {mode_desc} scheduled task '{tname}' for {user_sid} using {staged_script}"
+        )
         if start_now:
-            schtasks = system_executable("schtasks.exe")
+            for action in ("shutdown", "stop"):
+                try:
+                    request({"action": action}, pipe=target)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError, OSError, RuntimeError):
+                    pass
+            subprocess.run(
+                [schtasks, "/End", "/TN", tname],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
+            )
+            retire_deadline = time.monotonic() + 5.0
+            while time.monotonic() < retire_deadline:
+                try:
+                    request({"action": "status"}, pipe=target)
+                except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
+                    break
+                except OSError as error:
+                    if getattr(error, "winerror", None) != ERROR_PIPE_BUSY:
+                        break
+                time.sleep(0.05)
             run_res = subprocess.run(
                 [schtasks, "/Run", "/TN", tname],
                 capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
@@ -1007,12 +1167,23 @@ if sys.platform == "win32":
                 raise RuntimeError(f"Registered task '{tname}' but failed to start it: {detail}")
 
     def uninstall_task_elevated(*, name: str | None = None, expected_user_sid: str | None = None) -> None:
-        """Delete the elevated Scheduled Task (must be elevated)."""
+        """Delete the elevated Scheduled Task and stop any running broker (must be elevated)."""
         if not is_elevated():
             raise RuntimeError("Removing the scheduled task requires an elevated Administrator token")
         user_sid = _verify_expected_sid(expected_user_sid)
         tname = name or task_name(user_sid)
+        target = default_pipe_name(user_sid)
+        for action in ("shutdown", "stop"):
+            try:
+                request({"action": action}, pipe=target)
+                break
+            except (FileNotFoundError, ConnectionRefusedError, OSError, RuntimeError):
+                pass
         schtasks = system_executable("schtasks.exe")
+        subprocess.run(
+            [schtasks, "/End", "/TN", tname],
+            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
+        )
         res = subprocess.run(
             [schtasks, "/Delete", "/TN", tname, "/F"],
             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
@@ -1027,6 +1198,7 @@ if sys.platform == "win32":
         """If the elevated Scheduled Task is installed, start it without UAC and wait for the pipe.
 
         Retries /Run briefly if a just-stopped broker instance is still draining in-flight commands.
+        Returns a reply with either code==0 (active/persistent) or locked==True (password-gated).
         """
         tname = name or task_name()
         target = validate_local_pipe_name(pipe) if pipe else default_pipe_name()
@@ -1047,9 +1219,9 @@ if sys.platform == "win32":
                         return None
             try:
                 reply = request({"action": "status"}, pipe=target)
-                if reply["code"] == 0:
+                if reply["code"] == 0 or reply.get("locked"):
                     return reply
-            except FileNotFoundError:
+            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
                 pass
             if time.monotonic() >= deadline:
                 return None
@@ -1185,9 +1357,11 @@ if sys.platform == "win32":
         format_duration: Callable[[float], str],
         pipe: str | None = None,
         persistent: bool = False,
+        require_password: bool = False,
         expected_user_sid: str | None = None,
+        password_verifier: Callable[[str, str], bool] | None = None,
     ) -> None:
-        """Run the elevated named-pipe broker until expiry or stop."""
+        """Run the elevated named-pipe broker until expiry, stop, or shutdown."""
         elevated = is_elevated()
         if not elevated and not _allow_unelevated_test():
             raise RuntimeError("Windows sudo-session broker requires an elevated Administrator token")
@@ -1195,10 +1369,16 @@ if sys.platform == "win32":
         target = validate_local_pipe_name(pipe) if pipe else default_pipe_name(user_sid)
         sd = _make_sd(pipe_sddl(user_sid, elevated=elevated))
         state_lock = threading.Lock()
+        auth_lock = threading.Lock()
         audit_lock = threading.Lock()
         slot_sem = threading.Semaphore(MAX_INSTANCES - 1)
-        deadline: float | None = None if persistent else time.monotonic() + duration
+        # In require_password mode the broker starts locked (deadline=None) and
+        # stays alive across lock/unlock cycles until elevated shutdown.
+        deadline: float | None = None if (persistent or require_password) else time.monotonic() + duration
         active = True
+        failed_attempts = 0
+        fail_delay = float(os.environ.get("SUDO_SESSION_FAIL_DELAY", "1.0"))
+        verifier = password_verifier or verify_user_password
         workers: list[threading.Thread] = []
         stop_ev = _make_event()
         conn_ev = _make_event()
@@ -1212,7 +1392,7 @@ if sys.platform == "win32":
                     audit(message)
 
         def _handle_client(client_pipe: int) -> None:
-            nonlocal active, deadline
+            nonlocal active, deadline, failed_attempts
             read_ev = _make_event()
             write_ev = _make_event()
             write_lock = threading.Lock()
@@ -1243,34 +1423,119 @@ if sys.platform == "win32":
                     return
                 payload = cast("dict[str, object]", received)
                 action = payload.get("action")
+
+                if action == "unlock":
+                    if not require_password:
+                        _reply({"code": 1, "error": "Unlock is only supported on password-gated sessions"})
+                        return
+                    dur = payload.get("duration")
+                    pwd = payload.get("password")
+                    if type(dur) is not int or not 0 < dur <= sys.maxsize:
+                        _reply({"code": 1, "locked": True, "error": "Invalid session duration"})
+                        return
+                    if not isinstance(pwd, str) or not pwd or "\0" in pwd:
+                        _reply({"code": 1, "locked": True, "error": "Authentication failed"})
+                        return
+                    with auth_lock:
+                        verified = verifier(user_sid, pwd)
+                        pwd = ""
+                        if not verified:
+                            failed_attempts += 1
+                            delay = min(fail_delay * failed_attempts, 5.0)
+                            _audit("Failed password authentication attempt")
+                            if delay > 0:
+                                time.sleep(delay)
+                            _reply({"code": 1, "locked": True, "error": "Authentication failed"})
+                            return
+                        failed_attempts = 0
+                        with state_lock:
+                            if not active:
+                                _reply({"code": 1, "error": "Credential session closed"})
+                                return
+                            now = time.monotonic()
+                            deadline = max(deadline or 0.0, now + dur)
+                            rem = max(0, int(deadline - now))
+                        _audit(
+                            f"Unlocked {format_duration(dur)} password-authenticated session ({dur} seconds)"
+                        )
+                        _reply({"code": 0, "remaining": rem})
+                    return
+
+                if action == "shutdown":
+                    if not _allow_unelevated_test() and not _verify_client_elevated(client_pipe):
+                        _audit("Rejected unelevated shutdown request")
+                        _reply({"code": 1, "error": "Shutting down the broker requires an elevated token"})
+                        return
+                    with state_lock:
+                        active = False
+                        deadline = None
+                        _kernel32.SetEvent(stop_ev)
+                    _audit("Shutting down credential session broker")
+                    _reply({"code": 0})
+                    return
+
                 control_reply: dict[str, object] | None = None
                 audit_note: str | None = None
                 with state_lock:
                     now = time.monotonic()
-                    if not active or (deadline is not None and now >= deadline):
-                        active = False
-                        _kernel32.SetEvent(stop_ev)
-                        control_reply = {"code": 1, "error": "Credential session expired"}
-                    elif action == "status":
-                        if deadline is None:
-                            control_reply = {"code": 0, "remaining": 0, "persistent": True}
-                        else:
-                            control_reply = {"code": 0, "remaining": max(0, int(deadline - now))}
-                    elif action == "stop":
-                        active = False
-                        _kernel32.SetEvent(stop_ev)
-                        control_reply = {"code": 0}
-                    elif action == "extend":
-                        ext = payload.get("duration")
-                        if type(ext) is not int or not 0 < ext <= sys.maxsize:
-                            control_reply = {"code": 1, "error": "Invalid extension duration"}
-                        elif deadline is None:
-                            control_reply = {"code": 0, "remaining": 0, "persistent": True}
-                        else:
-                            deadline = max(deadline, now + ext)
-                            rem = max(0, int(deadline - now))
-                            audit_note = f"Extended authenticated UAC session: {rem} seconds remaining"
-                            control_reply = {"code": 0, "remaining": rem}
+                    if require_password:
+                        if deadline is not None and now >= deadline:
+                            deadline = None
+                            audit_note = "Expired password-authenticated session; locked"
+                        if not active:
+                            control_reply = {"code": 1, "error": "Credential session closed"}
+                        elif action == "status":
+                            if deadline is None:
+                                control_reply = {"code": 1, "locked": True}
+                            else:
+                                control_reply = {"code": 0, "remaining": max(0, int(deadline - now))}
+                        elif action == "stop":
+                            if deadline is not None:
+                                deadline = None
+                                audit_note = "Locked password-authenticated session; already-running commands may finish"
+                            control_reply = {"code": 0}
+                        elif action == "extend":
+                            ext = payload.get("duration")
+                            if type(ext) is not int or not 0 < ext <= sys.maxsize:
+                                control_reply = {"code": 1, "error": "Invalid extension duration"}
+                            elif deadline is None:
+                                control_reply = {"code": 1, "locked": True, "error": "Credential session expired"}
+                            else:
+                                deadline = max(deadline, now + ext)
+                                rem = max(0, int(deadline - now))
+                                audit_note = f"Extended password-authenticated session: {rem} seconds remaining"
+                                control_reply = {"code": 0, "remaining": rem}
+                        elif action == "exec" and deadline is None:
+                            control_reply = {
+                                "code": 1,
+                                "locked": True,
+                                "error": "No active sudo session; authenticate with sudo-session start",
+                            }
+                    else:
+                        if not active or (deadline is not None and now >= deadline):
+                            active = False
+                            _kernel32.SetEvent(stop_ev)
+                            control_reply = {"code": 1, "error": "Credential session expired"}
+                        elif action == "status":
+                            if deadline is None:
+                                control_reply = {"code": 0, "remaining": 0, "persistent": True}
+                            else:
+                                control_reply = {"code": 0, "remaining": max(0, int(deadline - now))}
+                        elif action == "stop":
+                            active = False
+                            _kernel32.SetEvent(stop_ev)
+                            control_reply = {"code": 0}
+                        elif action == "extend":
+                            ext = payload.get("duration")
+                            if type(ext) is not int or not 0 < ext <= sys.maxsize:
+                                control_reply = {"code": 1, "error": "Invalid extension duration"}
+                            elif deadline is None:
+                                control_reply = {"code": 0, "remaining": 0, "persistent": True}
+                            else:
+                                deadline = max(deadline, now + ext)
+                                rem = max(0, int(deadline - now))
+                                audit_note = f"Extended authenticated UAC session: {rem} seconds remaining"
+                                control_reply = {"code": 0, "remaining": rem}
                 if audit_note:
                     _audit(audit_note)
                 if control_reply is not None:
@@ -1364,16 +1629,27 @@ if sys.platform == "win32":
 
         try:
             listener = _create_pipe_instance(target, sd, first=True)
-            if deadline is None:
+            if require_password:
+                _audit("Started password-gated Windows session broker (locked)")
+            elif deadline is None:
                 _audit("Started persistent authenticated Windows session")
             else:
                 lifetime = format_duration(duration)
                 _audit(f"Started {lifetime} authenticated UAC session ({int(duration)} seconds)")
             while True:
+                expired_locked = False
                 with state_lock:
-                    if not active or (deadline is not None and time.monotonic() >= deadline):
-                        active = False
+                    if not active:
                         break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        if require_password:
+                            deadline = None
+                            expired_locked = True
+                        else:
+                            active = False
+                            break
+                if expired_locked:
+                    _audit("Expired password-authenticated session; locked")
                 _kernel32.ResetEvent(conn_ev)
                 ov = _OVERLAPPED(hEvent=conn_ev)
                 connected = bool(_kernel32.ConnectNamedPipe(listener, ctypes.byref(ov)))
@@ -1384,6 +1660,7 @@ if sys.platform == "win32":
                     elif err == ERROR_IO_PENDING:
                         handles = (wintypes.HANDLE * 2)(conn_ev, stop_ev)
                         while True:
+                            expired_locked = False
                             with state_lock:
                                 if not active:
                                     break
@@ -1392,9 +1669,17 @@ if sys.platform == "win32":
                                 else:
                                     rem_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
                                     if rem_ms == 0:
-                                        active = False
-                                        break
-                                    wait_ms = min(rem_ms, 100)
+                                        if require_password:
+                                            deadline = None
+                                            expired_locked = True
+                                            wait_ms = INFINITE
+                                        else:
+                                            active = False
+                                            break
+                                    else:
+                                        wait_ms = min(rem_ms, 100)
+                            if expired_locked:
+                                _audit("Expired password-authenticated session; locked")
                             rc = cast(int, _kernel32.WaitForMultipleObjects(2, handles, False, wait_ms))
                             if rc == WAIT_OBJECT_0:
                                 n = wintypes.DWORD(0)
@@ -1420,30 +1705,32 @@ if sys.platform == "win32":
                         acquired = True
                     else:
                         with state_lock:
-                            if not active or (deadline is not None and time.monotonic() >= deadline):
+                            if not active or (not require_password and deadline is not None and time.monotonic() >= deadline):
                                 break
                 if not acquired:
                     _kernel32.DisconnectNamedPipe(client_pipe)
                     _close_handle(client_pipe)
                     break
-                worker = threading.Thread(target=_handle_client, args=(client_pipe,))
-                worker.start()
-                workers = [w for w in workers if w.is_alive()]
-                workers.append(worker)
-                # Wait until at least one pipe slot is free before creating the next listener
-                # instance so CreateNamedPipeW never fails with ERROR_PIPE_BUSY under load.
+                # Create the next listener instance before dispatching the worker so
+                # rapid back-to-back client requests never see a 0-instance window.
+                next_listener: int | None = None
                 while True:
                     with state_lock:
-                        if not active or (deadline is not None and time.monotonic() >= deadline):
+                        if not active or (not require_password and deadline is not None and time.monotonic() >= deadline):
                             break
                     try:
-                        listener = _create_pipe_instance(target, sd, first=False)
+                        next_listener = _create_pipe_instance(target, sd, first=False)
                         break
                     except OSError as error:
                         if getattr(error, "winerror", None) == ERROR_PIPE_BUSY:
                             time.sleep(0.05)
                             continue
                         raise
+                worker = threading.Thread(target=_handle_client, args=(client_pipe,))
+                worker.start()
+                workers = [w for w in workers if w.is_alive()]
+                workers.append(worker)
+                listener = next_listener
                 if listener is None:
                     break
         finally:
@@ -1468,6 +1755,21 @@ else:
 
     def write_elevated_audit(message: str) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")
+
+    def current_session_id() -> int:
+        return 1
+
+    def lookup_account_sid(user_sid: str) -> tuple[str, str]:
+        raise RuntimeError("Windows broker is only supported on Windows")
+
+    def verify_user_password(user_sid: str, password: str) -> bool:
+        return False
+
+    def console_executable() -> str:
+        return sys.executable
+
+    def launch_console_window(argv: list[str]) -> bool:
+        return False
 
     def current_user_sid() -> str:
         raise RuntimeError("Windows broker is only supported on Windows")
@@ -1511,6 +1813,7 @@ else:
         pipe: str | None = None,
         expected_user_sid: str | None = None,
         start_now: bool = True,
+        require_password: bool = True,
     ) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")
 
@@ -1547,6 +1850,8 @@ else:
         format_duration: Callable[[float], str],
         pipe: str | None = None,
         persistent: bool = False,
+        require_password: bool = False,
         expected_user_sid: str | None = None,
+        password_verifier: Callable[[str, str], bool] | None = None,
     ) -> None:
         raise RuntimeError("Windows broker is only supported on Windows")

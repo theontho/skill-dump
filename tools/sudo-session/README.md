@@ -4,39 +4,47 @@ Use `sudo-session --help` for a complete command reference, security scope,
 examples, and exit status information. `sudo-session start --help` documents
 authentication options.
 
-## Windows (native UAC)
+## Windows (native S4U broker & terminal password)
 
-On Windows, `sudo-session start` (or `sudo-session start --terminal`) triggers a
-single native Windows UAC prompt (`ShellExecuteExW` with `"runas"`) and launches
-a hidden, time-limited elevated broker process. No password is ever captured or
-stored by this helper, and Windows `sudo.exe` does not need to be enabled.
+On Windows, `sudo-session` works natively with no WSL, no `tmux`, and no
+Windows `sudo.exe` needed.
 
 ```powershell
-# Recommended for unattended work: approve UAC once to install the S4U At-Boot/At-Logon elevated task
+# One-time setup: installs a password-gated S4U At-Boot/At-Logon elevated task
 sudo-session install-task
 
-# Or start a time-limited UAC session on demand:
+# Authenticate once in any local or SSH terminal (asks for your Windows password):
 sudo-session status
-sudo-session start --duration 1h
-sudo-session run -- whoami /groups
-sudo-session stop
+sudo-session start --duration 1h         # or -d 12h, 24h, 1d
+sudo-session run -- whoami /groups       # works across all shells for the duration
+sudo-session extend --duration 12h       # extends without re-prompting
+sudo-session stop                        # immediately re-locks
 sudo-session uninstall-task
 ```
 
-`sudo-session install-task` asks for UAC **once** to copy `sudo_session.py` and
-`win_broker.py` into Administrator-owned `%ProgramData%\sudo-session\bin` and
-register a per-user S4U At-Boot + At-Logon + on-demand Windows Scheduled Task
-(`sudo-session-<USER_SID>`, `LogonType=S4U`, `RunLevel=HighestAvailable`,
+`sudo-session install-task` asks for elevation **once** to copy `sudo_session.py`
+and `win_broker.py` into Administrator-owned `%ProgramData%\sudo-session\bin`
+and register a per-user S4U At-Boot + At-Logon + on-demand Windows Scheduled
+Task (`sudo-session-<USER_SID>`, `LogonType=S4U`, `RunLevel=HighestAvailable`,
 registered with `TASK_DONT_ADD_PRINCIPAL_ACE` and task ACL granting only
-`SYSTEM`, `Administrators`, and Read+Execute to your user SID). After that,
-Windows starts the audited broker automatically in Session 0 at boot (even with
-nobody signed in at the console, without storing a password; and `sudo-session
-start` restarts it via `schtasks /Run` with zero UAC prompt if stopped), while
-UAC remains enabled for everything else on the machine. Elevated brokers write
-tamper-resistant audit logs to `%ProgramData%\sudo-session\audit.log`. On Windows, `run`/`exec`
-forwards piped or redirected stdin; interactive console prompts receive EOF.
-For maximum isolation of the Python interpreter itself, install Python
-machine-wide under `Program Files` before running `install-task`.
+`SYSTEM`, `Administrators`, and Read+Execute to your user SID).
+
+By default, the installed broker **starts locked** (even at boot/logon) and
+requires your Windows account password in an interactive or SSH terminal
+(`sudo-session start [-d DURATION]`), with zero local desktop/UAC interaction.
+The elevated broker verifies the password strictly against your user SID via
+Win32 `LookupAccountSidW` + `LogonUserW` (immediately closing the logon handle
+and never storing or logging the password), then unlocks a timed lease for the
+requested duration without asking again until expiry or `sudo-session stop`.
+Pass `sudo-session install-task --persistent` if you explicitly want an
+always-unlocked unattended task with no password prompt. Without `install-task`,
+`sudo-session start` on a local desktop falls back to a native UAC prompt
+(`ShellExecuteExW` with `"runas"`).
+
+Elevated brokers write tamper-resistant audit logs to `%ProgramData%\sudo-session\audit.log`.
+On Windows, `run`/`exec` forwards piped or redirected stdin; interactive console
+prompts receive EOF. For maximum isolation of the Python interpreter itself,
+install Python machine-wide under `Program Files` before running `install-task`.
 
 Fresh PowerShell, `cmd`, and Git Bash shells reuse the same elevated session via
 a per-user named pipe (`\\.\pipe\sudo-session-<USER_SID>`). The pipe is created

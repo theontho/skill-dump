@@ -19,7 +19,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import BinaryIO, Mapping, Sequence, TypedDict, cast
+from typing import BinaryIO, Callable, Mapping, Sequence, TypedDict, cast
 
 ROOT = Path(__file__).resolve()
 if sys.platform == "win32":
@@ -56,7 +56,9 @@ USAGE
   sudo-session run [--] COMMAND [ARG ...]
   sudo-session exec [--] COMMAND [ARG ...]
   sudo-session stop
-  sudo-session install-task     (Windows: one-time UAC setup for unattended broker)
+  sudo-session install-task [--persistent]
+                                (Windows: one-time setup for headless S4U broker;
+                                password-gated by default, --persistent skips password)
   sudo-session uninstall-task   (Windows: remove scheduled task and stop broker)
   sudo-session help [start|extend]
   sudo-session --help
@@ -177,6 +179,7 @@ def start_parser(prog: str = "sudo-session start", *, internal: bool = False) ->
         parser.add_argument("--pipe", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--user-sid", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--persistent", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--require-password", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
     return parser
 
@@ -270,6 +273,7 @@ class _ReplyRequired(TypedDict):
 class Reply(_ReplyRequired, total=False):
     remaining: int
     persistent: bool
+    locked: bool
     error: str
 
 
@@ -281,6 +285,7 @@ def parse_reply(value: object) -> Reply:
     if (not isinstance(fields.get("code"), int)
             or ("remaining" in fields and not isinstance(fields["remaining"], int))
             or ("persistent" in fields and not isinstance(fields["persistent"], bool))
+            or ("locked" in fields and not isinstance(fields["locked"], bool))
             or ("error" in fields and not isinstance(fields["error"], str))):
         raise RuntimeError("Invalid reply from credential session")
     return cast(Reply, fields)
@@ -393,8 +398,10 @@ def serve(
     pipe: str | None = None,
     state_root: Path | None = None,
     persistent: bool = False,
+    require_password: bool = False,
     detach: bool = False,
     expected_user_sid: str | None = None,
+    password_verifier: Callable[[str, str], bool] | None = None,
 ) -> None:
     if duration is None:
         duration = DURATION
@@ -411,7 +418,9 @@ def serve(
             format_duration=format_duration,
             pipe=pipe,
             persistent=persistent,
+            require_password=require_password,
             expected_user_sid=expected_user_sid,
+            password_verifier=password_verifier,
         )
         return
     prepare_runtime()
@@ -543,7 +552,67 @@ def extend(duration: int) -> Reply | None:
     return reply
 
 
-def _start_windows(duration: int | None = None) -> int:
+def _windows_headless() -> bool:
+    if sys.platform != "win32":
+        return False
+    return bool(
+        os.environ.get("SSH_CONNECTION")
+        or os.environ.get("SSH_TTY")
+        or win_broker.current_session_id() == 0
+    )
+
+
+def _unlock_windows_password(duration: int, *, in_terminal: bool = False) -> int:
+    """Prompt for the Windows user password in the terminal and unlock the elevated broker."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows password unlock is only supported on Windows")
+    if in_terminal and not _windows_headless() and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        wait = os.environ.get("AGENT_SESSION_TERMINAL_WAIT", "300")
+        if not wait.isdecimal():
+            raise RuntimeError("AGENT_SESSION_TERMINAL_WAIT must be a whole number of seconds")
+        argv = [win_broker.console_executable(), str(ROOT), "start", "--duration", f"{duration}s"]
+        if not win_broker.launch_console_window(argv):
+            raise RuntimeError("Could not open a console window for sudo-session start")
+        print("Opened a terminal for sudo password entry; never enter a password in agent chat.", flush=True)
+        deadline = time.monotonic() + int(wait)
+        while time.monotonic() < deadline:
+            try:
+                reply = request({"action": "status"})
+                if reply["code"] == 0:
+                    print(format_status(reply))
+                    return 0
+            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
+                pass
+            time.sleep(0.2)
+        print("Sudo approval is pending in the terminal window; check sudo-session status.")
+        return 2
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise RuntimeError(
+            "Authenticate from a private interactive or SSH terminal:\n"
+            f"  ssh -t {getpass.getuser()}@{socket.gethostname()} "
+            f"sudo-session start --ssh --duration {duration}s\n"
+            "Never send the password through agent chat."
+        )
+    user = getpass.getuser()
+    for attempt in range(3):
+        try:
+            password = getpass.getpass(f"[sudo-session] password for {user}: ")
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            return 1
+        reply = request({"action": "unlock", "password": password, "duration": duration})
+        password = ""
+        if reply["code"] == 0:
+            print(f"Sudo session active ({format_duration(remaining(reply))} remaining).")
+            return 0
+        print(
+            "Sorry, try again." if attempt < 2 else "sudo-session: 3 incorrect password attempts",
+            file=sys.stderr,
+        )
+    return 1
+
+
+def _start_windows(duration: int | None = None, *, in_terminal: bool = False) -> int:
     if sys.platform != "win32":
         raise RuntimeError("Windows startup is only supported on Windows")
     if duration is not None:
@@ -567,14 +636,24 @@ def _start_windows(duration: int | None = None) -> int:
             "To shorten it, stop the session and authenticate again."
         )
         return 0
+    if result.get("locked"):
+        return _unlock_windows_password(duration, in_terminal=in_terminal)
     if pending():
         print("UAC approval is pending; check sudo-session status.")
         return 2
     # If the elevated S4U At-Boot/At-Logon/on-demand Scheduled Task is installed, start it with zero UAC prompt.
     task_reply = win_broker.try_start_task()
-    if task_reply is not None and task_reply["code"] == 0:
-        print(format_status(cast(Reply, task_reply)))
-        return 0
+    if task_reply is not None:
+        if task_reply.get("locked"):
+            return _unlock_windows_password(duration, in_terminal=in_terminal)
+        if task_reply["code"] == 0:
+            print(format_status(cast(Reply, task_reply)))
+            return 0
+    if _windows_headless():
+        raise RuntimeError(
+            "No sudo-session scheduled task is installed for headless use.\n"
+            "Run 'sudo-session install-task' once to enable terminal password authentication."
+        )
     wait = os.environ.get("AGENT_SESSION_TERMINAL_WAIT", "300")
     if not wait.isdecimal():
         raise RuntimeError("AGENT_SESSION_TERMINAL_WAIT must be a whole number of seconds")
@@ -585,15 +664,23 @@ def _start_windows(duration: int | None = None) -> int:
 
 def _retire_windows_broker(timeout_seconds: float = 5.0) -> None:
     """Stop any currently running Windows broker and wait for its pipe to close."""
-    try:
-        request({"action": "stop"})
-    except (FileNotFoundError, ConnectionRefusedError):
-        return
+    for action in ("shutdown", "stop"):
+        try:
+            reply = request({"action": action})
+            if reply["code"] == 0:
+                break
+        except (FileNotFoundError, ConnectionRefusedError):
+            return
+        except (OSError, RuntimeError):
+            pass
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         try:
-            request({"action": "status"})
-        except (FileNotFoundError, ConnectionRefusedError):
+            reply = request({"action": "status"})
+            if reply.get("locked"):
+                # Password-gated broker stays alive on unelevated stop; elevated setup shuts it down.
+                return
+        except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
             return
         except OSError as error:
             # An in-flight command keeps its connected pipe instance alive while
@@ -603,31 +690,37 @@ def _retire_windows_broker(timeout_seconds: float = 5.0) -> None:
         time.sleep(0.1)
 
 
-def _install_task_windows() -> int:
+def _install_task_windows(*, persistent: bool = False) -> int:
     if sys.platform != "win32":
         raise RuntimeError("install-task is only supported on Windows")
-    # Retire any existing broker (e.g. a timed session or an older persistent broker)
-    # so the new task registers and binds cleanly without false-positive readiness.
-    _retire_windows_broker()
+    require_password = not persistent
+    extra_args = ["--persistent"] if persistent else []
     if win_broker.is_elevated():
-        win_broker.install_task_elevated(ROOT, start_now=True)
+        win_broker.install_task_elevated(ROOT, start_now=True, require_password=require_password)
     else:
+        _retire_windows_broker()
         # Always require explicit UAC approval to install an at-logon task; never
         # silently escalate a temporary time-limited session into a persistent grant.
-        win_broker.run_elevated_setup(ROOT, "_install-task", [], STATE_ROOT)
-    # Wait for the new persistent broker to come online.
+        win_broker.run_elevated_setup(ROOT, "_install-task", extra_args, STATE_ROOT)
+    # Wait for the new broker to come online (locked for password-gated, active for persistent).
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
             reply = request({"action": "status"})
-            if reply["code"] == 0 and reply.get("persistent"):
+            if require_password and reply.get("locked"):
+                print(
+                    f"installed password-gated scheduled task '{win_broker.task_name()}' "
+                    "(locked; authenticate with: sudo-session start)"
+                )
+                return 0
+            if not require_password and reply["code"] == 0 and reply.get("persistent"):
                 print(f"installed scheduled task '{win_broker.task_name()}'; {format_status(reply)}")
                 return 0
-        except (FileNotFoundError, ConnectionRefusedError):
+        except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError, RuntimeError):
             pass
         time.sleep(0.1)
     raise RuntimeError(
-        f"Installed scheduled task '{win_broker.task_name()}', but the persistent broker did not become ready"
+        f"Installed scheduled task '{win_broker.task_name()}', but the broker did not become ready"
     )
 
 
@@ -753,7 +846,7 @@ def launch_terminal(duration: int) -> bool:
 
 def start_in_terminal(duration: int | None = None) -> int:
     if sys.platform == "win32":
-        return _start_windows(duration)
+        return _start_windows(duration, in_terminal=True)
     if duration is not None:
         reply = extend(duration)
         if reply is not None:
@@ -809,6 +902,7 @@ def main() -> int:
             pipe=getattr(options, "pipe", None),
             state_root=state_override,
             persistent=bool(getattr(options, "persistent", False)),
+            require_password=bool(getattr(options, "require_password", False)),
             detach=bool(getattr(options, "detach", False)),
             expected_user_sid=getattr(options, "user_sid", None),
         )
@@ -819,18 +913,26 @@ def main() -> int:
         setup = argparse.ArgumentParser(prog=f"sudo-session {action}")
         setup.add_argument("--user-sid", default=None)
         setup.add_argument("--no-start", action="store_true")
+        setup.add_argument("--persistent", action="store_true")
         opts = setup.parse_args(args)
         if action == "_install-task":
             win_broker.install_task_elevated(
-                ROOT, expected_user_sid=opts.user_sid, start_now=not opts.no_start,
+                ROOT,
+                expected_user_sid=opts.user_sid,
+                start_now=not opts.no_start,
+                require_password=not opts.persistent,
             )
         else:
             win_broker.uninstall_task_elevated(expected_user_sid=opts.user_sid)
         return 0
     if action == "install-task":
-        if args:
-            raise RuntimeError("Usage: sudo-session install-task")
-        return _install_task_windows()
+        setup = argparse.ArgumentParser(prog="sudo-session install-task")
+        setup.add_argument(
+            "--persistent", action="store_true",
+            help="keep the task always unlocked (skip terminal password prompt)",
+        )
+        opts = setup.parse_args(args)
+        return _install_task_windows(persistent=bool(opts.persistent))
     if action == "uninstall-task":
         if args:
             raise RuntimeError("Usage: sudo-session uninstall-task")

@@ -95,9 +95,18 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertIn("<LogonTrigger>", xml)
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
         self.assertIn(f"<UserId>{sid}</UserId>", xml)
-        self.assertIn("--persistent", xml)
+        self.assertIn("--require-password", xml)
+        self.assertNotIn("--persistent", xml)
         self.assertIn("-I ", xml)
         self.assertIn(f"--user-sid {sid}", xml)
+        persistent_xml = win_broker.task_xml(
+            "C:\\Python\\pythonw.exe",
+            Path("C:\\ProgramData\\sudo-session\\bin\\sudo_session.py"),
+            sid,
+            require_password=False,
+        )
+        self.assertIn("--persistent", persistent_xml)
+        self.assertNotIn("--require-password", persistent_xml)
 
 
 @unittest.skipIf(sys.platform == "win32", "Unix broker tests")
@@ -475,21 +484,38 @@ class SessionTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "win32", "Windows broker tests")
 class WindowsSessionTests(unittest.TestCase):
     @contextlib.contextmanager
-    def broker(self, duration: float = 60, *, persistent: bool = False) -> Generator[tuple[Path, str], None, None]:
+    def broker(
+        self,
+        duration: float = 60,
+        *,
+        persistent: bool = False,
+        require_password: bool = False,
+        valid_password: str = "correct-horse-battery",
+    ) -> Generator[tuple[Path, str], None, None]:
         with tempfile.TemporaryDirectory() as directory:
             state_root = Path(directory).resolve()
             pipe_name = f"\\\\.\\pipe\\sudo-session-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             errors: list[Exception] = []
 
+            def verifier(_sid: str, pwd: str) -> bool:
+                return pwd == valid_password
+
             def worker() -> None:
                 try:
-                    session.serve(duration, pipe=pipe_name, persistent=persistent)
+                    session.serve(
+                        duration,
+                        pipe=pipe_name,
+                        persistent=persistent,
+                        require_password=require_password,
+                        password_verifier=verifier if require_password else None,
+                    )
                 except Exception as error:
                     errors.append(error)
 
             with (patch.dict(os.environ, {
                       "SUDO_SESSION_PIPE": pipe_name,
                       "SUDO_SESSION_ALLOW_UNELEVATED_TEST": "1",
+                      "SUDO_SESSION_FAIL_DELAY": "0",
                   }),
                   patch.object(session, "STATE_ROOT", state_root),
                   patch.object(session, "RUNTIME", state_root / "sudo-session"),
@@ -502,7 +528,8 @@ class WindowsSessionTests(unittest.TestCase):
                         if time.monotonic() >= deadline:
                             self.fail("Windows broker did not start")
                         try:
-                            if session.request({"action": "status"})["code"] == 0:
+                            reply = session.request({"action": "status"})
+                            if reply["code"] == 0 or (require_password and reply.get("locked")):
                                 break
                         except FileNotFoundError:
                             pass
@@ -512,7 +539,7 @@ class WindowsSessionTests(unittest.TestCase):
                     yield state_root, pipe_name
                 finally:
                     try:
-                        session.request({"action": "stop"})
+                        session.request({"action": "shutdown" if require_password else "stop"})
                     except (FileNotFoundError, OSError, RuntimeError):
                         pass
                     thread.join(5)
@@ -572,6 +599,8 @@ class WindowsSessionTests(unittest.TestCase):
                     session.request({"action": "status"})
                 except FileNotFoundError:
                     break
+                except (BrokenPipeError, RuntimeError):
+                    pass
                 time.sleep(0.02)
             with self.assertRaises(FileNotFoundError):
                 session.request({"action": "status"})
@@ -681,6 +710,92 @@ class WindowsSessionTests(unittest.TestCase):
               contextlib.redirect_stderr(io.StringIO()) as err):
             self.assertEqual(session.main(), 2)
             self.assertIn("pending", err.getvalue())
+
+    def test_password_gated_broker_locks_unlocks_reuses_extends_and_expires(self):
+        with self.broker(require_password=True, valid_password="secret-pw") as (state_root, _):
+            # Starts locked: status returns code=1, locked=True; exec and extend are rejected.
+            status = session.request({"action": "status"})
+            self.assertEqual(status["code"], 1)
+            self.assertTrue(status.get("locked"))
+            denied = session.request({
+                "action": "exec",
+                "args": [sys.executable, "-c", "print('ok')"],
+                "cwd": str(state_root),
+            })
+            self.assertEqual(denied["code"], 1)
+            self.assertTrue(denied.get("locked"))
+            self.assertIsNone(session.extend(3600))
+
+            # Wrong password fails and stays locked.
+            bad = session.request({"action": "unlock", "password": "wrong", "duration": 60})
+            self.assertEqual(bad["code"], 1)
+            self.assertTrue(bad.get("locked"))
+            self.assertEqual(session.request({"action": "status"})["code"], 1)
+
+            # Correct password unlocks once for the requested duration.
+            ok = session.request({"action": "unlock", "password": "secret-pw", "duration": 120})
+            self.assertEqual(ok["code"], 0)
+            self.assertGreaterEqual(session.remaining(ok), 118)
+            self.assertEqual(session.request({"action": "status"})["code"], 0)
+
+            # Multiple commands and extend reuse the unlocked session without re-prompting.
+            for idx in range(2):
+                stdout = io.BytesIO()
+                res = session.request(
+                    {"action": "exec", "args": [sys.executable, "-c", f"print({idx})"], "cwd": str(state_root)},
+                    stdout_stream=stdout,
+                )
+                self.assertEqual(res["code"], 0)
+                self.assertEqual(stdout.getvalue().decode().strip(), str(idx))
+            ext = session.extend(7200)
+            self.assertIsNotNone(ext)
+            assert ext is not None
+            self.assertGreaterEqual(session.remaining(ext), 7198)
+
+            # stop re-locks immediately while keeping the broker ready for the next unlock.
+            self.assertEqual(session.request({"action": "stop"})["code"], 0)
+            relocked = session.request({"action": "status"})
+            self.assertEqual(relocked["code"], 1)
+            self.assertTrue(relocked.get("locked"))
+            self.assertEqual(
+                session.request({"action": "exec", "args": [sys.executable, "-c", "pass"], "cwd": str(state_root)})["code"],
+                1,
+            )
+
+            # Expiry re-locks automatically.
+            self.assertEqual(session.request({"action": "unlock", "password": "secret-pw", "duration": 1})["code"], 0)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if session.request({"action": "status"}).get("locked"):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(session.request({"action": "status"}).get("locked"))
+
+    def test_password_gated_start_prompts_in_terminal_and_refuses_noninteractive(self):
+        with self.broker(require_password=True, valid_password="secret-pw"):
+            # Non-interactive shell refuses to prompt and points to private/SSH terminal.
+            with (patch.object(sys.stdin, "isatty", return_value=False),
+                  self.assertRaisesRegex(RuntimeError, "interactive or SSH terminal")):
+                session.start(600)
+
+            # Interactive terminal retries wrong password then unlocks without asking again.
+            out = io.StringIO()
+            err = io.StringIO()
+            with (contextlib.redirect_stdout(out),
+                  contextlib.redirect_stderr(err),
+                  patch.object(sys.stdin, "isatty", return_value=True),
+                  patch.object(out, "isatty", return_value=True),
+                  patch.object(session.getpass, "getpass", side_effect=["wrong", "secret-pw"]) as prompt):
+                self.assertEqual(session.start(600), 0)
+                self.assertEqual(prompt.call_count, 2)
+                self.assertIn("Sorry, try again", err.getvalue())
+                # Calling start again while active does not re-prompt.
+                self.assertEqual(session.start(), 0)
+                self.assertEqual(prompt.call_count, 2)
+                # Extending while active does not re-prompt.
+                self.assertEqual(session.start(3600), 0)
+                self.assertEqual(prompt.call_count, 2)
+                self.assertGreaterEqual(session.remaining(session.request({"action": "status"})), 3598)
 
 
 if __name__ == "__main__":
