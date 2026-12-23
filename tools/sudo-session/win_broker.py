@@ -3,8 +3,9 @@
 
 Security model:
 - Elevation happens strictly through Windows UAC (`ShellExecuteExW` with the
-  `"runas"` verb), or via a one-time UAC-installed At-Logon/on-demand Scheduled
-  Task running Administrator-owned scripts copied to `%ProgramData%\\sudo-session\\bin`.
+  `"runas"` verb), or via a one-time UAC-installed S4U At-Boot/At-Logon/on-demand
+  Scheduled Task running Administrator-owned scripts copied to
+  `%ProgramData%\\sudo-session\\bin`.
   This helper never prompts for, reads, or stores passwords.
 - The elevated broker listens on a per-user local named pipe
   (`\\\\.\\pipe\\sudo-session-<USER_SID>`) with `PIPE_REJECT_REMOTE_CLIENTS`,
@@ -68,7 +69,7 @@ SYSTEM_SID = "S-1-5-18"
 ERROR_CANCELLED = 1223
 TASK_CREATE_OR_UPDATE = 6
 TASK_DONT_ADD_PRINCIPAL_ACE = 16
-TASK_LOGON_INTERACTIVE_TOKEN = 3
+TASK_LOGON_S4U = 2
 
 # Characters interpreted specially by cmd.exe /c that would break exact-argv guarantees.
 _BATCH_META_RE = re.compile(r'[&|<>^%!"\r\n]')
@@ -96,7 +97,7 @@ def task_sddl(user_sid: str) -> str:
 
 
 def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None = None) -> str:
-    """Build Task Scheduler XML for an At-Logon + on-demand elevated sudo-session broker."""
+    """Build Task Scheduler XML for an S4U At-Boot + At-Logon + on-demand elevated broker."""
     args = ["-I", str(script), "_serve", "--persistent", "--user-sid", user_sid]
     if pipe:
         args.extend(["--pipe", pipe])
@@ -108,6 +109,9 @@ def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None =
         '    <Description>Audited elevated named-pipe broker for sudo-session</Description>\n'
         '  </RegistrationInfo>\n'
         '  <Triggers>\n'
+        '    <BootTrigger>\n'
+        '      <Enabled>true</Enabled>\n'
+        '    </BootTrigger>\n'
         '    <LogonTrigger>\n'
         '      <Enabled>true</Enabled>\n'
         f'      <UserId>{xml_escape(user_sid)}</UserId>\n'
@@ -116,7 +120,7 @@ def task_xml(executable: str, script: Path, user_sid: str, *, pipe: str | None =
         '  <Principals>\n'
         '    <Principal id="Author">\n'
         f'      <UserId>{xml_escape(user_sid)}</UserId>\n'
-        '      <LogonType>InteractiveToken</LogonType>\n'
+        '      <LogonType>S4U</LogonType>\n'
         '      <RunLevel>HighestAvailable</RunLevel>\n'
         '    </Principal>\n'
         '  </Principals>\n'
@@ -960,7 +964,7 @@ if sys.platform == "win32":
         expected_user_sid: str | None = None,
         start_now: bool = True,
     ) -> None:
-        """Register the At-Logon + on-demand elevated Scheduled Task (must be elevated)."""
+        """Register the S4U At-Boot + At-Logon + on-demand elevated Scheduled Task (must be elevated)."""
         if not is_elevated():
             raise RuntimeError("Installing the scheduled task requires an elevated Administrator token")
         user_sid = _verify_expected_sid(expected_user_sid)
@@ -981,7 +985,7 @@ if sys.platform == "win32":
                 "$svc.Connect(); "
                 "$folder = $svc.GetFolder('\\'); "
                 f"$task = $folder.RegisterTask('{tname.replace(chr(39), chr(39) * 2)}', $xml, "
-                f"{reg_flags}, $null, $null, {TASK_LOGON_INTERACTIVE_TOKEN}, '{sddl}'); "
+                f"{reg_flags}, $null, $null, {TASK_LOGON_S4U}, '{sddl}'); "
                 "$actual = $task.GetSecurityDescriptor(4); "
                 f"if ($actual -notlike '*{user_sid}*') {{ throw \"Unexpected task DACL: $actual\" }}"
             )

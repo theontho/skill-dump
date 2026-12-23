@@ -25,8 +25,9 @@ Never capture or reuse an administrator or 1Password account password.
 2. If inactive, run `op-session start` or `sudo-session start` once in an
    interactive terminal. From a non-interactive harness on macOS/Linux, add
    `--terminal` to open a real terminal for the person's approval. On Windows,
-   `sudo-session install-task` (one-time UAC) installs an At-Logon + on-demand
-   elevated Scheduled Task for unattended reuse across reboots; otherwise
+   `sudo-session install-task` (one-time UAC) installs an S4U At-Boot +
+   At-Logon + on-demand elevated Scheduled Task for unattended reuse across
+   reboots (even with nobody signed in); otherwise
    `sudo-session start` triggers a native UAC elevation prompt for a
    time-limited elevated named-pipe broker without requiring Windows `sudo.exe`.
    Do not emulate a terminal inside a short-lived harness: its process cleanup

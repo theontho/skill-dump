@@ -570,7 +570,7 @@ def _start_windows(duration: int | None = None) -> int:
     if pending():
         print("UAC approval is pending; check sudo-session status.")
         return 2
-    # If the elevated At-Logon/on-demand Scheduled Task is installed, start it with zero UAC prompt.
+    # If the elevated S4U At-Boot/At-Logon/on-demand Scheduled Task is installed, start it with zero UAC prompt.
     task_reply = win_broker.try_start_task()
     if task_reply is not None and task_reply["code"] == 0:
         print(format_status(cast(Reply, task_reply)))
