@@ -589,6 +589,26 @@ class ReleaseBinaryTests(SourceFixture):
         self.install(path=self.no_go_path())
         self.assertEqual(alias_path.resolve(), (old_dir / "fake-alias").resolve())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS launchd test")
+    def test_background_plist_loads_into_user_domain(self):
+        bg_plist = "com.example.fake-bg.plist"
+        write(self.work / "tools/fake-coord" / bg_plist, (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n'
+            '  <key>Label</key><string>com.example.fake-bg</string>\n'
+            '  <key>LimitLoadToSessionType</key><string>Background</string>\n'
+            '  <key>ProgramArguments</key><array><string>{{BIN_DIR}}/fake-coord</string></array>\n'
+            '</dict>\n</plist>\n'
+        ))
+        conf = self.work / "tools/fake-coord/tool.conf"
+        conf.write_text(conf.read_text().replace(f'PLISTS="{PLIST}"', f'PLISTS="{PLIST} {bg_plist}"'))
+        git("add", ".", cwd=self.work)
+        git("commit", "-qm", "Add Background plist", cwd=self.work)
+        git("push", "-q", str(self.origin), "main", cwd=self.work)
+        fake_release(self.base, self.tag)
+        self.install()
+        calls = (self.home / "services.log").read_text()
+        self.assertIn(f"launchctl bootstrap user/{os.getuid()}", calls)
+
 
 if __name__ == "__main__":
     unittest.main()
