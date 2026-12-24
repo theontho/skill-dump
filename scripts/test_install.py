@@ -578,6 +578,17 @@ class ReleaseBinaryTests(SourceFixture):
         manifest = (self.home / "state/skill-dump/manifest").read_text()
         self.assertIn(str(alias_path), manifest)
 
+        # Falling back to a kept pre-multicall release dir that has a dedicated
+        # binary for the alias must link that dedicated binary instead of target.
+        cached_dir = self.home / "state/skill-dump/bin/fake-coord" / self.tag
+        old_dir = self.home / "state/skill-dump/bin/fake-coord/fake-coord-0000000000000001"
+        cached_dir.rename(old_dir)
+        write(old_dir / "fake-alias", "#!/bin/sh\necho old dedicated alias\n", 0o755)
+        (self.home / "state/skill-dump/release-bins").write_text("fake-coord/fake-coord fake-coord-0000000000000001\n")
+        shutil.rmtree(self.base)
+        self.install(path=self.no_go_path())
+        self.assertEqual(alias_path.resolve(), (old_dir / "fake-alias").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
