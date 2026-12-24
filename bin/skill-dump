@@ -790,6 +790,11 @@ install_tools() {
     for unit in $UNITS; do
       write_rendered "$root/$unit" "$UNIT_DIR/$unit" "$home" "#" || continue
       [[ $unit != *.slice ]] || continue # Slices start on demand; never restart live sessions.
+      # A .service paired with a .timer of the same stem is triggered by the
+      # timer rather than enabled directly (oneshot services omit [Install]).
+      if [[ $unit == *.service ]] && in_list "${unit%.service}.timer" "$UNITS"; then
+        continue
+      fi
       [[ $INSTALL_ONLY == yes ]] || ENABLE_UNITS+=("$unit")
       if in_list "$unit" "$RESTART_ON_CHANGE" &&
         { [[ $old_hash != "$new_hash" ]] || in_list "$unit" "${CHANGED_UNITS[*]+"${CHANGED_UNITS[*]}"}"; }; then
@@ -816,9 +821,13 @@ apply_launchd() {
   [[ $OS_NAME == Darwin ]] || return 0
   command -v "$LAUNCHCTL" >/dev/null 2>&1 || return 0
   local file domain label info pid
-  domain=gui/$(id -u)
   for file in "${RELOAD_PLISTS[@]+"${RELOAD_PLISTS[@]}"}"; do
     label=${file%.plist}
+    if grep -q '<string>Background</string>' "$LAUNCH_DIR/$file" 2>/dev/null; then
+      domain=user/$(id -u)
+    else
+      domain=gui/$(id -u)
+    fi
     "$LAUNCHCTL" bootout "$domain/$label" >/dev/null 2>&1 || true
     # bootout returns before launchd finishes removing the job, and a
     # bootstrap in that window fails (error 5): retry for a few seconds.
