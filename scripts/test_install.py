@@ -351,19 +351,27 @@ class InstallTests(unittest.TestCase):
             self.assertIn("--owner-pid", run(str(home / ".local/bin/agent-wait"), "--help"))
             self.assertEqual(run(str(home / ".local/bin/fake-script")).strip(), "fake script")
             cleanup = home / ".local/bin/cleanup-worktrees"
-            system_python = Path("/usr/bin/python3")
+            cleanup_python = {
+                "linux": "/usr/bin/python3",
+                "darwin": shutil.which("python3", path=env["PATH"]),
+            }.get(sys.platform)
             if (
-                sys.platform == "linux"
-                and system_python.is_file()
+                cleanup_python is not None
+                and Path(cleanup_python).is_file()
+                and (
+                    sys.platform == "linux"
+                    or all(shutil.which(tool, path=env["PATH"]) for tool in ("lsof", "realpath"))
+                )
                 and subprocess.run(
                     [
-                        str(system_python),
+                        cleanup_python,
                         "-I",
                         "-B",
                         "-c",
                         "import sys; sys.exit(sys.version_info < (3, 11))",
                     ],
                     check=False,
+                    env=env,
                 ).returncode
                 == 0
             ):

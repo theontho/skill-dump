@@ -467,6 +467,9 @@ missing_requirement() { # prints the first unmet requirement of the loaded tool
       system-python3.11)
         /usr/bin/python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null ||
           { echo "needs Python 3.11+ at /usr/bin/python3"; return; } ;;
+      path-python3.11)
+        python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null ||
+          { echo "needs Python 3.11+ on PATH"; return; } ;;
       *) command -v "$req" >/dev/null 2>&1 || { echo "needs $req"; return; } ;;
     esac
   done

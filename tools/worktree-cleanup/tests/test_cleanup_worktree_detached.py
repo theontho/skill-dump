@@ -1,6 +1,5 @@
 """Real Git regressions for safely retiring detached worktrees (#1393)."""
 
-import shlex
 import shutil
 import subprocess
 import sys
@@ -9,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import cleanup_worktrees
 from tests.test_cleanup_worktrees import cleanup, git, pull, result, topic, write
 from tests.test_cleanup_worktrees import github as github
 from tests.test_cleanup_worktrees import proc as proc
@@ -303,7 +303,7 @@ def test_1393_named_output_glob_cannot_override_safety_checks(
 
 
 def test_1393_replacement_at_planned_output_path_is_retained(
-    repo: Path, github: Callable[..., None]
+    repo: Path, github: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = repo / "scratch" / "rt-build"
     git(repo, "worktree", "add", "--detach", str(path))
@@ -313,12 +313,16 @@ def test_1393_replacement_at_planned_output_path_is_retained(
     write(artifact, "generated build artifact")
     write(replacement, "new output not present at planning time")
     github([])
-    executable = shutil.which("gh")
-    assert executable is not None
-    gh = Path(executable)
-    shebang, _, response = gh.read_text().partition("\n")
-    replace = shlex.join(["mv", "--", str(replacement), str(artifact)])
-    gh.write_text(f"{shebang}\n{replace} || exit 1\n{response}")
+    activity = cleanup_worktrees.active_paths
+
+    def replace_after_inventory(
+        settings: cleanup_worktrees.Settings, paths: set[Path], inspector: bool
+    ) -> set[Path]:
+        if replacement.exists():
+            replacement.replace(artifact)
+        return activity(settings, paths, inspector)
+
+    monkeypatch.setattr(cleanup_worktrees, "active_paths", replace_after_inventory)
 
     run = cleanup(
         repo,
