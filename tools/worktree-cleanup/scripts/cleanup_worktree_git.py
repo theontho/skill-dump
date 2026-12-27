@@ -24,6 +24,7 @@ class Worktree:
     detached: bool = False
     reason: str = "not-assessed"
     pr: int | None = None
+    pr_closed: bool = False
     recovery: str | None = None
     archive: str | None = None
     retained_reason: str = ""
@@ -72,10 +73,22 @@ def worktrees(root: Path) -> list[Worktree]:
 
 
 def candidate(
-    parent: Path, tree: Worktree, trees: list[Worktree], include_detached: bool
+    parent: Path,
+    tree: Worktree,
+    trees: list[Worktree],
+    include_detached: bool,
+    sibling_parent: Path | None = None,
 ) -> str:
     path = tree.directory
-    if path.parent != parent or path.resolve() != path:
+    sibling = sibling_parent is not None and (
+        (
+            path.parent == sibling_parent
+            and path.name.startswith("wt-")
+            and path.name != "wt-batch"
+        )
+        or path.parent == sibling_parent / "wt-batch"
+    )
+    if not (path.parent == parent or sibling) or path.resolve() != path:
         return (
             "outside-canonical-scratch"
             if parent.name == "scratch"
@@ -90,6 +103,10 @@ def candidate(
             return why
     elif not tree.branch.startswith("refs/heads/") or tree.branch == "refs/heads/main":
         return "not-a-topic-branch"
+    elif operation_in_progress(path):
+        return "git-operation-in-progress"
+    elif has_unpreserved_reflog(path, tree.head):
+        return "worktree-reflog-unpreserved"
     if any(
         other.directory != path and other.directory.resolve().is_relative_to(path)
         for other in trees

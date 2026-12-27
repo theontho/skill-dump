@@ -68,7 +68,7 @@ def entries(
 
 def dependency_links(
     root: Path,
-    worktree_directory: Path,
+    parent_directories: set[Path],
     trees: list[Path],
     paths: set[Path],
     hook_paths: Callable[[Path], Iterable[Path]],
@@ -106,7 +106,7 @@ def dependency_links(
                     or (
                         resolved != root
                         and path.is_relative_to(resolved)
-                        and resolved.is_relative_to(worktree_directory)
+                        and any(resolved.is_relative_to(p) for p in parent_directories)
                     )
                 )
             ):

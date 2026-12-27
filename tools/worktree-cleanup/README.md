@@ -1,34 +1,38 @@
-# Retire stale agent worktrees (Linux)
+# Retire stale agent worktrees (Linux and macOS)
 
-`skill-dump update` installs `cleanup-worktrees`. It needs system Python 3.11+
-and Git. It does not install or enable the privileged inspector or a schedule.
+`skill-dump update` installs `cleanup-worktrees`. It needs Git and Python 3.11+
+(`/usr/bin/python3` on Linux, `python3` on PATH on macOS). It does not install
+or enable the Linux inspector or a schedule.
 Create `~/.config/worktree-cleanup/config.toml` from
 [`config.example.toml`](config.example.toml), outside the product checkout.
 For multiple projects, pass `--config /absolute/path/to/project.toml`. Run
 from the configured primary checkout on `main`:
 
 ```sh
-cleanup-worktrees                                           # offline audit
-cleanup-worktrees --github                                  # verify PR eligibility
-cleanup-worktrees --github --inspector --trim-caches         # preview cache trimming
-cleanup-worktrees --github --inspector --include-detached    # preview detached cleanup
-cleanup-worktrees --github --inspector --apply               # retire eligible worktrees
+cleanup-worktrees                              # offline audit, using local origin/main
+cleanup-worktrees --github                     # also verify PR eligibility
+cleanup-worktrees --github --inspector         # preview with all-user activity checks
+cleanup-worktrees --github --inspector --apply  # retire eligible worktrees
 ```
 
 By default, nothing is removed. `--github` requests PR metadata from github.com
 using `gh`; the authenticated login must match the configured maintainer.
 Branch names, commit IDs and worktree contents are matched locally, not sent.
-Only direct children of the configured worktree directory are eligible.
-Branches must exactly match the head of their latest same-repository PR,
-authored by the configured account and merged into `main` at least a day ago.
+The primary checkout is never removed. By default, only registered direct children
+of the configured worktree directory are considered. Set `sibling_worktrees = true`
+to also consider registered `../wt-*` and `../wt-batch/*` checkouts. The Linux
+socket inspector supports only the configured directory, not sibling layouts.
+The branch tip must be reachable from local `origin/main`, or exactly match the
+head of its latest same-repository PR, authored by the configured account and
+merged into or closed against `main` at least a day ago. The tool does not
+fetch `origin/main`; update it yourself before a run. A closed PR is checked
+again just before removal so a reopened PR keeps its worktree.
 Git removes the worktree without `--force` and leaves the branch. See the private
 `out/worktree-cleanup/` report for skips, planned actions, removals and errors.
 
-Detached worktrees are retained unless explicitly included. Their exact HEAD
-must be reachable from the local `origin/main` (the tool never fetches it), or
-match a latest same-repository PR by the configured owner, merged into or closed
-against `main` at least a day ago. An in-progress Git operation or reflog-only
-commits also block retirement. Apply saves the exact HEAD as
+Detached worktrees are retained unless `--include-detached` is passed. The
+same branch-tip rules apply to their exact HEAD. An in-progress Git operation
+or reflog-only commits also block retirement. Apply saves the exact detached HEAD as
 `refs/worktree-cleanup/detached/<head>`; use the ref in the report to recover
 with `git worktree add --detach <destination> <ref>`.
 
@@ -45,7 +49,7 @@ supplies the absolute store path; otherwise the store is
 `out/shared/certification-reference`. Arbitrary `hook.<name>.command` settings
 block cleanup.
 
-Unknown files, including samples, keep the worktree. `--trim-caches` allows
+Unknown files, including samples, keep the worktree. On Linux `--trim-caches` allows
 independently verified Pixi, Ruff, mypy and pytest caches to be trimmed in a
 retained worktree; package checksums and bytecode must be verifiable locally.
 `--disposable-output 'scratch/build/*.o'` (repeatable) explicitly approves
@@ -53,8 +57,19 @@ ignored files you can recreate under `out/`, `tmp/` or `scratch/`; `*` does not
 cross `/`, and the pattern does not approve whole directories or bypass Git,
 activity, link or sensitive-name checks. Check `disposable_outputs` and
 `planned_outputs` before applying. Recognised small text evidence from `out/`,
-scratch sources and last-run state is archived under `out/archive/` without
-following links. Do not put secrets in evidence.
+scratch sources and last-run state is archived under
+`out/archive/<worktree>/<run>/` without following links before anything is
+removed. Do not put secrets in evidence.
+
+## macOS activity checks
+
+A normal macOS preview checks the current user's processes. Applying on macOS
+requires `--inspector`: it runs only Apple's `/usr/sbin/lsof` with non-interactive
+`sudo` to check open files and working directories across users. Run the cleanup
+command itself as the checkout owner, not with `sudo`. If the read-only command
+is not authorized or process visibility is incomplete, the tool stops. Verify
+`--inspector` without `--apply` first; a normal preview is not evidence that the
+all-user check will pass. There is no macOS cleanup schedule.
 
 ## Install the read-only inspector (Linux administrator)
 
@@ -174,7 +189,7 @@ check the prerequisites and use `sheprd-automate enable SCRIPT`.
 
 ## Tool tests
 
-With pytest installed, run `npm run tools:test:worktree-cleanup` on Linux.
+With pytest installed, run `npm run tools:test:worktree-cleanup` on Linux or macOS.
 Tests create disposable Git worktrees and fake GitHub responses. Some process
 tests require unprivileged user and mount namespaces and skip if unavailable.
 

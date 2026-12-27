@@ -1,10 +1,14 @@
-"""Conservative local Linux mount and task checks for worktree cleanup."""
+"""Conservative local mount and task checks for worktree cleanup."""
 
 from __future__ import annotations
 
 import errno
 import os
 import re
+import shlex
+import subprocess
+import sys
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,6 +26,18 @@ class Mount(NamedTuple):
 
 
 def mounted(path: Path) -> bool:
+    if sys.platform == "darwin":
+        output = darwin_command("/sbin/mount")
+        points = []
+        for line in os.fsdecode(output).splitlines():
+            _, separator, location = line.rpartition(" on ")
+            point, flags, _ = location.partition(" (")
+            if not separator or not flags or not point.startswith("/"):
+                raise OSError("Activity unverifiable: unrecognized macOS mount table")
+            points.append(darwin_path(point))
+        if Path("/") not in points:
+            raise OSError("Activity unverifiable: missing macOS root mount")
+        return any(point.is_relative_to(darwin_path(path)) for point in points)
     with Path("/proc/self/mountinfo").open(errors="surrogateescape") as handle:
         records = [
             Mount(fields[2], *(Path(unescape_proc_path(p)) for p in fields[3:5]))
@@ -183,4 +199,128 @@ def active_paths(proc: Path, paths: set[Path]) -> set[Path]:
                     ) from None
         except (FileNotFoundError, ProcessLookupError):
             continue
+    return blocked
+
+
+def darwin_command(*args: str) -> bytes:
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            check=False,
+            timeout=30,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"Activity unverifiable: {args[0]} timed out") from error
+    if result.returncode or result.stderr:
+        raise OSError(
+            f"Activity unverifiable: {args[0]} {args[1] if len(args) > 1 else ''}".rstrip()
+        )
+    return result.stdout
+
+
+def darwin_path(path: Path | str) -> Path:
+    # Treat case-equivalent names as matches on both case-sensitive and
+    # case-insensitive volumes. The Data volume can also appear without firmlinks.
+    value = (
+        str(path).removeprefix("/System/Volumes/Data/")
+        if str(path).startswith("/System/Volumes/Data/")
+        else str(path)
+    )
+    return Path(unicodedata.normalize("NFD", "/" + value.lstrip("/")).casefold())
+
+
+class DarwinTask(NamedTuple):
+    uid: int
+    args: str
+
+
+def darwin_tasks() -> dict[int, DarwinTask]:
+    tasks = {}
+    for line in os.fsdecode(
+        darwin_command("/bin/ps", "-ww", "-ax", "-o", "pid=,uid=,state=,command=")
+    ).splitlines():
+        fields = line.split(maxsplit=3)
+        if len(fields) < 3 or not all(value.isdecimal() for value in fields[:2]):
+            raise OSError("Activity unverifiable: unrecognized macOS process table")
+        pid, uid, state, *args = fields
+        if not state.startswith("Z"):
+            tasks[int(pid)] = DarwinTask(int(uid), args[0] if args else "")
+    if os.getpid() not in tasks:
+        raise OSError("Activity unverifiable: missing current macOS process")
+    return tasks
+
+
+def darwin_active_paths(paths: set[Path], *, all_users: bool) -> set[Path]:
+    if not paths:
+        return set()
+    normalized = {path: darwin_path(path) for path in paths}
+    blocked: set[Path] = set()
+
+    def check(path: Path) -> None:
+        location = darwin_path(path)
+        blocked.update(
+            source
+            for source, target in normalized.items()
+            if location.is_relative_to(target)
+        )
+
+    before = darwin_tasks()
+    command = ("/usr/sbin/lsof", "-nP", "-F0pufn")
+    if all_users:
+        command = ("/usr/bin/sudo", "-n", "-u", "root", "--", *command)
+    records = darwin_command(*command)
+    after = darwin_tasks()
+    cwd: dict[int, Path] = {}
+    pid = 0
+    field = ""
+    # With -F0 lsof separates fields by NUL and process/file sets by newline.
+    for record in records.split(b"\0"):
+        match os.fsdecode(record.removeprefix(b"\n")):
+            case str() as text if text.startswith("p") and text[1:].isdecimal():
+                pid = int(text[1:])
+                field = ""
+            case str() as text if text.startswith("f"):
+                field = text[1:]
+            case str() as text if text.startswith("n/"):
+                filename = Path(text[1:])
+                check(filename)
+                if field == "cwd":
+                    cwd[pid] = filename
+    stable = {
+        pid
+        for pid in before.keys() & after.keys()
+        if before[pid].uid == after[pid].uid
+        and (all_users or after[pid].uid == os.geteuid())
+    }
+    if missing := stable - cwd.keys():
+        raise OSError(
+            f"Activity unverifiable: lsof did not report cwd for PID {min(missing)}"
+        )
+
+    for pid in cwd.keys() & after.keys():
+        args = after[pid].args
+        # ps flattens argv. Match worktree names as well as resolving path-like
+        # words, so an unquoted space in a pathname cannot split away a match.
+        folded = unicodedata.normalize("NFD", args).casefold()
+        blocked.update(
+            source for source, target in normalized.items() if target.name in folded
+        )
+        try:
+            words = shlex.split(args)
+        except ValueError:
+            words = args.split()
+        for word in words:
+            if word.startswith("-"):
+                _, _, word = word.partition("=")
+            if not word or not ("/" in word or "." in word):
+                continue
+            filename = cwd[pid] / word
+            check(Path(os.path.normpath(filename)))
+            try:
+                check(filename.resolve())
+            except OSError as error:
+                if error.errno not in {errno.ENAMETOOLONG, errno.ENOTDIR}:
+                    raise
     return blocked

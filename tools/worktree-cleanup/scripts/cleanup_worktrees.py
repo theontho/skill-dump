@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Audit stale agent worktrees on Linux; remove nothing by default."""
+"""Audit stale agent worktrees on Linux or macOS; remove nothing by default."""
 
 from __future__ import annotations
 
@@ -14,15 +14,14 @@ import stat
 import struct
 import subprocess
 import sys
+import tomllib
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
-
-import tomllib
 
 if TYPE_CHECKING:
     from scripts import cleanup_worktree_activity, reference_store_paths
@@ -46,15 +45,15 @@ else:
 
     inventory_files = load_helper(
         "cleanup_worktree_inventory",
-        "b825c32d2c1bb056b68629aea1f3a81d57b21f0d4db3b42c170013eaa67435ab",
+        "3e20da4d6f8732dce8ec893ea934f809a0c18a23aab78dc6a0fbbfc23f140d78",
     )
     activity = load_helper(
         "cleanup_worktree_activity",
-        "2700ae87bfa047a1668db32a7a592beaf0b3d67013594420400eb31bda1125d1",
+        "ebf5c3d848290b180cb8d9db9b07cc38e0d076f673f7a3f760312557cf0ddd9b",
     )
     git_tools = load_helper(
         "cleanup_worktree_git",
-        "d40dca747c8ea28250c1eda40432b0aeb279557fe7c74c64b5ce96541b342965",
+        "4058c3fa17bf0174454a16fa1c34dbfc1bac04db70eb7abbfc0579402805a18e",
     )
     reference_store_paths = load_helper(
         "reference_store_paths",
@@ -107,6 +106,7 @@ class Settings:
     github_repository: str
     github_owner: str
     origin_aliases: tuple[str, ...]
+    sibling_parent: Path | None = None
 
 
 def load_settings(config: Path, expected_digest: str | None) -> Settings:
@@ -123,6 +123,7 @@ def load_settings(config: Path, expected_digest: str | None) -> Settings:
         "github_repository",
         "github_owner",
         "origin_aliases",
+        "sibling_worktrees",
     }:
         raise ValueError(f"Unknown settings in {config}")
     root = Path(settings["repository"]).expanduser()
@@ -130,6 +131,9 @@ def load_settings(config: Path, expected_digest: str | None) -> Settings:
     repository = settings["github_repository"]
     owner = settings["github_owner"]
     aliases = settings.get("origin_aliases", [])
+    siblings = settings.get("sibling_worktrees", False)
+    if not isinstance(siblings, bool):
+        raise ValueError("sibling_worktrees must be a boolean")
     if (
         not root.is_absolute()
         or root == Path("/")
@@ -159,7 +163,14 @@ def load_settings(config: Path, expected_digest: str | None) -> Settings:
         )
     if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9-]+", owner):
         raise ValueError("github_owner must be the maintainer's GitHub login")
-    return Settings(root, candidates, repository, owner, tuple(aliases))
+    return Settings(
+        root,
+        candidates,
+        repository,
+        owner,
+        tuple(aliases),
+        root.parent if siblings else None,
+    )
 
 
 def link_blocks(
@@ -167,12 +178,15 @@ def link_blocks(
 ) -> set[Path]:
     if not paths:
         return set()
+    parents = {settings.worktrees}
+    if settings.sibling_parent is not None:
+        parents.add(settings.sibling_parent)
     for attempt in range(3):
         try:
             locations = [tree.directory.resolve() for tree in trees]
             return inventory_files.dependency_links(
                 settings.root,
-                settings.worktrees,
+                parents,
                 locations,
                 paths,
                 git_tools.hook_paths,
@@ -257,6 +271,14 @@ def inspected_paths(settings: Settings, paths: set[Path]) -> set[Path]:
             if pids:
                 blocked.add(batch[name])
     return blocked
+
+
+def active_paths(settings: Settings, paths: set[Path], inspector: bool) -> set[Path]:
+    if sys.platform == "darwin":
+        return activity.darwin_active_paths(paths, all_users=inspector)
+    if inspector:
+        return inspected_paths(settings, paths)
+    return activity.active_paths(PROC, paths)
 
 
 def tracked_content_matches(path: Path, head: str, tracked: set[Path]) -> bool:
@@ -394,18 +416,12 @@ def check_pull_requests(settings: Settings, trees: list[Worktree]) -> None:
             if branch not in latest or number > latest[branch][0]:
                 latest[branch] = number, pr
     detached_heads = {tree.head for tree in trees if tree.detached}
-    main = git_tools.origin_main(root) if detached_heads else ""
-    ancestry = {head: git_tools.on_main(root, head, main) for head in detached_heads}
     by_head = {
         head: (number, pr)
         for number, pr in sorted(latest.values(), key=lambda pair: pair[0])
         if isinstance(head := pr["headRefOid"], str) and head in detached_heads
     }
     for tree in trees:
-        if tree.detached and ancestry[tree.head]:
-            tree.reason = "eligible"
-            tree.recovery = git_tools.detached_ref(tree.head)
-            continue
         match = (
             by_head.get(tree.head)
             if tree.detached
@@ -420,6 +436,7 @@ def check_pull_requests(settings: Settings, trees: list[Worktree]) -> None:
             continue
         tree.pr, pr = match
         tree.reason = pr_reason(tree, pr, login)
+        tree.pr_closed = tree.reason == "eligible" and pr["state"] == "CLOSED"
         if tree.detached and tree.reason == "eligible":
             tree.recovery = git_tools.detached_ref(tree.head)
 
@@ -428,8 +445,8 @@ def pr_reason(tree: Worktree, latest: dict[str, object], login: str) -> str:
     author = latest["author"]
     if not isinstance(author, dict) or author["login"] != login:
         return "pull-request-not-owned"
-    if tree.detached and latest["state"] == "CLOSED":
-        finished = latest["closedAt"]
+    if latest["state"] == "CLOSED":
+        finished = latest.get("closedAt")
         recent = "recently-closed"
     elif latest["state"] == "MERGED":
         finished = latest["mergedAt"]
@@ -455,7 +472,10 @@ def archive_evidence(
     if not evidence:
         return
     safe_directory(root / "out" / "archive")
-    destination = root / "out" / "archive" / f"{tree.directory.name}-{run_id}"
+    archive = root / "out" / "archive" / tree.directory.name
+    safe_directory(archive)
+    suffix = hashlib.sha256(os.fsencode(tree.directory)).hexdigest()[:12]
+    destination = archive / f"{run_id}-{suffix}"
     destination.mkdir(mode=0o700)
     tree.archive = str(destination.relative_to(root))
     for relative, expected in sorted(evidence.items()):
@@ -482,25 +502,55 @@ def plan(
     store = reference_store_paths.store_path(
         [tree.directory.resolve() for tree in trees]
     )
-    for tree in trees[1:]:
-        tree.reason = candidate(settings.worktrees, tree, trees, include_detached)
-        if not tree.reason and activity.mounted(tree.directory):
-            tree.reason = "contains-mount"
-        if not tree.reason:
-            inventory = contents(tree.directory, tree.head, disposable, store)
-            tree.reason = inventory.blocked
-            if not tree.reason:
-                tree.disposable_outputs = sorted(map(str, inventory.disposable))
-                inventories[tree.directory] = inventory
-                if not inventory.retained:
-                    paths.add(tree.directory)
-                if trim_caches:
-                    paths.update(tree.directory / name for name in inventory.caches)
-                paths.update(tree.directory / name for name in inventory.disposable)
-    links = link_blocks(settings, trees, paths, unreadable)
     candidates = []
+    main = git_tools.origin_main(settings.root)
     for tree in trees[1:]:
-        if tree.reason:
+        tree.reason = candidate(
+            settings.worktrees, tree, trees, include_detached, settings.sibling_parent
+        )
+        if not tree.reason:
+            tree.reason = (
+                "eligible"
+                if git_tools.on_main(settings.root, tree.head, main)
+                else "github-not-checked"
+            )
+            if tree.detached and tree.reason == "eligible":
+                tree.recovery = git_tools.detached_ref(tree.head)
+            candidates.append(tree)
+    if github:
+        check_pull_requests(
+            settings,
+            [tree for tree in candidates if tree.reason == "github-not-checked"],
+        )
+    eligible = {"eligible", "github-not-checked"}
+    for tree in candidates:
+        if tree.reason not in eligible:
+            continue
+        if sys.platform == "darwin" and tree.reason == "github-not-checked":
+            continue
+        try:
+            mounted = activity.mounted(tree.directory)
+        except OSError:
+            tree.reason = "mount-unverified"
+            raise
+        if mounted:
+            tree.reason = "contains-mount"
+            continue
+        inventory = contents(tree.directory, tree.head, disposable, store)
+        if inventory.blocked:
+            tree.reason = inventory.blocked
+            continue
+        tree.disposable_outputs = sorted(map(str, inventory.disposable))
+        inventories[tree.directory] = inventory
+        if not inventory.retained:
+            paths.add(tree.directory)
+        if trim_caches:
+            paths.update(tree.directory / name for name in inventory.caches)
+        paths.update(tree.directory / name for name in inventory.disposable)
+    links = link_blocks(settings, trees, paths, unreadable)
+    pending_activity_check = []
+    for tree in candidates:
+        if tree.directory not in inventories:
             continue
         if unreadable and any(path.is_relative_to(tree.directory) for path in paths):
             tree.reason = "dependency-unverified"
@@ -520,21 +570,12 @@ def plan(
                 if tree.directory / name not in links
             ]
         if not tree.retained_reason or tree.planned_caches or tree.planned_outputs:
-            tree.reason = "github-not-checked"
-            candidates.append(tree)
+            pending_activity_check.append(tree)
         else:
             tree.reason = tree.retained_reason
-    if github:
-        check_pull_requests(settings, candidates)
-    pending_activity_check = [
-        tree for tree in candidates if tree.reason in {"eligible", "github-not-checked"}
-    ]
     try:
-        paths = {tree.directory for tree in pending_activity_check}
-        active = (
-            inspected_paths(settings, paths)
-            if inspector
-            else activity.active_paths(PROC, paths)
+        active = active_paths(
+            settings, {tree.directory for tree in pending_activity_check}, inspector
         )
     except OSError:
         for tree in pending_activity_check:
@@ -559,17 +600,17 @@ def recheck(settings: Settings, tree: Worktree, inspector: bool) -> str:
         tree.detached,
     ):
         return "registration-changed"
-    if reason := candidate(settings.worktrees, now, trees, tree.detached):
+    if reason := candidate(
+        settings.worktrees, now, trees, tree.detached, settings.sibling_parent
+    ):
         return reason
+    if tree.pr is None and not git_tools.on_main(
+        settings.root, tree.head, git_tools.origin_main(settings.root)
+    ):
+        return "origin-main-changed"
     if activity.mounted(tree.directory):
         return "contains-mount"
-    paths = {tree.directory}
-    active = (
-        inspected_paths(settings, paths)
-        if inspector
-        else activity.active_paths(PROC, paths)
-    )
-    if active:
+    if active_paths(settings, {tree.directory}, inspector):
         return "active-process"
     return ""
 
@@ -612,6 +653,11 @@ def apply_tree(
     links = link_blocks(settings, worktrees(root), paths, unreadable)
     if unreadable:
         return "dependency-unverified"
+    if tree.pr_closed:
+        current = replace(tree, pr=None, pr_closed=False)
+        check_pull_requests(settings, [current])
+        if current.reason != "eligible" or current.pr != tree.pr:
+            return "pull-request-changed"
     if reason := recheck(settings, tree, inspector):
         return reason
     if inventory != contents(path, tree.head, disposable, store):
@@ -694,6 +740,9 @@ def cleanup(
         "apply": apply,
         "github": github,
         "inspector": inspector,
+        "activity_scope": "current-user"
+        if sys.platform == "darwin" and not inspector
+        else "all-users",
         "trim_caches": trim_caches,
         "include_detached": include_detached,
         "disposable_output_patterns": ["/".join(parts) for parts in disposable],
@@ -740,13 +789,18 @@ def cleanup(
         data["error"] = str(exc)
         save()
         raise
+    scope = (
+        "Activity checked only for the current user. "
+        if sys.platform == "darwin" and not inspector
+        else ""
+    )
     print(
         f"{sum(tree.reason == 'removed' for tree in trees)} removed; "
         f"{sum(bool(tree.pruned_caches) for tree in trees)} cache-trimmed; "
         f"{sum(bool(tree.pruned_outputs) for tree in trees)} output-trimmed; "
         f"{sum(tree.reason in ELIGIBLE for tree in trees)} verified eligible; "
         f"{sum(not (tree.pruned_caches or tree.pruned_outputs) and tree.reason not in ELIGIBLE | {'removed'} for tree in trees[1:])} skipped. "
-        f"Report: {report.relative_to(root)}"
+        f"{scope}Report: {report.relative_to(root)}"
     )
 
 
@@ -776,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--inspector",
         action="store_true",
-        help="use the explicitly installed local read-only activity inspector; never fall back",
+        help="inspect all users (Linux socket inspector or macOS sudo -n lsof); never fall back",
     )
     parser.add_argument(
         "--trim-caches",
@@ -800,13 +854,24 @@ def main(argv: list[str] | None = None) -> int:
         disposable = tuple(map(inventory_files.output_pattern, args.disposable_output))
     except ValueError as exc:
         parser.error(str(exc))
-    if args.apply and not args.github:
-        parser.error("--apply requires --github to verify worktree eligibility")
+    if sys.platform == "darwin":
+        if args.apply and not args.inspector:
+            parser.error(
+                "macOS --apply requires --inspector to verify all users' activity"
+            )
+        if args.trim_caches:
+            parser.error("--trim-caches is available only on Linux")
+    elif args.apply and not args.github:
+        parser.error("--apply requires --github on Linux")
     report = None
     try:
-        if sys.platform != "linux":
-            raise CleanupError("Cleanup requires Linux process and mount inspection")
+        if sys.platform not in {"linux", "darwin"}:
+            raise CleanupError(
+                "Cleanup requires Linux or macOS process and mount inspection"
+            )
         settings = load_settings(args.config, args.config_sha256)
+        if sys.platform == "linux" and args.inspector and settings.sibling_parent:
+            raise CleanupError("The Linux inspector cannot inspect sibling worktrees")
         root = settings.root
         if Path.cwd().resolve() != root:
             raise CleanupError("Run from the configured repository's primary checkout")
