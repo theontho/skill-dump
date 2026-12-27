@@ -53,7 +53,7 @@ else:
     )
     git_tools = load_helper(
         "cleanup_worktree_git",
-        "4058c3fa17bf0174454a16fa1c34dbfc1bac04db70eb7abbfc0579402805a18e",
+        "a0eda30be2a6ba23ecd1f3989a089bcbaf6b27f2e582f3ee630cb6fa0793db1b",
     )
     reference_store_paths = load_helper(
         "reference_store_paths",
@@ -428,11 +428,12 @@ def check_pull_requests(settings: Settings, trees: list[Worktree]) -> None:
             else latest.get(tree.branch.removeprefix("refs/heads/"))
         )
         if match is None:
-            tree.reason = (
-                "detached-head-not-on-main-or-pr"
-                if tree.detached
-                else "no-pull-request"
-            )
+            if tree.reason == "github-not-checked":
+                tree.reason = (
+                    "detached-head-not-on-main-or-pr"
+                    if tree.detached
+                    else "no-pull-request"
+                )
             continue
         tree.pr, pr = match
         tree.reason = pr_reason(tree, pr, login)
@@ -510,9 +511,8 @@ def plan(
         )
         if not tree.reason:
             tree.reason = (
-                "eligible"
-                if git_tools.on_main(settings.root, tree.head, main)
-                else "github-not-checked"
+                git_tools.main_retirement_reason(settings.root, tree, main)
+                or "eligible"
             )
             if tree.detached and tree.reason == "eligible":
                 tree.recovery = git_tools.detached_ref(tree.head)
@@ -520,7 +520,7 @@ def plan(
     if github:
         check_pull_requests(
             settings,
-            [tree for tree in candidates if tree.reason == "github-not-checked"],
+            [tree for tree in candidates if tree.reason != "eligible"],
         )
     eligible = {"eligible", "github-not-checked"}
     for tree in candidates:
@@ -604,10 +604,12 @@ def recheck(settings: Settings, tree: Worktree, inspector: bool) -> str:
         settings.worktrees, now, trees, tree.detached, settings.sibling_parent
     ):
         return reason
-    if tree.pr is None and not git_tools.on_main(
-        settings.root, tree.head, git_tools.origin_main(settings.root)
-    ):
-        return "origin-main-changed"
+    if tree.pr is None:
+        reason = git_tools.main_retirement_reason(
+            settings.root, now, git_tools.origin_main(settings.root)
+        )
+        if reason:
+            return "origin-main-changed" if reason == "github-not-checked" else reason
     if activity.mounted(tree.directory):
         return "contains-mount"
     if active_paths(settings, {tree.directory}, inspector):

@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -241,6 +242,7 @@ def explicit_crlf_checkout(path: Path, relative: Path) -> bool:
 
 
 MAIN_REF = "refs/remotes/origin/main"
+MIN_MAIN_IDLE_NS = 7 * 24 * 60 * 60 * 1_000_000_000
 
 
 def origin_main(root: Path) -> str:
@@ -259,6 +261,57 @@ def on_main(root: Path, head: str, main: str) -> bool:
         bool(main)
         and git(root, "merge-base", head, main, allow_no_matches=True).strip() == head
     )
+
+
+def has_branch_commit(root: Path, tree: Worktree) -> bool:
+    events = git(
+        root,
+        "reflog",
+        "show",
+        "-z",
+        "--max-count=1024",
+        "--format=%H%x00%gs",
+        tree.branch,
+        "--",
+    ).split("\0")[:-1]
+    for commit, action in zip(events[::2], events[1::2], strict=True):
+        if action.startswith("Branch: copied "):
+            break
+        if re.match(r"commit(?: \([^)]+\))?: ", action) and on_main(
+            root, commit, tree.head
+        ):
+            return True
+    return False
+
+
+def main_retirement_reason(root: Path, tree: Worktree, main: str) -> str:
+    if not on_main(root, tree.head, main):
+        return "github-not-checked"
+    if tree.detached:
+        return ""
+    # Ancestry alone also holds for a new branch created at origin/main.
+    if not has_branch_commit(root, tree):
+        return "no-branch-commits"
+
+    path = tree.directory
+    admin = Path(git(path, "rev-parse", "--absolute-git-dir").removesuffix("\n"))
+    try:
+        latest = max(
+            marker.lstat().st_mtime_ns
+            for marker in (
+                path,
+                path / ".git",
+                admin / "HEAD",
+                admin / "index",
+                admin / "logs/HEAD",
+            )
+        )
+    except FileNotFoundError:
+        return "worktree-age-unverified"
+    committed = int(git(root, "show", "-s", "--format=%ct", tree.head).strip())
+    if max(latest, committed * 1_000_000_000) > time.time_ns() - MIN_MAIN_IDLE_NS:
+        return "recent-worktree"
+    return ""
 
 
 def detached_ref(head: str) -> str:

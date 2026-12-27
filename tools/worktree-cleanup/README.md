@@ -22,17 +22,23 @@ The primary checkout is never removed. By default, only registered direct childr
 of the configured worktree directory are considered. Set `sibling_worktrees = true`
 to also consider registered `../wt-*` and `../wt-batch/*` checkouts. The Linux
 socket inspector supports only the configured directory, not sibling layouts.
-The branch tip must be reachable from local `origin/main`, or exactly match the
-head of its latest same-repository PR, authored by the configured account and
-merged into or closed against `main` at least a day ago. The tool does not
-fetch `origin/main`; update it yourself before a run. A closed PR is checked
-again just before removal so a reopened PR keeps its worktree.
+The branch tip must exactly match the head of its latest same-repository PR,
+authored by the configured account and merged into or closed against `main` at
+least a day ago. Without a finished PR, the tip must instead be reachable from
+local `origin/main`, the branch reflog must record a commit made on that branch
+that is still in its history, and both the tip and the checkout metadata must
+be at least seven days old. Checkout metadata includes the worktree directory,
+its `.git` registration, and its Git HEAD, index and HEAD reflog. Reports say
+why unused or recently used branches were kept. The tool does not fetch
+`origin/main`; update it yourself before a run. A closed PR is checked again
+just before removal so a reopened PR keeps its worktree.
 Git removes the worktree without `--force` and leaves the branch. See the private
 `out/worktree-cleanup/` report for skips, planned actions, removals and errors.
 
-Detached worktrees are retained unless `--include-detached` is passed. The
-same branch-tip rules apply to their exact HEAD. An in-progress Git operation
-or reflog-only commits also block retirement. Apply saves the exact detached HEAD as
+Detached worktrees are retained unless `--include-detached` is passed. Their
+exact HEAD must be reachable from `origin/main` or match a finished PR as above.
+An in-progress Git operation or reflog-only commits also block retirement.
+Apply saves the exact detached HEAD as
 `refs/worktree-cleanup/detached/<head>`; use the ref in the report to recover
 with `git worktree add --detach <destination> <ref>`.
 
