@@ -19,12 +19,14 @@ from typing import TextIO, cast
 
 import pytest
 
+from scripts import cleanup_worktrees
+
 REPO = "Example/project"
 OWNER = "test-maintainer"
 PACKAGE_URL = "https://example.invalid/linux-64/demo-1.0-py_0.conda"
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process guards")
 if sys.platform == "linux":
-    from scripts import cleanup_worktrees, worktree_activity_inspector
+    from scripts import worktree_activity_inspector
 
 
 def git(root: Path, *args: str) -> str:
