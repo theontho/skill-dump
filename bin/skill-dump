@@ -510,9 +510,34 @@ go_platform() { # sets GOOS_NAME and GOARCH_NAME for this computer
     Windows) GOOS_NAME=windows ;;
     *) return 1 ;;
   esac
+  if [[ $OS_NAME == Windows ]]; then
+    # x64 Git Bash under Windows ARM64 Prism emulation reports uname -m=x86_64
+    # and PROCESSOR_ARCHITECTURE=AMD64, while MSYS2 appends -ARM64 to uname -s
+    # from the real host machine (IsWow64Process2).
+    case "${PROCESSOR_ARCHITEW6432:-}:${PROCESSOR_ARCHITECTURE:-}:$(uname -s)" in
+      *ARM64* | *arm64* | *AARCH64* | *aarch64*)
+        GOARCH_NAME=arm64
+        return 0 ;;
+    esac
+  fi
   case $(uname -m) in
     x86_64 | amd64) GOARCH_NAME=amd64 ;;
     arm64 | aarch64) GOARCH_NAME=arm64 ;;
+    *) return 1 ;;
+  esac
+}
+
+windows_pe_arch() { # windows_pe_arch FILE -> prints amd64 or arm64 for a PE binary
+  local f=$1 magic pe mach
+  [[ -f $f ]] || return 1
+  magic=$(od -An -tx1 -N2 "$f" 2>/dev/null | tr -d ' \t\n\r' | tr 'A-F' 'a-f')
+  [[ $magic == 4d5a ]] || return 1
+  pe=$(od -An -tu4 -j60 -N4 "$f" 2>/dev/null | tr -d ' \t\n\r')
+  [[ $pe =~ ^[0-9]+$ ]] || return 1
+  mach=$(od -An -tx2 -j$((pe + 4)) -N2 "$f" 2>/dev/null | tr -d ' \t\n\r' | tr 'A-F' 'a-f')
+  case $mach in
+    8664) echo amd64 ;;
+    aa64) echo arm64 ;;
     *) return 1 ;;
   esac
 }
@@ -596,11 +621,14 @@ download_release_bin() { # download_release_bin TOOL TAG NAME DEST -> exit 0 if 
 }
 
 build_release_bin() { # build_release_bin TOOL PACKAGE DEST -> exit 0 if built
-  local dir dest=$3
+  local dir dest=$3 build_env=(CGO_ENABLED=0)
   dir=$(tool_root "$1")/$2
   command -v go >/dev/null 2>&1 || return 1
+  if go_platform; then
+    build_env+=(GOOS="$GOOS_NAME" GOARCH="$GOARCH_NAME")
+  fi
   mkdir -p "$(dirname "$dest")"
-  if (cd "$dir" && CGO_ENABLED=0 go build -trimpath -o "$dest.tmp" .); then
+  if (cd "$dir" && env "${build_env[@]}" go build -trimpath -o "$dest.tmp" .); then
     mv "$dest.tmp" "$dest"
     log "built $(basename "$dest") with $(go version | awk '{ print $3 }') (no release for this source yet)"
     return 0
@@ -673,6 +701,19 @@ install_release_bins() { # install_release_bins TOOL -> exit 1, RELEASE_REASON s
     [[ $OS_NAME != Windows ]] || exe+=.exe
     binary=$STATE_DIR/bin/$tool/$tag/$exe
     old=$(stored "$STATE_DIR/release-bins" "$tool/$name")
+    if [[ $OS_NAME == Windows && -x $binary ]] && go_platform; then
+      local have_arch=""
+      have_arch=$(windows_pe_arch "$binary" 2>/dev/null || true)
+      if [[ -n $have_arch && $have_arch != "$GOARCH_NAME" ]]; then
+        if download_release_bin "$tool" "$tag" "$name" "$binary.archtmp" ||
+          build_release_bin "$tool" "$pkg" "$binary.archtmp"; then
+          mv -f "$binary.archtmp" "$binary"
+          log "upgraded $name from $have_arch to native $GOARCH_NAME"
+        else
+          rm -f "$binary.archtmp"
+        fi
+      fi
+    fi
     if [[ ! -x $binary ]] && ! download_release_bin "$tool" "$tag" "$name" "$binary" &&
       ! build_release_bin "$tool" "$pkg" "$binary"; then
       if [[ -n $old && -x $STATE_DIR/bin/$tool/$old/$exe ]]; then

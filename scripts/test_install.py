@@ -617,6 +617,56 @@ class ReleaseBinaryTests(SourceFixture):
         calls = (self.home / "services.log").read_text()
         self.assertIn(f"launchctl bootstrap user/{os.getuid()}", calls)
 
+    def test_windows_arm64_platform_and_pe_arch_detection(self):
+        # Extract go_platform and windows_pe_arch from bin/skill-dump and verify
+        # MSYS2 x64-under-Prism ARM64 detection plus PE machine header parsing.
+        script = (ROOT / "bin/skill-dump").read_text()
+        start = script.index("go_platform() {")
+        end = script.index("\ngithub_slug() {")
+        funcs = script[start:end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_bin = tdir / "bin"
+            fake_bin.mkdir()
+            write(fake_bin / "uname", (
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "-s" ]; then echo "$FAKE_UNAME_S"; else echo "$FAKE_UNAME_M"; fi\n'
+            ), 0o755)
+
+            def probe(uname_s: str, uname_m: str, pa: str = "AMD64", paw6432: str = "") -> str:
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                env["FAKE_UNAME_S"] = uname_s
+                env["FAKE_UNAME_M"] = uname_m
+                env["PROCESSOR_ARCHITECTURE"] = pa
+                env["PROCESSOR_ARCHITEW6432"] = paw6432
+                cmd = f'{funcs}\nOS_NAME=Windows\ngo_platform && echo "$GOOS_NAME/$GOARCH_NAME"\n'
+                res = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=True)
+                return res.stdout.strip()
+
+            self.assertEqual(probe("MINGW64_NT-10.0-28000-ARM64", "x86_64", "AMD64"), "windows/arm64")
+            self.assertEqual(probe("MINGW64_NT-10.0-26300", "x86_64", "AMD64"), "windows/amd64")
+            self.assertEqual(probe("MINGW64_NT-10.0-28000", "x86_64", "AMD64", "ARM64"), "windows/arm64")
+
+            def make_pe(path: Path, machine: int) -> None:
+                buf = bytearray(0x90)
+                buf[0:2] = b"MZ"
+                buf[0x3C:0x40] = (0x80).to_bytes(4, "little")
+                buf[0x80:0x84] = b"PE\x00\x00"
+                buf[0x84:0x86] = machine.to_bytes(2, "little")
+                path.write_bytes(bytes(buf))
+
+            pe_x64 = tdir / "x64.exe"
+            pe_arm = tdir / "arm64.exe"
+            make_pe(pe_x64, 0x8664)
+            make_pe(pe_arm, 0xAA64)
+            res = subprocess.run(
+                ["bash", "-c", f'{funcs}\necho "$(windows_pe_arch "{pe_x64}") $(windows_pe_arch "{pe_arm}")"\n'],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.stdout.strip(), "amd64 arm64")
+
 
 if __name__ == "__main__":
     unittest.main()
