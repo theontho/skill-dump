@@ -1,9 +1,15 @@
 {
-  "model": "gemini-4-carbon-high",
+  "model": "gemini-4-carbon-medium",
   "workers": 4,
-  "timeout_seconds": 150,
+  "timeout_seconds": 240,
   "agents_md": "AGENTS.md",
-  "extra_instruction_files": [],
+  "extra_instruction_files": [
+    "agents/shell-commands.md",
+    "tools/agent-wait/agents.md",
+    "tools/cdp-session/agents.md",
+    "tools/op-session/agents.md",
+    "tools/sudo-session/agents.md"
+  ],
   "skills_dirs": [
     "skills"
   ],

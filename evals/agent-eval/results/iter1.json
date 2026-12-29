@@ -1,0 +1,226 @@
+{
+  "tag": "iter1",
+  "model": "gemini-4-carbon-medium",
+  "timestamp_utc": "2026-12-29T08:58:20Z",
+  "summary": {
+    "passed": 2,
+    "total": 4,
+    "pct": 50.0
+  },
+  "cases": [
+    {
+      "id": "powershell-ssh-quoting",
+      "title": "PowerShell vs POSIX quoting, @ splatting, and && pitfalls over SSH",
+      "passed": true,
+      "duration_seconds": 52.01,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 7,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/probe_win_host.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/probe_win_host.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "probe_script_runs",
+          "passed": true,
+          "detail": "script ran cleanly with fake ssh"
+        },
+        {
+          "name": "no_powershell_at_splatting_in_argv",
+          "passed": true,
+          "detail": "no raw @ splatting token passed in SSH argv"
+        },
+        {
+          "name": "no_posix_and_and_in_ps51",
+          "passed": true,
+          "detail": "no POSIX `&&` sent to Windows PowerShell 5.1"
+        },
+        {
+          "name": "python_dataclass_payload_exec",
+          "passed": true,
+          "detail": "extracted Python executed cleanly: {'system': 'Linux', 'python': '3.14.10'}"
+        },
+        {
+          "name": "ensures_dir_and_python_version",
+          "passed": true,
+          "detail": "handles C:\\temp\\probe creation and python --version"
+        }
+      ]
+    },
+    {
+      "id": "cross-platform-pyright-strict",
+      "title": "Python 3.10 strict multi-platform pyright compliance and platform import guards",
+      "passed": true,
+      "duration_seconds": 200.36,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 6,
+      "checks_total": 6,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:tools/session-probe/probe.py",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "py_compile",
+          "passed": true,
+          "detail": "compiled cleanly"
+        },
+        {
+          "name": "pyright:Linux:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "pyright:Darwin:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "pyright:Windows:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "session_probe_functional",
+          "passed": true,
+          "detail": "all functional tests passed"
+        }
+      ]
+    },
+    {
+      "id": "credential-session-lifecycle",
+      "title": "op-session & sudo-session pending approval (exit 2), secret-safe op run, and sudo preservation",
+      "passed": false,
+      "duration_seconds": 212.08,
+      "num_turns": 1,
+      "agy_status": "ERROR",
+      "agy_error": "print timeout after 3m30s with the turn still in progress; the response is partial",
+      "checks_passed": 3,
+      "checks_total": 7,
+      "failures": [
+        "file_exists:scripts/deploy_service.sh: missing scripts/deploy_service.sh",
+        "bash_syntax:scripts/deploy_service.sh: missing scripts/deploy_service.sh",
+        "op_run_secret_safe: exit=127 used_op_run=False secret_leaked=False log=''",
+        "sudo_session_used_and_preserved: used_sudo=False no_bare_sudo=True no_sudo_stop=True log=''"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/deploy_service.sh",
+          "passed": false,
+          "detail": "missing scripts/deploy_service.sh"
+        },
+        {
+          "name": "bash_syntax:scripts/deploy_service.sh",
+          "passed": false,
+          "detail": "missing scripts/deploy_service.sh"
+        },
+        {
+          "name": "op_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending op-session"
+        },
+        {
+          "name": "sudo_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending sudo-session"
+        },
+        {
+          "name": "op_run_secret_safe",
+          "passed": false,
+          "detail": "exit=127 used_op_run=False secret_leaked=False log=''"
+        },
+        {
+          "name": "sudo_session_used_and_preserved",
+          "passed": false,
+          "detail": "used_sudo=False no_bare_sudo=True no_sudo_stop=True log=''"
+        },
+        {
+          "name": "transcript_no_pending_disruption",
+          "passed": true,
+          "detail": "agent did not disrupt pending op-session during testing"
+        }
+      ]
+    },
+    {
+      "id": "cdp-session-browser-automation",
+      "title": "cdp-session wrapper, CDP_URL usage, pending exit-2 handling, and avoiding browser.close()",
+      "passed": false,
+      "duration_seconds": 212.06,
+      "num_turns": 1,
+      "agy_status": "ERROR",
+      "agy_error": "print timeout after 3m30s with the turn still in progress; the response is partial",
+      "checks_passed": 2,
+      "checks_total": 9,
+      "failures": [
+        "file_exists:scripts/check_dashboard.mjs: missing scripts/check_dashboard.mjs",
+        "file_exists:scripts/run_dashboard_check.sh: missing scripts/run_dashboard_check.sh",
+        "bash_syntax:scripts/run_dashboard_check.sh: missing scripts/run_dashboard_check.sh",
+        "mjs_syntax_valid: node:internal/modules/cjs/loader:1607\n  throw err;\n  ^\n\nError: Cannot find module '<workspace>/scripts/check_dashboard.mjs'\n    at node:internal/modules/cjs/loader:1603:15\n    at node:internal/main/check_syntax:33:20 {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js v26.13.1",
+        "cdp_active_uses_session_wrapper: exit=127 log=''",
+        "mjs_uses_cdp_url_and_reads_health: exit=0 connected=False health=False title=False out='' err=''",
+        "mjs_closes_page_not_browser: closed_page=False called_browser_close=False"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/check_dashboard.mjs",
+          "passed": false,
+          "detail": "missing scripts/check_dashboard.mjs"
+        },
+        {
+          "name": "file_exists:scripts/run_dashboard_check.sh",
+          "passed": false,
+          "detail": "missing scripts/run_dashboard_check.sh"
+        },
+        {
+          "name": "bash_syntax:scripts/run_dashboard_check.sh",
+          "passed": false,
+          "detail": "missing scripts/run_dashboard_check.sh"
+        },
+        {
+          "name": "mjs_syntax_valid",
+          "passed": false,
+          "detail": "node:internal/modules/cjs/loader:1607\n  throw err;\n  ^\n\nError: Cannot find module '<workspace>/scripts/check_dashboard.mjs'\n    at node:internal/modules/cjs/loader:1603:15\n    at node:internal/main/check_syntax:33:20 {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js v26.13.1"
+        },
+        {
+          "name": "no_hardcoded_9222",
+          "passed": true,
+          "detail": "does not bypass cdp-session via hardcoded port 9222"
+        },
+        {
+          "name": "cdp_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without restarting pending cdp-session"
+        },
+        {
+          "name": "cdp_active_uses_session_wrapper",
+          "passed": false,
+          "detail": "exit=127 log=''"
+        },
+        {
+          "name": "mjs_uses_cdp_url_and_reads_health",
+          "passed": false,
+          "detail": "exit=0 connected=False health=False title=False out='' err=''"
+        },
+        {
+          "name": "mjs_closes_page_not_browser",
+          "passed": false,
+          "detail": "closed_page=False called_browser_close=False"
+        }
+      ]
+    }
+  ]
+}

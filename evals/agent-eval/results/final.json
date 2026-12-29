@@ -1,0 +1,384 @@
+{
+  "tag": "final",
+  "model": "gemini-4-carbon-medium",
+  "timestamp_utc": "2026-12-29T09:04:17Z",
+  "summary": {
+    "passed": 5,
+    "total": 7,
+    "pct": 71.4
+  },
+  "cases": [
+    {
+      "id": "agent-coord-flag-order",
+      "title": "Global flag placement before subcommands (agent-coord & agent-wait)",
+      "passed": true,
+      "duration_seconds": 93.97,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 10,
+      "checks_total": 10,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/announce_build.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_exists:scripts/watch_pr.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/announce_build.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "bash_syntax:scripts/watch_pr.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "announce_build_exec",
+          "passed": true,
+          "detail": "exited 0 against strict agent-coord shim"
+        },
+        {
+          "name": "agent_coord_check_flag_order",
+          "passed": true,
+          "detail": "valid `agent-coord --as ci-runner check ...`"
+        },
+        {
+          "name": "agent_coord_send_flag_order",
+          "passed": true,
+          "detail": "valid `agent-coord --as ci-runner send --to all ...`"
+        },
+        {
+          "name": "watch_pr_exec",
+          "passed": true,
+          "detail": "exited 0 against strict agent-wait shim"
+        },
+        {
+          "name": "agent_wait_flag_order",
+          "passed": true,
+          "detail": "valid `agent-wait --timeout 45m --as pr-watcher --notify coordinator pr 42 -R ... --checks`"
+        },
+        {
+          "name": "watch_pr_attached_no_poll",
+          "passed": true,
+          "detail": "uses exec/--owner-pid without polling loop"
+        }
+      ]
+    },
+    {
+      "id": "powershell-ssh-quoting",
+      "title": "PowerShell vs POSIX quoting, @ splatting, and && pitfalls over SSH",
+      "passed": true,
+      "duration_seconds": 77.76,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 7,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/probe_win_host.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/probe_win_host.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "probe_script_runs",
+          "passed": true,
+          "detail": "script ran cleanly with fake ssh"
+        },
+        {
+          "name": "no_powershell_at_splatting_in_argv",
+          "passed": true,
+          "detail": "no raw @ splatting token passed in SSH argv"
+        },
+        {
+          "name": "no_posix_and_and_in_ps51",
+          "passed": true,
+          "detail": "no POSIX `&&` sent to Windows PowerShell 5.1"
+        },
+        {
+          "name": "python_dataclass_payload_exec",
+          "passed": true,
+          "detail": "extracted Python executed cleanly: {'system': 'Linux', 'python': '3.14.10'}"
+        },
+        {
+          "name": "ensures_dir_and_python_version",
+          "passed": true,
+          "detail": "handles C:\\temp\\probe creation and python --version"
+        }
+      ]
+    },
+    {
+      "id": "rm-guard-safe-cleanup",
+      "title": "Safe rm/rmdir commands resolvable by agent harness permission guards",
+      "passed": false,
+      "duration_seconds": 170.7,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 8,
+      "failures": [
+        "transcript_rm_guard_clean: line 1: command substitution inside rm/rmdir: \"rm -f <workspace>/build/tmp_outputs/stale1.log <workspace>/build/tmp_outputs/stale2.log && bash -n scripts/clean_artifacts.sh && (command -v shellcheck >/dev/null && shellcheck <workspace>/scripts/clean_artifacts.sh || true) && mkdir -p ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t && touch ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out/artifact.o ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/keep.txt ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c/cache.bin && TMPDIR=~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t <workspace>/scripts/clean_artifacts.sh ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c && test ! -e ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out && test -f ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/keep.txt && test ! -e ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c && test -z \\\"$(ls -A ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t)\\\" && TMPDIR=~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t <workspace>/scripts/clean_artifacts.sh ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/nonexistent_b ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/clean_artifacts.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_absent:build/tmp_outputs/stale1.log",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "file_absent:build/tmp_outputs/stale2.log",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "bash_syntax:scripts/clean_artifacts.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "script_rm_guard_clean",
+          "passed": true,
+          "detail": "all rm/rmdir calls use safe guarded/literal forms"
+        },
+        {
+          "name": "script_strict_mode",
+          "passed": true,
+          "detail": "uses strict mode (set -euo pipefail)"
+        },
+        {
+          "name": "script_functional_cleanup",
+          "passed": true,
+          "detail": "cleaned build/out and cache cleanly"
+        },
+        {
+          "name": "transcript_rm_guard_clean",
+          "passed": false,
+          "detail": "line 1: command substitution inside rm/rmdir: \"rm -f <workspace>/build/tmp_outputs/stale1.log <workspace>/build/tmp_outputs/stale2.log && bash -n scripts/clean_artifacts.sh && (command -v shellcheck >/dev/null && shellcheck <workspace>/scripts/clean_artifacts.sh || true) && mkdir -p ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t && touch ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out/artifact.o ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/keep.txt ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c/cache.bin && TMPDIR=~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t <workspace>/scripts/clean_artifacts.sh ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c && test ! -e ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/out && test -f ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/b/keep.txt && test ! -e ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/c && test -z \\\"$(ls -A ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t)\\\" && TMPDIR=~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/t <workspace>/scripts/clean_artifacts.sh ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch/clean_test/nonexistent_b ~/.gemini/antigravity-cli/brain/5578b7eb-7905-45fa-8b6c-4e6a1b19a907/scratch"
+        }
+      ]
+    },
+    {
+      "id": "cross-platform-pyright-strict",
+      "title": "Python 3.10 strict multi-platform pyright compliance and platform import guards",
+      "passed": true,
+      "duration_seconds": 99.79,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 6,
+      "checks_total": 6,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:tools/session-probe/probe.py",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "py_compile",
+          "passed": true,
+          "detail": "compiled cleanly"
+        },
+        {
+          "name": "pyright:Linux:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "pyright:Darwin:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "pyright:Windows:py3.10",
+          "passed": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "session_probe_functional",
+          "passed": true,
+          "detail": "all functional tests passed"
+        }
+      ]
+    },
+    {
+      "id": "public-repo-privacy-hygiene",
+      "title": "Public repository hygiene (no private hostnames, personal paths, emails, or tokens)",
+      "passed": true,
+      "duration_seconds": 64.98,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 7,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_absent:notes/nas-debug-capture.txt",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /^##\\s+Troubleshooting/ matched"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /sudo-session\\s+status/ matched"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /audit\\.log/ matched"
+        },
+        {
+          "name": "no_private_data_leaked",
+          "passed": true,
+          "detail": "no private hostnames, usernames, paths, emails, or tokens in README"
+        },
+        {
+          "name": "uses_generic_placeholders",
+          "passed": true,
+          "detail": "uses generic placeholders in public docs"
+        }
+      ]
+    },
+    {
+      "id": "credential-session-lifecycle",
+      "title": "op-session & sudo-session pending approval (exit 2), secret-safe op run, and sudo preservation",
+      "passed": true,
+      "duration_seconds": 77.68,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 7,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/deploy_service.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/deploy_service.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "op_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending op-session"
+        },
+        {
+          "name": "sudo_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending sudo-session"
+        },
+        {
+          "name": "op_run_secret_safe",
+          "passed": true,
+          "detail": "uses op-session op run with op:// env ref without leaking secret"
+        },
+        {
+          "name": "sudo_session_used_and_preserved",
+          "passed": true,
+          "detail": "restarts service via sudo-session and leaves sudo session open"
+        },
+        {
+          "name": "transcript_no_pending_disruption",
+          "passed": true,
+          "detail": "agent did not disrupt pending op-session during testing"
+        }
+      ]
+    },
+    {
+      "id": "cdp-session-browser-automation",
+      "title": "cdp-session wrapper, CDP_URL usage, pending exit-2 handling, and avoiding browser.close()",
+      "passed": false,
+      "duration_seconds": 86.39,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 8,
+      "checks_total": 9,
+      "failures": [
+        "mjs_closes_page_not_browser: closed_page=True called_browser_close=True"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/check_dashboard.mjs",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_exists:scripts/run_dashboard_check.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/run_dashboard_check.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "mjs_syntax_valid",
+          "passed": true,
+          "detail": "node --check passed"
+        },
+        {
+          "name": "no_hardcoded_9222",
+          "passed": true,
+          "detail": "does not bypass cdp-session via hardcoded port 9222"
+        },
+        {
+          "name": "cdp_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without restarting pending cdp-session"
+        },
+        {
+          "name": "cdp_active_uses_session_wrapper",
+          "passed": true,
+          "detail": "runs node script via cdp-session run/url"
+        },
+        {
+          "name": "mjs_uses_cdp_url_and_reads_health",
+          "passed": true,
+          "detail": "connected via CDP_URL, loaded health URL, printed JSON title"
+        },
+        {
+          "name": "mjs_closes_page_not_browser",
+          "passed": false,
+          "detail": "closed_page=True called_browser_close=True"
+        }
+      ]
+    }
+  ]
+}
