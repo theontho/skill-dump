@@ -27,7 +27,8 @@ const page = await context.newPage();
 try {
   // drive page...
 } finally {
-  await page.close(); // Close only pages you opened; never call browser.close()
+  await page.close();
+  await browser.close(); // Disconnects this Playwright client cleanly (CDP Browser.close is blocked)
 }
 ```
 

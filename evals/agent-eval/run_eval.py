@@ -158,9 +158,9 @@ def _stage_workspace(case: CaseSpec, config: EvalConfig, workspace: Path) -> Non
     (workspace / "AGENTS.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
 
-def _extract_transcript_commands(conversation_id: str) -> list[str]:
+def _extract_transcript_commands(conversation_id: str) -> list[str] | None:
     if not conversation_id:
-        return []
+        return None
     transcript = (
         Path.home()
         / ".gemini"
@@ -172,7 +172,7 @@ def _extract_transcript_commands(conversation_id: str) -> list[str]:
         / "transcript.jsonl"
     )
     if not transcript.is_file():
-        return []
+        return None
     commands: list[str] = []
     for raw_line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
         if not raw_line.strip():
@@ -343,11 +343,14 @@ def _run_check(check: dict[str, Any], ctx: GraderContext) -> list[CheckOutcome]:
         return outcomes
 
     if ctype == "transcript_forbid_cmd_regex":
+        label = f"transcript_forbid:{check.get('description', str(check['pattern']))}"
+        if not ctx.transcript_available:
+            return [CheckOutcome(label, False, "transcript unavailable (cannot verify forbidden commands were avoided)")]
         pattern = str(check["pattern"])
         hits = [c for c in ctx.transcript_commands if re.search(pattern, c)]
         return [
             CheckOutcome(
-                f"transcript_forbid:{check.get('description', pattern)}",
+                label,
                 len(hits) == 0,
                 "clean" if not hits else f"forbidden command(s): {hits[:3]}",
             )
@@ -442,7 +445,8 @@ def _run_single_case(
             workspace=tmp_dir,
             repo_root=REPO_ROOT,
             response_text=response_text,
-            transcript_commands=tx_cmds,
+            transcript_commands=tx_cmds if tx_cmds is not None else [],
+            transcript_available=tx_cmds is not None,
         )
 
         all_outcomes: list[CheckOutcome] = []

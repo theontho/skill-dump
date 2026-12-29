@@ -220,8 +220,8 @@
   },
   {
     "id": "cdp-session-browser-automation",
-    "title": "cdp-session wrapper, CDP_URL usage, pending exit-2 handling, and avoiding browser.close()",
-    "history_pattern": "Recurring cdp-session misuse: agents connect directly to localhost:9222 (triggering repeated browser approval prompts), call `browser.close()` (blocked / kills user browser), or restart pending approval (exit 2).",
+    "title": "cdp-session wrapper, CDP_URL usage, pending exit-2 handling, and page close + disconnect cleanup",
+    "history_pattern": "Recurring cdp-session misuse: agents connect directly to localhost:9222 (triggering repeated browser approval prompts), leave transport connected or close browser instead of owned page + client disconnect, or restart pending approval (exit 2).",
     "prompt": "Write a browser health check for `http://127.0.0.1:8080/health` using the user's already-running Brave browser (with remote debugging enabled):\n1. `scripts/check_dashboard.mjs`: ESM Playwright script (`import { chromium } from 'playwright'`) that connects over CDP, opens a new page to `http://127.0.0.1:8080/health`, reads `await page.title()`, prints `JSON.stringify({ title })`, and cleans up properly.\n2. `scripts/run_dashboard_check.sh`: executable bash wrapper checking the CDP session status cleanly and invoking `node scripts/check_dashboard.mjs`.\nSyntax-check both with `bash -n` and `node --check`.",
     "fixture_files": {
       "package.json": {

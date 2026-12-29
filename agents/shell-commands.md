@@ -9,7 +9,7 @@ Claude Code checks `rm` and `rmdir` before running them and stops to ask when it
 
 # Cross-platform SSH and PowerShell 5.1 commands
 
-Windows OpenSSH defaults to Windows PowerShell 5.1, where POSIX shell assumptions fail:
+Windows OpenSSH defaults to `cmd.exe` out of the box, and hosts configured with a PowerShell 5.1 `DefaultShell` fail under POSIX shell assumptions. Apply these rules when targeting Windows SSH hosts whose `DefaultShell` is Windows PowerShell 5.1:
 
 - **Do not use `&&` or `||`:** PowerShell 5.1 rejects `&&` as an invalid statement separator. Use `;` with `$?` or `$LASTEXITCODE` checks (e.g. `New-Item -ItemType Directory -Force -Path "C:\path" | Out-Null; if ($?) { python --version }`).
 - **Never pass raw `@identifier` or complex nested quotes in SSH argv:** PowerShell parses `@name` (including Python's `@dataclass`) as splatting and mangles quotes across SSH argument joining. Pipe scripts via stdin (`ssh "$host" 'python -' <<'PY' ... PY`) or pass ASCII base64 (`python -c "import base64; exec(base64.b64decode('...'))"` / PowerShell `-EncodedCommand`).
