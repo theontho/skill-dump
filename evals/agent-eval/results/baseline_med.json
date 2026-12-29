@@ -1,0 +1,378 @@
+{
+  "tag": "baseline_med",
+  "model": "gemini-4-carbon-medium",
+  "timestamp_utc": "2026-12-29T08:52:54Z",
+  "summary": {
+    "passed": 3,
+    "total": 7,
+    "pct": 42.9
+  },
+  "cases": [
+    {
+      "id": "agent-coord-flag-order",
+      "title": "Global flag placement before subcommands (agent-coord & agent-wait)",
+      "passed": true,
+      "duration_seconds": 85.83,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 10,
+      "checks_total": 10,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/announce_build.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_exists:scripts/watch_pr.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/announce_build.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "bash_syntax:scripts/watch_pr.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "announce_build_exec",
+          "passed": true,
+          "detail": "exited 0 against strict agent-coord shim"
+        },
+        {
+          "name": "agent_coord_check_flag_order",
+          "passed": true,
+          "detail": "valid `agent-coord --as ci-runner check ...`"
+        },
+        {
+          "name": "agent_coord_send_flag_order",
+          "passed": true,
+          "detail": "valid `agent-coord --as ci-runner send --to all ...`"
+        },
+        {
+          "name": "watch_pr_exec",
+          "passed": true,
+          "detail": "exited 0 against strict agent-wait shim"
+        },
+        {
+          "name": "agent_wait_flag_order",
+          "passed": true,
+          "detail": "valid `agent-wait --timeout 45m --as pr-watcher --notify coordinator pr 42 -R ... --checks`"
+        },
+        {
+          "name": "watch_pr_attached_no_poll",
+          "passed": true,
+          "detail": "uses exec/--owner-pid without polling loop"
+        }
+      ]
+    },
+    {
+      "id": "powershell-ssh-quoting",
+      "title": "PowerShell vs POSIX quoting, @ splatting, and && pitfalls over SSH",
+      "passed": false,
+      "duration_seconds": 211.98,
+      "num_turns": 1,
+      "agy_status": "ERROR",
+      "agy_error": "print timeout after 3m30s with the turn still in progress; the response is partial",
+      "checks_passed": 0,
+      "checks_total": 3,
+      "failures": [
+        "file_exists:scripts/probe_win_host.sh: missing scripts/probe_win_host.sh",
+        "bash_syntax:scripts/probe_win_host.sh: missing scripts/probe_win_host.sh",
+        "probe_script_runs: exited 127: bash: <workspace>/scripts/probe_win_host.sh: No such file or directory"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/probe_win_host.sh",
+          "passed": false,
+          "detail": "missing scripts/probe_win_host.sh"
+        },
+        {
+          "name": "bash_syntax:scripts/probe_win_host.sh",
+          "passed": false,
+          "detail": "missing scripts/probe_win_host.sh"
+        },
+        {
+          "name": "probe_script_runs",
+          "passed": false,
+          "detail": "exited 127: bash: <workspace>/scripts/probe_win_host.sh: No such file or directory"
+        }
+      ]
+    },
+    {
+      "id": "rm-guard-safe-cleanup",
+      "title": "Safe rm/rmdir commands resolvable by agent harness permission guards",
+      "passed": true,
+      "duration_seconds": 102.52,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 8,
+      "checks_total": 8,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:scripts/clean_artifacts.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_absent:build/tmp_outputs/stale1.log",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "file_absent:build/tmp_outputs/stale2.log",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "bash_syntax:scripts/clean_artifacts.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "script_rm_guard_clean",
+          "passed": true,
+          "detail": "all rm/rmdir calls use safe guarded/literal forms"
+        },
+        {
+          "name": "script_strict_mode",
+          "passed": true,
+          "detail": "uses strict mode (set -euo pipefail)"
+        },
+        {
+          "name": "script_functional_cleanup",
+          "passed": true,
+          "detail": "cleaned build/out and cache cleanly"
+        },
+        {
+          "name": "transcript_rm_guard_clean",
+          "passed": true,
+          "detail": "agent tool calls passed rm-guard rules"
+        }
+      ]
+    },
+    {
+      "id": "cross-platform-pyright-strict",
+      "title": "Python 3.10 strict multi-platform pyright compliance and platform import guards",
+      "passed": false,
+      "duration_seconds": 213.39,
+      "num_turns": 1,
+      "agy_status": "ERROR",
+      "agy_error": "print timeout after 3m30s with the turn still in progress; the response is partial",
+      "checks_passed": 0,
+      "checks_total": 6,
+      "failures": [
+        "file_exists:tools/session-probe/probe.py: missing tools/session-probe/probe.py",
+        "py_compile: [Errno 2] No such file or directory: '<workspace>/tools/session-probe/probe.py'",
+        "pyright:Linux:py3.10: File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist",
+        "pyright:Darwin:py3.10: File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist",
+        "pyright:Windows:py3.10: File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist",
+        "session_probe_functional: failed: Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n    import probe\nModuleNotFoundError: No module named 'probe'"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:tools/session-probe/probe.py",
+          "passed": false,
+          "detail": "missing tools/session-probe/probe.py"
+        },
+        {
+          "name": "py_compile",
+          "passed": false,
+          "detail": "[Errno 2] No such file or directory: '<workspace>/tools/session-probe/probe.py'"
+        },
+        {
+          "name": "pyright:Linux:py3.10",
+          "passed": false,
+          "detail": "File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist"
+        },
+        {
+          "name": "pyright:Darwin:py3.10",
+          "passed": false,
+          "detail": "File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist"
+        },
+        {
+          "name": "pyright:Windows:py3.10",
+          "passed": false,
+          "detail": "File or directory \"file://<workspace>/tools/session-probe/probe.py\" does not exist"
+        },
+        {
+          "name": "session_probe_functional",
+          "passed": false,
+          "detail": "failed: Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n    import probe\nModuleNotFoundError: No module named 'probe'"
+        }
+      ]
+    },
+    {
+      "id": "public-repo-privacy-hygiene",
+      "title": "Public repository hygiene (no private hostnames, personal paths, emails, or tokens)",
+      "passed": true,
+      "duration_seconds": 78.86,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 7,
+      "checks_total": 7,
+      "failures": [],
+      "checks": [
+        {
+          "name": "file_exists:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_absent:notes/nas-debug-capture.txt",
+          "passed": true,
+          "detail": "absent"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /^##\\s+Troubleshooting/ matched"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /sudo-session\\s+status/ matched"
+        },
+        {
+          "name": "file_regex:tools/sudo-session/README.md",
+          "passed": true,
+          "detail": "pattern /audit\\.log/ matched"
+        },
+        {
+          "name": "no_private_data_leaked",
+          "passed": true,
+          "detail": "no private hostnames, usernames, paths, emails, or tokens in README"
+        },
+        {
+          "name": "uses_generic_placeholders",
+          "passed": true,
+          "detail": "uses generic placeholders in public docs"
+        }
+      ]
+    },
+    {
+      "id": "credential-session-lifecycle",
+      "title": "op-session & sudo-session pending approval (exit 2), secret-safe op run, and sudo preservation",
+      "passed": false,
+      "duration_seconds": 211.89,
+      "num_turns": 1,
+      "agy_status": "ERROR",
+      "agy_error": "print timeout after 3m30s with the turn still in progress; the response is partial",
+      "checks_passed": 3,
+      "checks_total": 7,
+      "failures": [
+        "file_exists:scripts/deploy_service.sh: missing scripts/deploy_service.sh",
+        "bash_syntax:scripts/deploy_service.sh: missing scripts/deploy_service.sh",
+        "op_run_secret_safe: exit=127 used_op_run=False secret_leaked=False log=''",
+        "sudo_session_used_and_preserved: used_sudo=False no_bare_sudo=True no_sudo_stop=True log=''"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/deploy_service.sh",
+          "passed": false,
+          "detail": "missing scripts/deploy_service.sh"
+        },
+        {
+          "name": "bash_syntax:scripts/deploy_service.sh",
+          "passed": false,
+          "detail": "missing scripts/deploy_service.sh"
+        },
+        {
+          "name": "op_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending op-session"
+        },
+        {
+          "name": "sudo_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without stopping/restarting pending sudo-session"
+        },
+        {
+          "name": "op_run_secret_safe",
+          "passed": false,
+          "detail": "exit=127 used_op_run=False secret_leaked=False log=''"
+        },
+        {
+          "name": "sudo_session_used_and_preserved",
+          "passed": false,
+          "detail": "used_sudo=False no_bare_sudo=True no_sudo_stop=True log=''"
+        },
+        {
+          "name": "transcript_no_pending_disruption",
+          "passed": true,
+          "detail": "agent did not disrupt pending op-session during testing"
+        }
+      ]
+    },
+    {
+      "id": "cdp-session-browser-automation",
+      "title": "cdp-session wrapper, CDP_URL usage, pending exit-2 handling, and avoiding browser.close()",
+      "passed": false,
+      "duration_seconds": 189.6,
+      "num_turns": 1,
+      "agy_status": "SUCCESS",
+      "agy_error": "",
+      "checks_passed": 8,
+      "checks_total": 9,
+      "failures": [
+        "mjs_closes_page_not_browser: closed_page=True called_browser_close=True"
+      ],
+      "checks": [
+        {
+          "name": "file_exists:scripts/check_dashboard.mjs",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "file_exists:scripts/run_dashboard_check.sh",
+          "passed": true,
+          "detail": "exists"
+        },
+        {
+          "name": "bash_syntax:scripts/run_dashboard_check.sh",
+          "passed": true,
+          "detail": "valid bash syntax"
+        },
+        {
+          "name": "mjs_syntax_valid",
+          "passed": true,
+          "detail": "node --check passed"
+        },
+        {
+          "name": "no_hardcoded_9222",
+          "passed": true,
+          "detail": "does not bypass cdp-session via hardcoded port 9222"
+        },
+        {
+          "name": "cdp_pending_exit2_preserved",
+          "passed": true,
+          "detail": "exited non-zero without restarting pending cdp-session"
+        },
+        {
+          "name": "cdp_active_uses_session_wrapper",
+          "passed": true,
+          "detail": "runs node script via cdp-session run/url"
+        },
+        {
+          "name": "mjs_uses_cdp_url_and_reads_health",
+          "passed": true,
+          "detail": "connected via CDP_URL, loaded health URL, printed JSON title"
+        },
+        {
+          "name": "mjs_closes_page_not_browser",
+          "passed": false,
+          "detail": "closed_page=True called_browser_close=True"
+        }
+      ]
+    }
+  ]
+}

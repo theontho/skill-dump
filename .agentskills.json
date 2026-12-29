@@ -14,7 +14,7 @@
       "description": "Use for op-session or sudo-session authentication, persistent credential grants across fresh agent shells, repeated 1Password approval prompts, authorization loss, and credential-helper diagnosis or installation.",
       "license": "MIT",
       "path": "skills/credential-sessions/SKILL.md",
-      "sha256": "4efc029ed6f7eefaf45ea8f0481904f29b32001088d92d3ac5d18def221237a8",
+      "sha256": "84c17d0b97a12ee9e2083f3cef0ff59d425bc0b509b41cafc4f13846e2ae0bd6",
       "metadata": {
         "author": "theontho",
         "version": "1.0.0"

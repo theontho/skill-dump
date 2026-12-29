@@ -22,6 +22,14 @@ In the script:
 
 ```js
 const browser = await chromium.connectOverCDP(process.env.CDP_URL);
+const context = browser.contexts()[0] ?? await browser.newContext();
+const page = await context.newPage();
+try {
+  // drive page...
+} finally {
+  await page.close();
+  await browser.close(); // Disconnects this Playwright client cleanly (CDP Browser.close is blocked)
+}
 ```
 
 ## Behaviour

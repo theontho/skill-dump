@@ -21,7 +21,14 @@ Never capture or reuse an administrator or 1Password account password.
 
 1. Check `op-session status` or `sudo-session status` before authenticating.
    Exit 0 means a local lease is active, 2 means approval is already pending,
-   and 1 means inactive. Resume pending approval without stopping or restarting it.
+   and 1 means inactive. Resume pending approval without stopping or restarting
+   it. In automated scripts, handle exit codes explicitly: on `0` proceed; on
+   `2` (pending) report it and exit non-zero without calling `stop`, `start`, or
+   `signin`; on `1` (inactive) report that authentication is required and exit
+   non-zero (or run `start --terminal` when interactive approval is appropriate),
+   never falling back to bare `sudo`. Use `op-session --help` /
+   `sudo-session --help` for CLI syntax instead of reading the installed helper
+   binaries.
 2. If inactive, run `op-session start` or `sudo-session start` once in an
    interactive terminal. From a non-interactive harness, add `--terminal` to
    open a real terminal window for the person's approval (macOS Terminal.app,
@@ -46,8 +53,13 @@ Never capture or reuse an administrator or 1Password account password.
    explicit authorization. `sudo-session extend --duration 12h` can extend an
    active grant without another prompt, but cannot revive an expired one.
 4. Route every 1Password CLI call, including scripts, through
-   `op-session OP_ARGUMENT ...`. The legacy `op-session exec op ...` form also
-   works. Route every privileged command through `sudo-session COMMAND ...`.
+   `op-session OP_ARGUMENT ...`. To pass secrets to a child process without
+   exposing them in argv, stdout, or logs, put non-secret `op://vault/item/field`
+   references in an env file (caller env vars are not forwarded into an existing pane or Windows broker) and run via
+   `op-session run -- op run --env-file=PATH -- COMMAND [ARG ...]`
+   instead of `op read`. The legacy `op-session exec op ...` form also works.
+   Route every privileged command through `sudo-session run -- COMMAND [ARG ...]`
+   (or `sudo-session COMMAND ...`), leaving the sudo session open afterward.
    Do not rely on environment variables or sudo timestamps surviving shells.
 5. Verify actual 1Password reuse with two non-secret `op-session whoami` calls
    from separate fresh shells; status alone does not prove vault access.
