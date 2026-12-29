@@ -295,8 +295,11 @@ class Worker:
     def keepalive(self) -> str:
         """Refresh op's idle timeout through the pane until expiry or failure."""
         interval = float(os.environ.get("AGENT_SESSION_KEEPALIVE_SECONDS") or 45)
+        server_interval = float(os.environ.get("AGENT_SESSION_SERVER_KEEPALIVE_SECONDS") or 600)
         environment = {**os.environ, "AGENT_SESSION_STATE_HOME": str(self.state_dir.parent),
                        "AGENT_SESSION_TMUX_SOCKET": self.socket}
+        last_server_refresh = time.monotonic()
+        server_failures = 0
         while True:
             # op_session.py extend may move the expiry later.
             expiry = self.read_expiry()
@@ -318,6 +321,24 @@ class Worker:
             if status != 0:
                 return (f"1Password keepalive failed (exit {status}); "
                         "app lock, exit or restart can revoke authorization")
+            if self.cli and server_interval > 0 and time.monotonic() - last_server_refresh >= server_interval:
+                if (self.state_dir / "send.lock").is_dir():
+                    continue
+                server_status = subprocess.run(
+                    [sys.executable, str(HELPER), "account", "get", "--cache=false"],
+                    env=environment, check=False,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ).returncode
+                if server_status == 75:
+                    continue
+                if server_status == 0:
+                    last_server_refresh = time.monotonic()
+                    server_failures = 0
+                else:
+                    server_failures += 1
+                    if server_failures >= 3:
+                        return (f"1Password server keepalive failed (exit {server_status}); "
+                                "session expired or server unreachable")
 
     def end(self, reason: str) -> None:
         self.status(reason)

@@ -77,7 +77,10 @@ terminal rather than opening another. `shell` attaches to the authorized pane.
 The worker selects a configured account, signs in once, validates it, and
 reads the validated account-specific `OP_SESSION_*` export from `op signin`,
 ignoring its instructional comments without evaluating shell output.
-It dispatches keepalives through the same foreground TTY. Commands are serialized
+It dispatches keepalives through the same foreground TTY; CLI password sessions
+also send a lightweight `op account get --cache=false` server keepalive every
+10 minutes (`AGENT_SESSION_SERVER_KEEPALIVE_SECONDS`) so 1Password's 30-minute
+CLI inactivity timeout is refreshed across long leases. Commands are serialized
 until completion, with quoted arguments, working directory and exit status
 preserved. Command output is returned and deleted, not retained as diagnostics.
 Expiry or failed keepalive ends the session and records the reason without

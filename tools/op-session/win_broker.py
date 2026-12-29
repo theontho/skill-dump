@@ -787,6 +787,7 @@ if sys.platform == "win32":
         session_var = init_data.get("session_var") or ""
         session_token = init_data.get("session_token") or ""
         keepalive_interval = float(os.environ.get("AGENT_SESSION_KEEPALIVE_SECONDS") or 45)
+        server_keepalive_interval = float(os.environ.get("AGENT_SESSION_SERVER_KEEPALIVE_SECONDS") or 600)
 
         def _session_env() -> dict[str, str]:
             env = dict(os.environ)
@@ -869,6 +870,8 @@ if sys.platform == "win32":
 
         def _keepalive_loop() -> None:
             nonlocal active, end_reason
+            last_server_refresh = time.monotonic()
+            server_failures = 0
             while True:
                 with state_lock:
                     if not active:
@@ -905,6 +908,24 @@ if sys.platform == "win32":
                             )
                             _kernel32.SetEvent(stop_ev)
                     return
+                if (auth_mode == "cli" and server_keepalive_interval > 0
+                        and time.monotonic() - last_server_refresh >= server_keepalive_interval):
+                    srv_rc = _run_op_quiet(["account", "get", "--cache=false"])
+                    if srv_rc == 0:
+                        last_server_refresh = time.monotonic()
+                        server_failures = 0
+                    else:
+                        server_failures += 1
+                        if server_failures >= 3:
+                            with state_lock:
+                                if active:
+                                    active = False
+                                    end_reason = (
+                                        f"1Password server keepalive failed (exit {srv_rc}); "
+                                        "session expired or server unreachable"
+                                    )
+                                    _kernel32.SetEvent(stop_ev)
+                            return
 
         def _handle_client(client_pipe: int) -> None:
             nonlocal active, deadline, expires_wall, active_execs, end_reason

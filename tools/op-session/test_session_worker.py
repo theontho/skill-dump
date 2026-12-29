@@ -133,6 +133,16 @@ elif args[:1] == ["whoami"]:
         sys.exit(77)
     if not tty or tty != (root/"authorized-tty").read_text() or (root/"revoked").exists():
         sys.exit(77)
+elif args[:2] == ["account","get"]:
+    if (root/"revoked").exists():
+        sys.exit(77)
+    if (root/"server-fail").exists():
+        sys.exit(1)
+    if cli_only and os.environ.get("OP_SESSION_test") != "fake-test-session":
+        sys.exit(77)
+    if not tty or tty != (root/"authorized-tty").read_text():
+        sys.exit(77)
+    print("{}")
 elif args[:2] == ["vault","list"]:
     if cli_only and os.environ.get("OP_SESSION_test") != "fake-test-session":
         sys.exit(77)
@@ -152,7 +162,8 @@ else:
         for name in ("SSH_CONNECTION", "SSH_TTY", "OP_ACCOUNT", "OP_SESSION_ACCOUNT",
                      "OP_BIOMETRIC_UNLOCK_ENABLED", "DISPLAY", "XDG_CONFIG_HOME",
                      "AGENT_SESSION_OP_ADDRESS", "AGENT_SESSION_OP_EMAIL",
-                     "AGENT_SESSION_OP_SHORTHAND", "AGENT_SESSION_OP_ACCOUNT"):
+                     "AGENT_SESSION_OP_SHORTHAND", "AGENT_SESSION_OP_ACCOUNT",
+                     "AGENT_SESSION_SERVER_KEEPALIVE_SECONDS"):
             self.env.pop(name, None)
         self.env["WAYLAND_DISPLAY"] = "wayland-test"
         self.worker = Path(os.environ.get("TEST_SESSION_WORKER", ROOT / "session_worker.py"))
@@ -288,6 +299,44 @@ else:
         self.assertIn("keepalive", result.stdout)
         self.assertNotIn("authenticated\n", result.stdout)
         self.assertEqual(sum(c["args"][:1] == ["signin"] for c in self.calls()), 1)
+
+    def test_cli_server_keepalive_runs_account_get_without_cache(self) -> None:
+        self.env["AGENT_SESSION_KEEPALIVE_SECONDS"] = "0.1"
+        self.env["AGENT_SESSION_SERVER_KEEPALIVE_SECONDS"] = "0.3"
+        self.begin_start(action="signin")
+        self.finish_start()
+        self.wait_for(lambda: sum(c["args"] == ["account", "get", "--cache=false"]
+                                  for c in self.calls()) >= 2,
+                      "CLI server keepalive did not run")
+        server_calls = [c for c in self.calls() if c["args"] == ["account", "get", "--cache=false"]]
+        self.assertTrue(all(c["app"] == "false" for c in server_calls), server_calls)
+        self.assertEqual(self.run_helper("stop").returncode, 0)
+
+        # Desktop-app sessions should rely on local whoami only, without account get calls.
+        self.log.unlink(missing_ok=True)
+        self.begin_start()
+        self.finish_start()
+        self.wait_for(lambda: sum(c["args"] == ["whoami"] for c in self.calls()) >= 3,
+                      "App keepalive did not run")
+        self.assertEqual(sum(c["args"][:2] == ["account", "get"] for c in self.calls()), 0)
+
+    def test_cli_server_keepalive_tolerates_transient_failure_then_ends_after_three(self) -> None:
+        self.env["AGENT_SESSION_KEEPALIVE_SECONDS"] = "0.1"
+        self.env["AGENT_SESSION_SERVER_KEEPALIVE_SECONDS"] = "0.25"
+        self.begin_start(action="signin")
+        self.finish_start()
+        fail_marker = self.temporary / "server-fail"
+        fail_marker.touch()
+        self.wait_for(lambda: sum(c["args"] == ["account", "get", "--cache=false"]
+                                  for c in self.calls()) >= 1,
+                      "First failing server keepalive did not run")
+        fail_marker.unlink(missing_ok=True)
+        self.assertEqual(self.run_helper("status").returncode, 0)
+        fail_marker.touch()
+        self.wait_for(lambda: self.run_helper("status").returncode == 1,
+                      "Repeated server keepalive failures did not stop session")
+        status = self.run_helper("status")
+        self.assertIn("server keepalive", status.stdout)
 
     def test_expiry_stops_the_worker(self) -> None:
         short_worker = self.temporary / "short-worker"
@@ -874,6 +923,19 @@ elif args[:1] == ["whoami"]:
         expected = (root / "authorized-ppid").read_text(encoding="utf-8").strip()
         if str(caller_pid) != expected:
             sys.exit(77)
+elif args[:2] == ["account", "get"]:
+    if (root / "revoked").exists():
+        sys.exit(77)
+    if (root / "server-fail").exists():
+        sys.exit(1)
+    if cli_only:
+        if os.environ.get("OP_SESSION_my") != "fake-test-session":
+            sys.exit(77)
+    else:
+        expected = (root / "authorized-ppid").read_text(encoding="utf-8").strip()
+        if str(caller_pid) != expected:
+            sys.exit(77)
+    print("{}")
 elif args[:2] == ["vault", "list"]:
     if (root / "revoked").exists():
         sys.exit(77)
@@ -935,7 +997,8 @@ class WindowsBrokerTests(unittest.TestCase):
                      "AGENT_SESSION_OP_ADDRESS", "AGENT_SESSION_OP_EMAIL",
                      "AGENT_SESSION_OP_SHORTHAND", "AGENT_SESSION_OP_ACCOUNT",
                      "AGENT_SESSION_TERMINAL", "AGENT_SESSION_TERMINAL_WAIT",
-                     "AGENT_SESSION_OP_APP", "AGENT_SESSION_OP_NO_APP_KEY"):
+                     "AGENT_SESSION_OP_APP", "AGENT_SESSION_OP_NO_APP_KEY",
+                     "AGENT_SESSION_SERVER_KEEPALIVE_SECONDS"):
             self.env.pop(name, None)
         self.addCleanup(self._stop_broker)
 
@@ -1019,6 +1082,20 @@ class WindowsBrokerTests(unittest.TestCase):
         logs = self.run_helper("logs")
         self.assertEqual(logs.returncode, 0, logs.stderr)
         self.assertNotIn("fake-test-session", logs.stdout)
+
+    def test_cli_broker_runs_server_keepalive_without_cache(self) -> None:
+        (self.temporary / "cli-account").write_text(
+            json.dumps([{"url": "example.1password.test", "email": "test@example.invalid", "shorthand": "my"}]),
+            encoding="utf-8",
+        )
+        self.env["AGENT_SESSION_KEEPALIVE_SECONDS"] = "0.1"
+        self.env["AGENT_SESSION_SERVER_KEEPALIVE_SECONDS"] = "0.25"
+        self.assertEqual(self.start_via_inprocess_tty("start", "-d", "24h"), 0)
+        self.wait_for(lambda: sum(c["args"] == ["account", "get", "--cache=false"]
+                                  for c in self.calls()) >= 2,
+                      "Windows CLI server keepalive did not run")
+        server_calls = [c for c in self.calls() if c["args"] == ["account", "get", "--cache=false"]]
+        self.assertTrue(all(c["app"] == "false" for c in server_calls), server_calls)
 
     def test_app_broker_reuses_same_parent_process_across_fresh_shells(self) -> None:
         self.assertEqual(self.start_via_inprocess_tty("start", "--app", "-d", "2h"), 0)
